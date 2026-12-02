@@ -1619,7 +1619,7 @@ class TableWidget extends WidgetType {
     // inside a list item is rendered as a <table> rather than an indented
     // <pre><code> block when sliced out of its parent list context.
     const rawHtml = renderMarkdown(dedentTableSource(this.source));
-    wrap.innerHTML = rewriteImageUrls(rawHtml, this.imageRoot, this.filePath);
+    wrap.innerHTML = rewriteImageUrls(rawHtml, this.imageRoot, this.filePath, { useRemoteCache: true });
     installSvgImageFallbacks(wrap);
     trackImageHeights(wrap);
     const cellEditor = this.createCellEditor(wrap, view);
@@ -1883,6 +1883,7 @@ class HtmlBlockWidget extends WidgetType {
       renderMarkdown(this.source),
       this.imageRoot,
       this.filePath,
+      { useRemoteCache: true },
     );
     if (this.lineNumber > 0) {
       for (const img of Array.from(wrap.querySelectorAll('img'))) {
@@ -2835,8 +2836,14 @@ function buildBlockDecorations(state: EditorState, opts: BlockOptions): Decorati
                   block: true,
                 }),
               );
+              i = endI + 1;
+              continue;
             }
-            i = endI + 1;
+            // #732 — When the cursor is inside a multi-line HTML wrapper (such
+            // as `<div align="center">…</div>` at the top of a README), do NOT
+            // skip lines `i+1..endI` — let inner Markdown images/badges/tables
+            // still render their live widgets instead of staying raw text.
+            i += 1;
             continue;
           }
 
@@ -3503,7 +3510,12 @@ export function liveBlocksExtension(opts: BlockOptions = {}) {
       if (frozen) return frozen;
       if (isImeSafeFlushTransaction(tr)) return buildBlockDecorations(tr.state, opts);
       if (tr.docChanged) return buildBlockDecorations(tr.state, opts);
-      if (isDragEndTransaction(tr)) return buildBlockDecorations(tr.state, opts);
+      if (isDragEndTransaction(tr)) {
+        if (opts.keepSource?.() === true || opts.pureWysiwyg?.() === true) {
+          return deco.map(tr.changes);
+        }
+        return buildBlockDecorations(tr.state, opts);
+      }
       // Freeze block widget replacements completely during pointer drag so
       // incremental Lezer parsing (~700 lines into a large file) or async
       // Mermaid relayouts cannot mount/unmount widgets mid-drag and shift the
@@ -3785,6 +3797,15 @@ export const liveBlocksTheme = EditorView.theme({
     height: 'auto',
     borderRadius: '6px',
   },
+  // #716 — Standalone HTML <img> tags (e.g. `<img src="..." />`, `<p><img></p>`,
+  // `<a><img></a>`, `<figure><img></figure>`, including when markdown-it wraps
+  // raw `html_block` tokens inside `<div data-source-line="...">`) honor the
+  // unified media alignment setting.
+  '.cm-live-block--html > img, .cm-live-block--html > div[data-source-line] > img, .cm-live-block--html > p:has(> img:only-child) > img, .cm-live-block--html > div[data-source-line] > p:has(> img:only-child) > img, .cm-live-block--html > a:only-child > img, .cm-live-block--html > div[data-source-line] > a:only-child > img, .cm-live-block--html > figure > img, .cm-live-block--html > div[data-source-line] > figure > img': {
+    display: 'block',
+    marginLeft: 'var(--media-margin-left, 0)',
+    marginRight: 'var(--media-margin-right, auto)',
+  },
   '.cm-live-block--html table': {
     width: '100%',
     borderCollapse: 'collapse',
@@ -3905,6 +3926,12 @@ export const liveBlocksTheme = EditorView.theme({
     textAlign: 'var(--media-align, left)',
     userSelect: 'none',
     WebkitUserSelect: 'none',
+  },
+  // #719 — KaTeX's own `.katex-display` and `.katex-display > .katex` default
+  // to `text-align: center`, which overrides `.cm-live-block--math` for multi-line
+  // `$$...$$` display math blocks. Override them directly to honor `--media-align`.
+  '.cm-live-block--math .katex-display, .cm-live-block--math .katex-display > .katex': {
+    textAlign: 'var(--media-align, left)',
   },
   // #573 — Inline \dfrac / \frac inside consecutive list items or lines
   // overflows a `display: inline` (line-height: 1.2) span and collides

@@ -144,6 +144,10 @@ export const ko: I18n = {
     customCss: "사용자 CSS 파일…",
     clearCustomCss: "사용자 CSS 지우기",
     welcomeTour: "시작 가이드",
+    tourWelcome: "환영합니다",
+    tourSyntax: "Markdown 문법",
+    tourLiveEdit: "라이브 편집",
+    tourSlideshow: "슬라이드쇼 모드",
   },
   // 5.0 window header (Toolbar.vue)
   // 5.0 phone shell (Sidebar variant=phone, PhoneTabBar, Toolbar)
@@ -536,6 +540,12 @@ export const ko: I18n = {
     wordWrap: '자동 줄바꿈',
     lineNumbers: '행 번호',
     solidCursor: '커서 깜박임 없음(고정 커서)',
+    sourceLineNumbers: "소스 / 분할 모드에서 줄 번호 표시",
+    sourceLineNumbersHint: "소스 및 분할 보기에서 줄 번호를 자동으로 표시해 AI 에이전트가 안내한 줄로 바로 이동할 수 있습니다.",
+    renderStyle: "Markdown 렌더링 스타일",
+    renderStyleDefault: "기본 (SoloMD)",
+    renderStyleGithub: "GitHub 스타일",
+    renderStyleHint: "미리보기와 내보내는 HTML / PDF 문서에 동일하게 적용됩니다.",
     selectionBubble: "선택한 텍스트 위에 서식 막대 표시",
     selectionBubbleHint: "라이브 및 소스 모드에서 선택 영역 위에 굵게, 기울임, 코드, 링크, 제목, 목록 버튼을 표시합니다. 각 버튼은 해당 단축키와 같은 명령을 실행합니다.",
     formatBar: "편집기 위에 서식 도구 모음 표시",
@@ -2184,6 +2194,7 @@ export const ko: I18n = {
     alignCenter: '가운데 정렬',
     alignRight: '오른쪽 정렬',
     more: '더 보기',
+    tableDelete: '표 삭제',
   },
   tableEditor: {
     heading: '표 편집기',
@@ -2607,6 +2618,9 @@ export const ko: I18n = {
     contentLabel: "Content (supports %% selection, @@ cursor, and ${date} variables)",
     contentPlaceholder: "Enter Markdown or HTML snippet…",
     varsHint: "Click to insert variable:",
+    save: "저장",
+    cancel: "취소",
+    confirmDelete: "스니펫 \"{name}\"을(를) 삭제하시겠습니까? 이 작업은 되돌릴 수 없습니다.",
   },
   slideshowHelp: {
     hint: 'T 테마 · +/- 글자 크기 · F 전체 화면 · ? 도움말 · Esc 종료',

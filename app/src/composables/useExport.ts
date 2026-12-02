@@ -37,6 +37,7 @@ import {
   withPrintPagination,
 } from '../lib/print-pages';
 import { inlineLocalImages, rewriteLinkUrls, rewriteImageUrls } from '../lib/image-resolve';
+import { buildGithubMarkdownCss } from '../lib/github-markdown-style';
 import { useTabsStore } from '../stores/tabs';
 import { useSettingsStore } from '../stores/settings';
 import { useToastsStore } from '../stores/toasts';
@@ -354,6 +355,7 @@ export function useExport() {
         contentWidth: settings.exportHtmlContentWidth,
         withTocPage: settings.exportIncludeTocPage,
         mediaAlign: settings.exportMediaAlign,
+        renderStyle: settings.renderStyle,
         lang: settings.language,
       });
       toasts.dismiss(tid);
@@ -362,6 +364,70 @@ export function useExport() {
     } catch (e) {
       toasts.dismiss(tid);
       toasts.error(t('toast.exportFailedError', { error: String(e) }));
+    }
+  }
+
+  /**
+   * #735 — Stream a Blob to disk in 4 MiB raw-binary IPC chunks so large
+   * exports (e.g. 289MB+ DOCX with many images) never materialize a giant
+   * `Array.from(buffer)` JSON array in WebView2 memory.
+   */
+  const BINARY_WRITE_CHUNK_BYTES = 4 * 1024 * 1024;
+
+  async function writeBlobToFile(path: string, blob: Blob): Promise<void> {
+    if (path.startsWith('content://')) {
+      const buffer = new Uint8Array(await blob.arrayBuffer());
+      await invoke('write_binary_file', { path, data: Array.from(buffer) });
+      return;
+    }
+    const total = blob.size;
+    if (total === 0) {
+      await invoke('write_binary_file_chunk_raw', new Uint8Array(0), {
+        headers: {
+          'x-solomd-path': encodeURIComponent(path),
+          'x-solomd-append': '0',
+        },
+      });
+      return;
+    }
+    const encodedPath = encodeURIComponent(path);
+    for (let offset = 0; offset < total; offset += BINARY_WRITE_CHUNK_BYTES) {
+      const end = Math.min(offset + BINARY_WRITE_CHUNK_BYTES, total);
+      const chunk = new Uint8Array(await blob.slice(offset, end).arrayBuffer());
+      await invoke('write_binary_file_chunk_raw', chunk, {
+        headers: {
+          'x-solomd-path': encodedPath,
+          'x-solomd-append': offset > 0 ? '1' : '0',
+        },
+      });
+    }
+  }
+
+  async function writeBytesToFile(path: string, bytes: Uint8Array): Promise<void> {
+    if (path.startsWith('content://')) {
+      await invoke('write_binary_file', { path, data: Array.from(bytes) });
+      return;
+    }
+    const total = bytes.byteLength;
+    const encodedPath = encodeURIComponent(path);
+    if (total === 0) {
+      await invoke('write_binary_file_chunk_raw', new Uint8Array(0), {
+        headers: {
+          'x-solomd-path': encodedPath,
+          'x-solomd-append': '0',
+        },
+      });
+      return;
+    }
+    for (let offset = 0; offset < total; offset += BINARY_WRITE_CHUNK_BYTES) {
+      const end = Math.min(offset + BINARY_WRITE_CHUNK_BYTES, total);
+      const chunk = bytes.subarray(offset, end);
+      await invoke('write_binary_file_chunk_raw', chunk, {
+        headers: {
+          'x-solomd-path': encodedPath,
+          'x-solomd-append': offset > 0 ? '1' : '0',
+        },
+      });
     }
   }
 
@@ -389,9 +455,7 @@ export function useExport() {
         settings.exportMediaAlign,
         settings.docxFirstLineIndent,
       );
-      const buffer = new Uint8Array(await blob.arrayBuffer());
-      // Tauri 2 serializes Uint8Array as a number array which Rust accepts as Vec<u8>.
-      await invoke('write_binary_file', { path, data: Array.from(buffer) });
+      await writeBlobToFile(path, blob);
       notifyExportSaved(path, isIOS() ? iosSavedToast(filename) : t('toast.exportedTo', { format: 'DOCX' }));
     } catch (e) {
       console.error(e);
@@ -428,10 +492,10 @@ export function useExport() {
           includeOutline: settings.exportHtmlWithNav,
           includeTocPage: settings.exportIncludeTocPage,
           tocTitle: t('settings.pdfDefaults.tocTitle'),
+          renderStyle: settings.renderStyle,
         },
       );
-      const buffer = new Uint8Array(await blob.arrayBuffer());
-      await invoke('write_binary_file', { path, data: Array.from(buffer) });
+      await writeBlobToFile(path, blob);
       toasts.dismiss(tid);
       notifyExportSaved(path, isIOS() ? iosSavedToast(filename) : t('toast.exportedTo', { format: 'PDF' }));
     } catch (e) {
@@ -554,8 +618,12 @@ export function useExport() {
     // #347 — on Windows, move the page margins into the overlay so Chromium's
     // print headers/footers (date, title, URL) have nowhere to draw.
     const { exportMediaAlignCss } = await import('../lib/html-export');
+    const isDarkPrint = printTheme === 'dark' || (printTheme === 'follow' && settings.theme === 'dark');
     const printCss = [
       buildPrintStyle(pdfOpts),
+      settings.renderStyle === 'github'
+        ? buildGithubMarkdownCss('.solomd-print-content', { dark: isDarkPrint })
+        : '',
       exportMediaAlignCss(settings.exportMediaAlign),
       isWindowsDesktop() && !directPath ? buildWindowsPrintFrameStyle(pdfOpts) : '',
     ].filter(Boolean).join('\n');
@@ -811,8 +879,7 @@ export function useExport() {
         codeBlockLineNumbers: settings.codeBlockLineNumbers,
         codeBlockWrap: settings.codeBlockWrap,
       });
-      const buffer = new Uint8Array(await blob.arrayBuffer());
-      await invoke('write_binary_file', { path, data: Array.from(buffer) });
+      await writeBlobToFile(path, blob);
       toasts.dismiss(tid);
       const msg = isIOS()
         ? iosSavedToast(filename)
@@ -886,8 +953,7 @@ export function useExport() {
         toasts.error(t('toast.copyImageFailed', { error: String(clipboardError) }));
         return;
       }
-      const buffer = new Uint8Array(await blob.arrayBuffer());
-      await invoke('write_binary_file', { path, data: Array.from(buffer) });
+      await writeBlobToFile(path, blob);
       toasts.success(isIOS() ? iosSavedToast(filename) : t('toast.clipboardSavedPng'));
     } catch (e2) {
       toasts.error(t('toast.copyImageFailed', { error: String(e2) }));
@@ -959,7 +1025,14 @@ export function useExport() {
 
       const printTheme = settings.printTheme || 'light';
       const { exportMediaAlignCss } = await import('../lib/html-export');
-      const printCss = `${buildPrintStyle(pdfOpts)}\n${exportMediaAlignCss(settings.exportMediaAlign)}`;
+      const isDarkPrint = printTheme === 'dark' || (printTheme === 'follow' && settings.theme === 'dark');
+      const printCss = [
+        buildPrintStyle(pdfOpts),
+        settings.renderStyle === 'github'
+          ? buildGithubMarkdownCss('.solomd-print-content', { dark: isDarkPrint })
+          : '',
+        exportMediaAlignCss(settings.exportMediaAlign),
+      ].filter(Boolean).join('\n');
       const { overlay: printOverlay, content: printContent, cleanup } = mountPrintOverlay(
         body,
         printTheme,
@@ -1132,10 +1205,10 @@ export function useExport() {
     if (format === 'textpack') {
       const { rewriteMarkdownForTextBundle, createTextPackArchive } = await import('../lib/textbundle');
       const { rewrittenMarkdown, assets } = rewriteMarkdownForTextBundle(content);
-      const assetBytes: Record<string, Uint8Array> = {};
       const noteDir = filePath
         ? filePath.slice(0, Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\')))
         : '';
+      const assetPairs: Array<[string, string]> = [];
       for (const ref of assets) {
         let absPath = ref.rawPath;
         try {
@@ -1147,17 +1220,30 @@ export function useExport() {
           const sep = noteDir.includes('\\') ? '\\' : '/';
           absPath = `${noteDir}${sep}${absPath.replace(/^\.[\\/]/, '').replace(/[\\/]/g, sep)}`;
         }
+        assetPairs.push([ref.bundleFileName, absPath]);
+      }
+      // #735 — Stream `.textpack` creation natively in Rust for filesystem targets so
+      // 170MB+ bundles never materialize hundreds of MB of assets in WebView2 JS memory.
+      if (!outputPath.startsWith('content://')) {
+        await invoke('repack_textpack', {
+          outputPath,
+          markdown: rewrittenMarkdown,
+          assets: assetPairs,
+        });
+        return;
+      }
+      const assetBytes: Record<string, Uint8Array> = {};
+      for (const [bundleFileName, absPath] of assetPairs) {
         try {
-          const bytes = await invoke<number[]>('read_binary_file', { path: absPath });
-          if (bytes && bytes.length > 0) {
-            assetBytes[ref.bundleFileName] = new Uint8Array(bytes);
-          }
+          const raw = await invoke<ArrayBuffer | Uint8Array | number[]>('read_binary_file_raw', { path: absPath });
+          const bytes = raw instanceof ArrayBuffer ? new Uint8Array(raw) : new Uint8Array(raw);
+          if (bytes.length > 0) assetBytes[bundleFileName] = bytes;
         } catch {
           // Skip missing local asset
         }
       }
       const zipBuf = createTextPackArchive(rewrittenMarkdown, assetBytes);
-      await invoke('write_binary_file', { path: outputPath, data: Array.from(zipBuf) });
+      await writeBytesToFile(outputPath, zipBuf);
       return;
     }
     if (format === 'html') {
@@ -1174,6 +1260,7 @@ export function useExport() {
         contentWidth: htmlContentWidth,
         withTocPage: includeTocPage,
         mediaAlign: settings.exportMediaAlign,
+        renderStyle: settings.renderStyle,
         lang: settings.language,
       });
       await invoke('write_file', { path: outputPath, content: html, encoding: 'UTF-8' });
@@ -1193,8 +1280,7 @@ export function useExport() {
         settings.exportMediaAlign,
         settings.docxFirstLineIndent,
       );
-      const buffer = new Uint8Array(await blob.arrayBuffer());
-      await invoke('write_binary_file', { path: outputPath, data: Array.from(buffer) });
+      await writeBlobToFile(outputPath, blob);
       return;
     }
     if (format === 'pdf' && !isMobile()) {
@@ -1227,10 +1313,10 @@ export function useExport() {
           includeTocPage,
           tocTitle: t('settings.pdfDefaults.tocTitle'),
           coverTitle: isMergedBook ? baseName : undefined,
+          renderStyle: settings.renderStyle,
         },
       );
-      const buffer = new Uint8Array(await blob.arrayBuffer());
-      await invoke('write_binary_file', { path: outputPath, data: Array.from(buffer) });
+      await writeBlobToFile(outputPath, blob);
       return;
     }
     if (format === 'png') {
@@ -1239,8 +1325,7 @@ export function useExport() {
         codeBlockLineNumbers: settings.codeBlockLineNumbers,
         codeBlockWrap: settings.codeBlockWrap,
       });
-      const buffer = new Uint8Array(await blob.arrayBuffer());
-      await invoke('write_binary_file', { path: outputPath, data: Array.from(buffer) });
+      await writeBlobToFile(outputPath, blob);
     }
   }
 

@@ -146,6 +146,10 @@ export const pt: I18n = {
     customCss: "Arquivo CSS personalizado…",
     clearCustomCss: "Limpar CSS personalizado",
     welcomeTour: "Tour de boas-vindas",
+    tourWelcome: "Boas-vindas",
+    tourSyntax: "Sintaxe Markdown",
+    tourLiveEdit: "Edição ao vivo",
+    tourSlideshow: "Modo apresentação",
   },
   // 5.0 window header (Toolbar.vue)
   // 5.0 phone shell (Sidebar variant=phone, PhoneTabBar, Toolbar)
@@ -538,6 +542,12 @@ export const pt: I18n = {
     wordWrap: 'Quebra de linha',
     lineNumbers: 'Números de linha',
     solidCursor: 'Cursor fixo (sem piscar)',
+    sourceLineNumbers: "Mostrar números de linha no modo Código / Dividido",
+    sourceLineNumbersHint: "Exibe números de linha automaticamente nas visualizações Código e Dividida.",
+    renderStyle: "Estilo de renderização Markdown",
+    renderStyleDefault: "Padrão (SoloMD)",
+    renderStyleGithub: "Estilo GitHub",
+    renderStyleHint: "Aplica-se à visualização e às exportações em HTML e PDF.",
     selectionBubble: "Mostrar uma barra de formatação sobre o texto selecionado",
     selectionBubbleHint: "Negrito, itálico, código, link, títulos e listas logo acima da seleção, nos modos ao vivo e código-fonte. Cada botão executa o mesmo comando que o seu atalho.",
     formatBar: "Mostrar a barra de formatação acima do editor",
@@ -2186,6 +2196,7 @@ export const pt: I18n = {
     alignCenter: 'Centralizar',
     alignRight: 'Alinhar à direita',
     more: 'Mais',
+    tableDelete: 'Excluir tabela',
   },
   tableEditor: {
     heading: 'Editor de tabelas',
@@ -2609,6 +2620,9 @@ export const pt: I18n = {
     contentLabel: "Content (supports %% selection, @@ cursor, and ${date} variables)",
     contentPlaceholder: "Enter Markdown or HTML snippet…",
     varsHint: "Click to insert variable:",
+    save: "Salvar",
+    cancel: "Cancelar",
+    confirmDelete: "Excluir o snippet \"{name}\"? Esta ação não pode ser desfeita.",
   },
   slideshowHelp: {
     hint: 'T tema · +/- tamanho do texto · F ecrã inteiro · ? ajuda · Esc sair',

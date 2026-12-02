@@ -144,6 +144,10 @@ export const nl: I18n = {
     customCss: "Aangepast CSS-bestand…",
     clearCustomCss: "Aangepaste CSS wissen",
     welcomeTour: "Welkomstrondleiding",
+    tourWelcome: "Welkom",
+    tourSyntax: "Markdown-syntaxis",
+    tourLiveEdit: "Live bewerken",
+    tourSlideshow: "Presentatiemodus",
   },
   // 5.0 window header (Toolbar.vue)
   // 5.0 phone shell (Sidebar variant=phone, PhoneTabBar, Toolbar)
@@ -536,6 +540,12 @@ export const nl: I18n = {
     wordWrap: 'Regelterugloop',
     lineNumbers: 'Regelnummers',
     solidCursor: 'Vaste cursor (zonder knipperen)',
+    sourceLineNumbers: "Regelnummers tonen in Bron- / Gesplitste modus",
+    sourceLineNumbersHint: "Toont automatisch regelnummers in Bron- en Gesplitste weergave.",
+    renderStyle: "Markdown-weergavestijl",
+    renderStyleDefault: "Standaard (SoloMD)",
+    renderStyleGithub: "GitHub-stijl",
+    renderStyleHint: "Van toepassing op de voorvertoning en geëxporteerde HTML en PDF.",
     selectionBubble: "Opmaakbalk boven geselecteerde tekst tonen",
     selectionBubbleHint: "Vet, cursief, code, link, koppen en lijsten direct boven de selectie, in live- en bronmodus. Elke knop voert hetzelfde commando uit als de sneltoets.",
     formatBar: "Opmaakbalk boven de editor tonen",
@@ -2201,6 +2211,7 @@ export const nl: I18n = {
     alignCenter: 'Centreren',
     alignRight: 'Rechts uitlijnen',
     more: 'Meer',
+    tableDelete: 'Tabel verwijderen',
   },
   tableEditor: {
     heading: 'Tabel-editor',
@@ -2624,6 +2635,9 @@ export const nl: I18n = {
     contentLabel: "Content (supports %% selection, @@ cursor, and ${date} variables)",
     contentPlaceholder: "Enter Markdown or HTML snippet…",
     varsHint: "Click to insert variable:",
+    save: "Opslaan",
+    cancel: "Annuleren",
+    confirmDelete: "Snippet \"{name}\" verwijderen? Deze actie kan niet ongedaan worden gemaakt.",
   },
   slideshowHelp: {
     hint: 'T thema · +/- tekstgrootte · F volledig scherm · ? help · Esc afsluiten',

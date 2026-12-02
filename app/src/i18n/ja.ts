@@ -144,6 +144,10 @@ export const ja: I18n = {
     customCss: "カスタム CSS ファイル…",
     clearCustomCss: "カスタム CSS をクリア",
     welcomeTour: "ウェルカムツアー",
+    tourWelcome: "ようこそ",
+    tourSyntax: "Markdown 記法",
+    tourLiveEdit: "ライブ編集",
+    tourSlideshow: "スライドショーモード",
   },
   // 5.0 window header (Toolbar.vue)
   // 5.0 phone shell (Sidebar variant=phone, PhoneTabBar, Toolbar)
@@ -536,6 +540,12 @@ export const ja: I18n = {
     wordWrap: '行折り返し',
     lineNumbers: '行番号',
     solidCursor: 'カーソルを点滅させない',
+    sourceLineNumbers: "ソース / 分割モードで行番号を表示",
+    sourceLineNumbersHint: "ソースおよび分割ビューで行番号を自動表示し、AI エージェントが示す行へ素早く移動できます。",
+    renderStyle: "Markdown レンダリングスタイル",
+    renderStyleDefault: "デフォルト (SoloMD)",
+    renderStyleGithub: "GitHub スタイル",
+    renderStyleHint: "プレビューおよびエクスポートされる HTML / PDF に適用されます。",
     selectionBubble: "選択したテキストの上に書式バーを表示",
     selectionBubbleHint: "ライブ／ソースモードで、選択範囲の上に太字・斜体・コード・リンク・見出し・リストのボタンを表示します。各ボタンはショートカットと同じコマンドを実行します。",
     formatBar: "エディターの上に書式ツールバーを表示",
@@ -2184,6 +2194,7 @@ export const ja: I18n = {
     alignCenter: '中央揃え',
     alignRight: '右揃え',
     more: 'その他',
+    tableDelete: '表を削除',
   },
   tableEditor: {
     heading: '表エディタ',
@@ -2607,6 +2618,9 @@ export const ja: I18n = {
     contentLabel: "Content (supports %% selection, @@ cursor, and ${date} variables)",
     contentPlaceholder: "Enter Markdown or HTML snippet…",
     varsHint: "Click to insert variable:",
+    save: "保存",
+    cancel: "キャンセル",
+    confirmDelete: "スニペット「{name}」を削除しますか？この操作は元に戻せません。",
   },
   slideshowHelp: {
     hint: 'T テーマ · +/- 文字サイズ · F 全画面 · ? ヘルプ · Esc 終了',

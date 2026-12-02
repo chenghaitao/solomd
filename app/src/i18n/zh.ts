@@ -145,6 +145,10 @@ export const zh: I18n = {
     customCss: "自定义 CSS 文件…",
     clearCustomCss: "清除自定义 CSS",
     welcomeTour: "欢迎导览",
+    tourWelcome: "欢迎使用",
+    tourSyntax: "Markdown 语法",
+    tourLiveEdit: "实时编辑",
+    tourSlideshow: "演讲模式",
   },
   // 5.0 window header (Toolbar.vue)
   // 5.0 phone shell (Sidebar variant=phone, PhoneTabBar, Toolbar)
@@ -538,6 +542,12 @@ export const zh: I18n = {
     wordWrap: '自动换行',
     lineNumbers: '显示行号',
     solidCursor: '光标不闪烁(实心光标)',
+    sourceLineNumbers: "源码 / 分屏模式下显示行号",
+    sourceLineNumbersHint: "在源码或分屏视图中默认显示左侧行号，便于与 AI 智能体协作时按行号定位。",
+    renderStyle: "Markdown 渲染风格",
+    renderStyleDefault: "默认风格（SoloMD）",
+    renderStyleGithub: "GitHub 风格",
+    renderStyleHint: "切换预览视图与导出 HTML / PDF 的排版风格。",
     selectionBubble: "选中文字时显示格式栏",
     selectionBubbleHint: "在实时和源码模式下，选中文字后在其上方显示加粗、斜体、代码、链接、标题和列表按钮。每个按钮与对应快捷键执行同一命令。",
     formatBar: "在编辑器上方显示格式工具栏",
@@ -2188,6 +2198,7 @@ export const zh: I18n = {
     alignCenter: '居中对齐',
     alignRight: '右对齐',
     more: '更多',
+    tableDelete: '删除表格',
   },
   tableEditor: {
     heading: '表格编辑器',
@@ -2611,6 +2622,9 @@ export const zh: I18n = {
     contentLabel: "片段内容（支持 %% 选中包裹、@@ 光标定位及 ${date} 等变量）",
     contentPlaceholder: "输入 Markdown 或 HTML 片段内容…",
     varsHint: "点击插入内置变量：",
+    save: "保存",
+    cancel: "取消",
+    confirmDelete: "确定要删除代码片段“{name}”吗？此操作无法撤销。",
   },
   slideshowHelp: {
     hint: 'T 主题 · +/- 字号 · F 全屏 · ? 帮助 · Esc 退出',

@@ -144,6 +144,10 @@ export const tr: I18n = {
     customCss: "Özel CSS Dosyası…",
     clearCustomCss: "Özel CSS’i Temizle",
     welcomeTour: "Hoş Geldin Turu",
+    tourWelcome: "Hoş Geldiniz",
+    tourSyntax: "Markdown Sözdizimi",
+    tourLiveEdit: "Canlı Düzenleme",
+    tourSlideshow: "Sunum Modu",
   },
   // 5.0 window header (Toolbar.vue)
   // 5.0 phone shell (Sidebar variant=phone, PhoneTabBar, Toolbar)
@@ -536,6 +540,12 @@ export const tr: I18n = {
     wordWrap: 'Sözcük Kaydırma',
     lineNumbers: 'Satır Numaraları',
     solidCursor: 'Sabit imleç (yanıp sönme yok)',
+    sourceLineNumbers: "Kaynak / Bölünmüş modda satır numaralarını göster",
+    sourceLineNumbersHint: "Kaynak ve Bölünmüş görünümlerde satır numaralarını otomatik olarak gösterir.",
+    renderStyle: "Markdown İşleme Stili",
+    renderStyleDefault: "Varsayılan (SoloMD)",
+    renderStyleGithub: "GitHub Stili",
+    renderStyleHint: "Önizleme ile dışa aktarılan HTML ve PDF belgelerine uygulanır.",
     selectionBubble: "Seçili metnin üzerinde biçim çubuğu göster",
     selectionBubbleHint: "Canlı ve kaynak modunda seçimin hemen üstünde kalın, italik, kod, bağlantı, başlık ve liste düğmeleri. Her düğme kısayoluyla aynı komutu çalıştırır.",
     formatBar: "Düzenleyicinin üstünde biçimlendirme araç çubuğunu göster",
@@ -2201,6 +2211,7 @@ export const tr: I18n = {
     alignCenter: 'Ortala',
     alignRight: 'Sağa hizala',
     more: 'Daha fazla',
+    tableDelete: 'Tabloyu sil',
   },
   tableEditor: {
     heading: 'Tablo düzenleyici',
@@ -2624,6 +2635,9 @@ export const tr: I18n = {
     contentLabel: "Content (supports %% selection, @@ cursor, and ${date} variables)",
     contentPlaceholder: "Enter Markdown or HTML snippet…",
     varsHint: "Click to insert variable:",
+    save: "Kaydet",
+    cancel: "İptal",
+    confirmDelete: "\"{name}\" kod parçacığı silinsin mi? Bu işlem geri alınamaz.",
   },
   slideshowHelp: {
     hint: 'T tema · +/- yazı boyutu · F tam ekran · ? yardım · Esc çıkış',

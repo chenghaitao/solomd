@@ -171,6 +171,13 @@ interface Settings {
   paragraphSpacing: number;
   wordWrap: boolean;
   showLineNumbers: boolean;
+  // #753 — Show line numbers automatically in Source & Split modes so users
+  // collaborating with AI agents can jump directly to reported line numbers
+  // without cluttering Live/WYSIWYG writing views. Default ON.
+  sourceLineNumbers: boolean;
+  // #756 — Markdown rendering preset ('default' SoloMD typography or 'github' GFM style),
+  // applied consistently across Preview, Live Edit, and HTML/PDF exports.
+  renderStyle: 'default' | 'github';
   // #193 — non-blinking (solid) caret in the editor.
   solidCursor: boolean;
   // 5.0 — floating format bar over a text selection (desktop only).
@@ -188,6 +195,9 @@ interface Settings {
   // #303 — Pure WYSIWYG mode: keep Markdown syntax markers hidden even on the
   // active cursor line so clicking a line never shifts text horizontally.
   hideActiveLineMarkers: boolean;
+  // #737 — Collapse inactive blank lines in Live Edit so the visual flow stays
+  // closer to Preview / WYSIWYG layout (active cursor line expands on focus).
+  hideBlankLinesInLiveEdit: boolean;
   // Separate toggle for block-level live rendering (tables, Mermaid, PlantUML,
   // math blocks, etc.): when true (default), table and diagram source code is
   // hidden/collapsed into rendered widgets even if `alwaysShowMarkers` is on.
@@ -576,6 +586,9 @@ interface Settings {
   docxFirstLineIndent: boolean;
   // #606 — Format used when saving pasted clipboard images into the vault (`png` | `webp` | `jpg`).
   pastedImageFormat: PastedImageFormat;
+  // Multi-line paste behavior inside list items: align lines 2+ as soft breaks
+  // (default) or convert each pasted line into a sibling list item.
+  listMultiLinePasteMode: 'softBreak' | 'listItems';
   // v4.3.0: global UI zoom (scales the entire app — editor, preview, chrome,
   // sidebars, modals). Helpful on high-DPI screens where everything renders
   // too small even at the OS default scale. Range 0.75x – 2.5x. Wired via
@@ -924,12 +937,15 @@ function defaults(): Settings {
     paragraphSpacing: 0.9,
     wordWrap: true,
     showLineNumbers: false,
+    sourceLineNumbers: true,
+    renderStyle: 'default',
     solidCursor: false,
     selectionBubble: true,
     formatBar: true,
     v535FormatBarDefaultOnMigrated: true,
     alwaysShowMarkers: false,
     hideActiveLineMarkers: false,
+    hideBlankLinesInLiveEdit: false,
     collapseBlockSource: true,
     highlightCurrentLine: true,
     tabTitleFromFirstLine: false,
@@ -1138,6 +1154,7 @@ function defaults(): Settings {
     editorMediaAlign: 'left' as 'left' | 'center' | 'right',
     docxFirstLineIndent: false,
     pastedImageFormat: 'png',
+    listMultiLinePasteMode: 'softBreak',
     alwaysOnTop: false,
     globalZoom: 1,
     wheelZoomEnabled: true,
@@ -1639,6 +1656,14 @@ export const useSettingsStore = defineStore('settings', {
       this.showLineNumbers = !this.showLineNumbers;
       this.persist();
     },
+    toggleSourceLineNumbers() {
+      this.sourceLineNumbers = !this.sourceLineNumbers;
+      this.persist();
+    },
+    setRenderStyle(style: 'default' | 'github') {
+      this.renderStyle = style === 'github' ? 'github' : 'default';
+      this.persist();
+    },
     toggleSolidCursor() {
       this.solidCursor = !this.solidCursor;
       this.persist();
@@ -1662,6 +1687,10 @@ export const useSettingsStore = defineStore('settings', {
     toggleHideActiveLineMarkers() {
       this.hideActiveLineMarkers = !this.hideActiveLineMarkers;
       if (this.hideActiveLineMarkers) this.alwaysShowMarkers = false;
+      this.persist();
+    },
+    toggleHideBlankLinesInLiveEdit() {
+      this.hideBlankLinesInLiveEdit = !this.hideBlankLinesInLiveEdit;
       this.persist();
     },
     toggleCollapseBlockSource() {
@@ -2684,6 +2713,10 @@ export const useSettingsStore = defineStore('settings', {
     },
     setPastedImageFormat(fmt: PastedImageFormat) {
       this.pastedImageFormat = fmt === 'webp' || fmt === 'jpg' ? fmt : 'png';
+      this.persist();
+    },
+    setListMultiLinePasteMode(mode: 'softBreak' | 'listItems') {
+      this.listMultiLinePasteMode = mode === 'listItems' ? 'listItems' : 'softBreak';
       this.persist();
     },
     setExportHtmlContentWidth(widthPx: number) {

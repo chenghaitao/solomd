@@ -287,6 +287,19 @@ pub async fn read_binary_file(path: String) -> Result<Vec<u8>, String> {
     .map_err(|e| format!("join: {e}"))?
 }
 
+/// #735 — Raw binary counterpart to `read_binary_file` using Tauri 2's zero-JSON
+/// `ipc::Response`. Avoids expanding large images into 4x–12x JSON `number[]`
+/// arrays during multi-hundred-MB DOCX/PDF exports.
+#[tauri::command]
+pub async fn read_binary_file_raw(path: String) -> Result<tauri::ipc::Response, String> {
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        fs::read(&path).map_err(|e| format!("read failed: {e}"))
+    })
+    .await
+    .map_err(|e| format!("join: {e}"))??;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
 /// Upper bound for `fetch_image_bytes`: an image bigger than this is not
 /// something anyone means to paste into a forum post, and it keeps a bad URL
 /// from streaming an arbitrary amount of data into memory.
@@ -354,6 +367,96 @@ pub async fn write_binary_file(
     .map_err(|e| format!("join: {e}"))?
 }
 
+fn percent_decode_header(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .map_err(|_| "invalid percent-encoding".to_string())?;
+            let val = u8::from_str_radix(hex, 16)
+                .map_err(|_| "invalid hex in header".to_string())?;
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid utf-8 in path header".to_string())
+}
+
+/// #735 — Streamed raw-binary chunk writer for large exports (e.g. 289MB+ DOCX
+/// with many embedded images). Receives raw `Uint8Array` body without JSON
+/// serialization (`Array.from` on a 289MB buffer explodes V8/WebView2 memory and
+/// exceeds IPC limits).
+#[tauri::command]
+pub async fn write_binary_file_chunk_raw(
+    app: tauri::AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<(), String> {
+    let raw_path = request
+        .headers()
+        .get("x-solomd-path")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| "missing x-solomd-path header".to_string())?;
+    let path = percent_decode_header(raw_path)?;
+    let append = request
+        .headers()
+        .get("x-solomd-append")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let data = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(),
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err("write_binary_file_chunk_raw requires a raw binary body".into())
+        }
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "android")]
+        if path.starts_with("content://") {
+            if append {
+                return Err("chunked append not supported on Android content:// URIs".into());
+            }
+            return write_android_content_uri(&app, &path, &data);
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = &app;
+        write_binary_file_chunk_inner(&path, &data, append)
+    })
+    .await
+    .map_err(|e| format!("join: {e}"))?
+}
+
+pub fn write_binary_file_chunk_inner(path: &str, data: &[u8], append: bool) -> Result<(), String> {
+    use std::io::Write;
+    if !append {
+        if let Some(parent) = Path::new(path).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("mkdir failed: {e}"))?;
+            }
+        }
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if append {
+        opts.append(true);
+    } else {
+        opts.truncate(true);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("open failed: {e}"))?;
+    file.write_all(data)
+        .map_err(|e| format!("write failed: {e}"))?;
+    super::watcher::mark_self_write(path);
+    Ok(())
+}
+
 /// #148 / Android export fix — `saveDialog` on Android launches SAF's
 /// `Intent.ACTION_CREATE_DOCUMENT` and returns a `content://` URI, which
 /// `std::fs::write` / `std::fs::create_dir_all` cannot open (attempting to
@@ -395,6 +498,238 @@ pub fn write_binary_file_inner(path: String, data: Vec<u8>) -> Result<(), String
     // pops the "File Changed on Disk" dialog on the file the user just opened.
     super::watcher::mark_self_write(&path);
     Ok(())
+}
+
+/// #724 — Return the OS temporary directory so `.textpack` archives can unpack
+/// into a clean temp folder instead of polluting the user's working directory.
+#[tauri::command]
+pub fn get_temp_dir() -> String {
+    std::env::temp_dir().to_string_lossy().to_string()
+}
+
+/// #724 — Permanently remove an unpacked `.textpack` working folder under
+/// `<OS temp>/solomd-textpack` without sending temporary files to the OS
+/// Recycle Bin / Trash (unlike `fs_delete`). Refuses paths outside that root.
+pub fn cleanup_temp_dir_inner(path: String) -> Result<(), String> {
+    let target = Path::new(&path);
+    if !target.exists() {
+        return Ok(());
+    }
+    let allowed_root = std::env::temp_dir().join("solomd-textpack");
+    if !allowed_root.exists() {
+        return Err("refusing to remove path outside solomd-textpack temp root".into());
+    }
+    let root_canon = fs::canonicalize(&allowed_root)
+        .map_err(|e| format!("canonicalize temp root failed: {e}"))?;
+    let target_canon = fs::canonicalize(target)
+        .map_err(|e| format!("canonicalize target failed: {e}"))?;
+    if target_canon == root_canon || !target_canon.starts_with(&root_canon) {
+        return Err("refusing to remove path outside solomd-textpack temp root".into());
+    }
+    if target_canon.is_dir() {
+        fs::remove_dir_all(&target_canon).map_err(|e| format!("cleanup temp dir failed: {e}"))
+    } else {
+        fs::remove_file(&target_canon).map_err(|e| format!("cleanup temp file failed: {e}"))
+    }
+}
+
+#[tauri::command]
+pub fn cleanup_temp_dir(
+    watcher: tauri::State<'_, super::watcher::WatcherState>,
+    path: String,
+) -> Result<(), String> {
+    super::watcher::unwatch_under_path(&watcher, Path::new(&path));
+    cleanup_temp_dir_inner(path)
+}
+
+/// #724 — Stream-repack a `.textpack` ZIP archive natively in Rust on a
+/// blocking thread so notes with 30–200+ pasted images never freeze WebView2
+/// or blow up IPC JSON limits (`Array.from(zipBuf)`).
+#[tauri::command]
+pub async fn repack_textpack(
+    output_path: String,
+    markdown: String,
+    assets: Vec<(String, String)>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::CompressionMethod;
+
+        let out = Path::new(&output_path);
+        if let Some(parent) = out.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+            }
+        }
+        let tmp_name = format!(
+            ".{}.solomd-tmp-{}",
+            out.file_name().and_then(|n| n.to_str()).unwrap_or("bundle.textpack"),
+            std::process::id()
+        );
+        let tmp_path = out
+            .parent()
+            .map(|p| p.join(&tmp_name))
+            .unwrap_or_else(|| std::path::PathBuf::from(&tmp_name));
+
+        let file = fs::File::create(&tmp_path)
+            .map_err(|e| format!("create temp textpack failed: {e}"))?;
+        let mut zip = zip::ZipWriter::new(file);
+
+        let opts_deflated =
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let opts_stored =
+            SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+
+        let info_json = "{\n  \"version\": 2,\n  \"type\": \"net.daringfireball.markdown\",\n  \"creatorIdentifier\": \"app.solomd.editor\"\n}\n";
+        zip.start_file("info.json", opts_deflated)
+            .map_err(|e| format!("zip info.json failed: {e}"))?;
+        zip.write_all(info_json.as_bytes())
+            .map_err(|e| format!("write info.json failed: {e}"))?;
+
+        zip.start_file("text.markdown", opts_deflated)
+            .map_err(|e| format!("zip text.markdown failed: {e}"))?;
+        zip.write_all(markdown.as_bytes())
+            .map_err(|e| format!("write text.markdown failed: {e}"))?;
+
+        let mut seen = std::collections::HashSet::new();
+        for (bundle_name, abs_src) in assets {
+            if bundle_name.is_empty() || !seen.insert(bundle_name.clone()) {
+                continue;
+            }
+            if let Ok(mut src_file) = fs::File::open(&abs_src) {
+                let entry_name = format!("assets/{bundle_name}");
+                zip.start_file(&entry_name, opts_stored)
+                    .map_err(|e| format!("zip asset {bundle_name} failed: {e}"))?;
+                std::io::copy(&mut src_file, &mut zip)
+                    .map_err(|e| format!("copy asset {bundle_name} failed: {e}"))?;
+            }
+        }
+
+        zip.finish().map_err(|e| format!("zip finish failed: {e}"))?;
+        // Replace target archive atomically where supported; fall back to copy+remove on Windows if needed.
+        if let Err(_) = fs::rename(&tmp_path, out) {
+            fs::copy(&tmp_path, out).map_err(|e| format!("replace textpack failed: {e}"))?;
+            let _ = fs::remove_file(&tmp_path);
+        }
+        super::watcher::mark_self_write(&output_path);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("repack_textpack join error: {e}"))?
+}
+
+/// #735 — Stream-extract a `.textpack` ZIP archive natively in Rust on a
+/// blocking thread so opening 170MB–300MB+ `.textpack` bundles never loads the
+/// whole archive into WebView2 JS memory or crashes IPC with giant JSON arrays.
+/// Returns the extracted `<output_dir>/<stem>.md` path.
+pub fn extract_textpack_inner(
+    archive_path: &str,
+    output_dir: &str,
+    stem: &str,
+) -> Result<String, String> {
+    use std::io::Read;
+
+    let zip_file =
+        fs::File::open(archive_path).map_err(|e| format!("open textpack failed: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(zip_file).map_err(|e| format!("invalid textpack archive: {e}"))?;
+
+    let out_dir = Path::new(output_dir);
+    fs::create_dir_all(out_dir).map_err(|e| format!("mkdir work dir failed: {e}"))?;
+    let assets_dir = out_dir.join("assets");
+
+    let mut primary_md_idx: Option<usize> = None;
+    let mut fallback_md_idx: Option<usize> = None;
+
+    for idx in 0..archive.len() {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| format!("read zip entry {idx} failed: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let raw_name = entry.name().replace('\\', "/");
+        if raw_name.contains("__MACOSX") || raw_name.ends_with('/') {
+            continue;
+        }
+        let lower = raw_name.to_ascii_lowercase();
+
+        // Check for bundled asset (`assets/<name>` or `<bundle>/assets/<name>`)
+        if let Some(pos) = lower.find("assets/") {
+            let is_boundary = pos == 0 || lower.as_bytes()[pos - 1] == b'/';
+            if is_boundary {
+                let tail = &raw_name[pos + "assets/".len()..];
+                let base_name = tail.rsplit('/').next().unwrap_or(tail);
+                if !base_name.is_empty()
+                    && base_name != "."
+                    && base_name != ".."
+                    && !base_name.contains('/')
+                    && !base_name.contains('\\')
+                {
+                    fs::create_dir_all(&assets_dir)
+                        .map_err(|e| format!("mkdir assets dir failed: {e}"))?;
+                    let dest = assets_dir.join(base_name);
+                    let mut out_f = fs::File::create(&dest)
+                        .map_err(|e| format!("create asset {base_name} failed: {e}"))?;
+                    std::io::copy(&mut entry, &mut out_f)
+                        .map_err(|e| format!("extract asset {base_name} failed: {e}"))?;
+                }
+                continue;
+            }
+        }
+
+        let file_base = lower.rsplit('/').next().unwrap_or(&lower);
+        if matches!(file_base, "text.markdown" | "text.md" | "text.txt") {
+            if primary_md_idx.is_none() {
+                primary_md_idx = Some(idx);
+            }
+        } else if (file_base.ends_with(".markdown") || file_base.ends_with(".md"))
+            && fallback_md_idx.is_none()
+        {
+            fallback_md_idx = Some(idx);
+        }
+    }
+
+    let mut markdown = String::new();
+    if let Some(md_idx) = primary_md_idx.or(fallback_md_idx) {
+        let mut md_entry = archive
+            .by_index(md_idx)
+            .map_err(|e| format!("read markdown entry failed: {e}"))?;
+        md_entry
+            .read_to_string(&mut markdown)
+            .map_err(|e| format!("decode markdown entry failed: {e}"))?;
+    }
+
+    // Normalize `./assets/` references to `assets/` so relative paths resolve inside `output_dir`.
+    let normalized_md = markdown.replace("(./assets/", "(assets/").replace("\"./assets/", "\"assets/").replace("'./assets/", "'assets/");
+    let safe_stem = stem
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect::<String>();
+    let safe_stem = if safe_stem.trim().is_empty() {
+        "Bundle".to_string()
+    } else {
+        safe_stem
+    };
+    let md_path = out_dir.join(format!("{safe_stem}.md"));
+    fs::write(&md_path, normalized_md.as_bytes())
+        .map_err(|e| format!("write extracted markdown failed: {e}"))?;
+
+    Ok(md_path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn extract_textpack(
+    archive_path: String,
+    output_dir: String,
+    stem: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        extract_textpack_inner(&archive_path, &output_dir, &stem)
+    })
+    .await
+    .map_err(|e| format!("extract_textpack join error: {e}"))?
 }
 
 /// Trigger the OS native print dialog for the given webview window. The
@@ -3214,29 +3549,185 @@ pub struct UpdateProgressPayload {
     pub source: String,
 }
 
-fn installer_asset_name(clean_ver: &str) -> Option<String> {
+/// #740 — Detect whether the current Windows executable is running as a
+/// portable build rather than an MSI/NSIS system install, Scoop install, or
+/// cargo dev binary.
+#[cfg(any(target_os = "windows", test))]
+pub fn is_windows_portable_install(
+    exe_path: &Path,
+    program_files: Option<&str>,
+    program_files_x86: Option<&str>,
+    local_app_data: Option<&str>,
+) -> bool {
+    let Some(exe_dir) = exe_path.parent() else {
+        return false;
+    };
+    // Explicit portable data folder beside SoloMD.exe always wins (#295).
+    if exe_dir.join("data").is_dir() {
+        return true;
+    }
+    // NSIS uninstaller beside exe means installed build.
+    if exe_dir.join("uninstall.exe").is_file() {
+        return false;
+    }
+    // Portable README marker from release.yml.
+    if let Ok(readme) = fs::read_to_string(exe_dir.join("README.txt")) {
+        if readme.to_ascii_lowercase().contains("portable build") {
+            return true;
+        }
+    }
+    let norm = |s: &str| {
+        s.trim()
+            .trim_matches('"')
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    // On POSIX test hosts, `Path::new(r"C:\Program Files\SoloMD\SoloMD.exe").parent()`
+    // returns `Some("")` because `\` is not a POSIX separator. Fall back to splitting
+    // the normalized backslash path so unit tests behave identically on all OSes.
+    let dir_norm = {
+        let p = norm(&exe_dir.to_string_lossy());
+        if p.is_empty() {
+            let full = norm(&exe_path.to_string_lossy());
+            match full.rfind('\\') {
+                Some(idx) => full[..idx].to_string(),
+                None => full,
+            }
+        } else {
+            p
+        }
+    };
+    if dir_norm.contains("\\scoop\\apps\\")
+        || dir_norm.contains("\\target\\debug")
+        || dir_norm.contains("\\target\\release")
+    {
+        return false;
+    }
+    for sys_root in [program_files, program_files_x86].into_iter().flatten() {
+        let root_norm = norm(sys_root);
+        if !root_norm.is_empty()
+            && (dir_norm == root_norm || dir_norm.starts_with(&format!("{root_norm}\\")))
+        {
+            return false;
+        }
+    }
+    if let Some(local) = local_app_data {
+        let legacy_nsis = format!("{}\\solomd", norm(local));
+        if dir_norm == legacy_nsis || dir_norm.starts_with(&format!("{legacy_nsis}\\")) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "windows")]
+fn running_as_windows_portable() -> bool {
+    if super::portable::root().is_some() {
+        return true;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let pf = std::env::var("ProgramFiles").ok();
+    let pf86 = std::env::var("ProgramFiles(x86)").ok();
+    let local = std::env::var("LOCALAPPDATA").ok();
+    is_windows_portable_install(&exe, pf.as_deref(), pf86.as_deref(), local.as_deref())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn running_as_windows_portable() -> bool {
+    false
+}
+
+/// #740 — Extract a downloaded Windows portable ZIP into `stage_dir`, flattening
+/// an optional single top-level directory, and verify `SoloMD.exe` is present.
+#[cfg(any(target_os = "windows", test))]
+pub fn extract_portable_zip_to_stage(
+    zip_path: &Path,
+    stage_dir: &Path,
+) -> Result<std::path::PathBuf, String> {
+    let file = fs::File::open(zip_path).map_err(|e| format!("open portable zip failed: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("invalid portable zip: {e}"))?;
+    if stage_dir.exists() {
+        let _ = fs::remove_dir_all(stage_dir);
+    }
+    fs::create_dir_all(stage_dir).map_err(|e| format!("create portable stage dir failed: {e}"))?;
+
+    let mut extracted_exe: Option<std::path::PathBuf> = None;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("read portable zip entry failed: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let raw_name = entry.name().replace('\\', "/");
+        let segs: Vec<&str> = raw_name
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        if segs.is_empty() || segs.iter().any(|s| *s == "..") {
+            continue;
+        }
+        // Only take the leaf filename (portable zip ships SoloMD.exe, solomd-mcp.exe, README.txt).
+        // Never overwrite or touch any `data/` directory!
+        let leaf = *segs.last().unwrap();
+        if segs.iter().any(|s| s.eq_ignore_ascii_case("data")) {
+            continue;
+        }
+        let allowed = leaf.eq_ignore_ascii_case("SoloMD.exe")
+            || leaf.eq_ignore_ascii_case("solomd-mcp.exe")
+            || leaf.eq_ignore_ascii_case("README.txt");
+        if !allowed {
+            continue;
+        }
+        let target = stage_dir.join(leaf);
+        let mut out = fs::File::create(&target)
+            .map_err(|e| format!("create staged file {leaf} failed: {e}"))?;
+        std::io::copy(&mut entry, &mut out)
+            .map_err(|e| format!("extract staged file {leaf} failed: {e}"))?;
+        if leaf.eq_ignore_ascii_case("SoloMD.exe") {
+            extracted_exe = Some(target);
+        }
+    }
+    extracted_exe.ok_or_else(|| "portable zip does not contain SoloMD.exe".to_string())
+}
+
+fn installer_asset_name(clean_ver: &str, portable_win: bool) -> Option<String> {
     #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
     {
+        if portable_win {
+            return Some(format!("SoloMD_{clean_ver}_arm64-portable.zip"));
+        }
         return Some(format!("SoloMD_{clean_ver}_arm64_en-US.msi"));
     }
     #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
     {
+        if portable_win {
+            return Some(format!("SoloMD_{clean_ver}_x64-portable.zip"));
+        }
         return Some(format!("SoloMD_{clean_ver}_x64_en-US.msi"));
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = portable_win;
         return Some(format!("SoloMD_{clean_ver}_universal.dmg"));
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
+        let _ = portable_win;
         return Some(format!("SoloMD_{clean_ver}_aarch64.AppImage"));
     }
     #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
     {
+        let _ = portable_win;
         return Some(format!("SoloMD_{clean_ver}_amd64.AppImage"));
     }
     #[cfg(target_os = "android")]
     {
+        let _ = portable_win;
         return Some(format!("SoloMD_{clean_ver}_arm64-v8a.apk"));
     }
     #[allow(unreachable_code)]
@@ -3335,7 +3826,8 @@ pub async fn download_and_install_update(
         return Err("empty version".to_string());
     }
     let tag = format!("v{clean_ver}");
-    let asset_name = installer_asset_name(&clean_ver)
+    let is_portable_win = running_as_windows_portable();
+    let asset_name = installer_asset_name(&clean_ver, is_portable_win)
         .ok_or_else(|| "direct update installer not supported on this platform".to_string())?;
 
     let client = reqwest::Client::builder()
@@ -3518,6 +4010,69 @@ pub async fn download_and_install_update(
 
     #[cfg(target_os = "windows")]
     {
+        if is_portable_win {
+            // #740 — Windows portable in-place update: extract the downloaded
+            // portable zip to a temp staging directory, spawn a detached helper
+            // script that waits for this PID to exit, replaces SoloMD.exe (and
+            // solomd-mcp.exe / README.txt) in place without touching `data/`,
+            // cleans up the staging dir + zip, and relaunches the new portable exe.
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+            let current_exe = std::env::current_exe()
+                .map_err(|e| format!("locate current portable exe failed: {e}"))?;
+            let exe_dir = current_exe
+                .parent()
+                .ok_or_else(|| "current portable exe has no parent directory".to_string())?;
+            let pid = std::process::id();
+            let stage_dir = std::env::temp_dir().join(format!("solomd-portable-stage-{pid}"));
+            let _ = extract_portable_zip_to_stage(&dest_path, &stage_dir)?;
+
+            let script_path = std::env::temp_dir().join(format!("solomd-portable-swap-{pid}.cmd"));
+            let exe_dir_str = exe_dir.to_string_lossy().replace('"', "");
+            let stage_str = stage_dir.to_string_lossy().replace('"', "");
+            let zip_str = dest_path.to_string_lossy().replace('"', "");
+            let target_exe_str = current_exe.to_string_lossy().replace('"', "");
+            // Wait for PID to exit, copy staged binaries over existing folder
+            // (preserving data/), relaunch portable exe, clean up temp files.
+            let script = format!(
+                "@echo off\r\n\
+                 setlocal\r\n\
+                 set \"PID={pid}\"\r\n\
+                 for /L %%i in (1,1,30) do (\r\n\
+                   tasklist /FI \"PID eq %PID%\" 2>NUL | find \"%PID%\" >NUL\r\n\
+                   if errorlevel 1 goto :do_swap\r\n\
+                   timeout /t 1 /nobreak >NUL\r\n\
+                 )\r\n\
+                 :do_swap\r\n\
+                 for /L %%r in (1,1,10) do (\r\n\
+                   copy /Y \"{stage_str}\\SoloMD.exe\" \"{target_exe_str}\" >NUL 2>&1\r\n\
+                   if not errorlevel 1 goto :copy_rest\r\n\
+                   timeout /t 1 /nobreak >NUL\r\n\
+                 )\r\n\
+                 :copy_rest\r\n\
+                 if exist \"{stage_str}\\solomd-mcp.exe\" copy /Y \"{stage_str}\\solomd-mcp.exe\" \"{exe_dir_str}\\solomd-mcp.exe\" >NUL 2>&1\r\n\
+                 if exist \"{stage_str}\\README.txt\" copy /Y \"{stage_str}\\README.txt\" \"{exe_dir_str}\\README.txt\" >NUL 2>&1\r\n\
+                 start \"\" \"{target_exe_str}\"\r\n\
+                 rmdir /S /Q \"{stage_str}\" >NUL 2>&1\r\n\
+                 del /F /Q \"{zip_str}\" >NUL 2>&1\r\n\
+                 del /F /Q \"%~f0\" >NUL 2>&1\r\n"
+            );
+            fs::write(&script_path, script)
+                .map_err(|e| format!("write portable swap helper failed: {e}"))?;
+            std::process::Command::new("cmd")
+                .args(["/C", &script_path.to_string_lossy()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .map_err(|e| format!("launch portable update helper failed: {e}"))?;
+
+            let app_for_exit = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                app_for_exit.exit(0);
+            });
+            return Ok(format!("portable:{}", target_exe_str));
+        }
         std::process::Command::new("msiexec")
             .arg("/i")
             .arg(&dest_path)
@@ -3853,5 +4408,155 @@ mod v523_regression_tests {
         assert_eq!(updated.len(), 1);
         let index = fs::read_to_string(dir.path().join("index.md")).unwrap();
         assert!(index.contains("第9篇：打包、安全与部署/note.md"));
+    }
+
+    #[test]
+    fn issue_724_cleanup_temp_dir_scoped_to_solomd_textpack_root() {
+        let root = std::env::temp_dir().join("solomd-textpack");
+        let work = root.join(format!("unit-test-{}", std::process::id()));
+        fs::create_dir_all(work.join("assets")).unwrap();
+        fs::write(work.join("note.md"), "# temp\n").unwrap();
+
+        // Refuses the root folder itself and any directory outside it.
+        assert!(cleanup_temp_dir_inner(root.to_string_lossy().to_string()).is_err());
+        let outside = tempfile::tempdir().unwrap();
+        assert!(cleanup_temp_dir_inner(outside.path().to_string_lossy().to_string()).is_err());
+        assert!(outside.path().exists());
+
+        // Permanently removes a valid child directory under <temp>/solomd-textpack.
+        cleanup_temp_dir_inner(work.to_string_lossy().to_string()).unwrap();
+        assert!(!work.exists());
+        // Idempotent when already removed.
+        cleanup_temp_dir_inner(work.to_string_lossy().to_string()).unwrap();
+    }
+
+    #[test]
+    fn issue_735_chunked_binary_write_and_header_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("中文目录").join("large export.docx");
+        let path_str = target.to_string_lossy().to_string();
+
+        // Percent-decoding UTF-8 header paths (spaces + CJK)
+        let encoded = "C%3A%2FUsers%2F%E6%B5%8B%E8%AF%95%2Fdoc%201.docx";
+        assert_eq!(
+            percent_decode_header(encoded).unwrap(),
+            "C:/Users/测试/doc 1.docx"
+        );
+
+        // Multi-chunk write: first chunk creates/truncates, subsequent chunks append
+        write_binary_file_chunk_inner(&path_str, b"PK\x03\x04chunk1", false).unwrap();
+        write_binary_file_chunk_inner(&path_str, b"-chunk2", true).unwrap();
+        write_binary_file_chunk_inner(&path_str, b"-chunk3", true).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"PK\x03\x04chunk1-chunk2-chunk3");
+
+        // Re-writing with append=false truncates cleanly
+        write_binary_file_chunk_inner(&path_str, b"fresh", false).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"fresh");
+    }
+
+    #[test]
+    fn issue_735_extract_textpack_streams_markdown_and_assets_without_traversal() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let archive_path = dir.path().join("big-bundle.textpack");
+        {
+            let file = fs::File::create(&archive_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            zip.start_file("info.json", opts).unwrap();
+            zip.write_all(br#"{"version":2,"type":"net.daringfireball.markdown"}"#)
+                .unwrap();
+            zip.start_file("text.markdown", opts).unwrap();
+            zip.write_all(b"# Big Note\n\n![](./assets/photo.png)\n<img src=\"./assets/pic.jpg\" />\n")
+                .unwrap();
+            zip.start_file("assets/photo.png", opts).unwrap();
+            zip.write_all(b"\x89PNG\r\n\x1a\nFAKEPNG").unwrap();
+            zip.start_file("assets/pic.jpg", opts).unwrap();
+            zip.write_all(b"\xff\xd8\xffFAKEJPG").unwrap();
+            zip.finish().unwrap();
+        }
+
+        let work_dir = dir.path().join("out");
+        let md_path = extract_textpack_inner(
+            &archive_path.to_string_lossy(),
+            &work_dir.to_string_lossy(),
+            "big-bundle",
+        )
+        .unwrap();
+        let md = fs::read_to_string(&md_path).unwrap();
+        assert!(md.contains("![](assets/photo.png)"));
+        assert!(md.contains("<img src=\"assets/pic.jpg\" />"));
+        assert_eq!(
+            fs::read(work_dir.join("assets").join("photo.png")).unwrap(),
+            b"\x89PNG\r\n\x1a\nFAKEPNG"
+        );
+        assert_eq!(
+            fs::read(work_dir.join("assets").join("pic.jpg")).unwrap(),
+            b"\xff\xd8\xffFAKEJPG"
+        );
+    }
+
+    #[test]
+    fn issue_740_windows_portable_detection_and_zip_extraction() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        // 1. Portable folder with `data/` directory is always detected as portable
+        let portable_dir = dir.path().join("MyPortable");
+        fs::create_dir_all(portable_dir.join("data")).unwrap();
+        let exe = portable_dir.join("SoloMD.exe");
+        fs::write(&exe, b"old").unwrap();
+        assert!(is_windows_portable_install(
+            &exe,
+            Some(r"C:\Program Files"),
+            Some(r"C:\Program Files (x86)"),
+            Some(r"C:\Users\u\AppData\Local"),
+        ));
+
+        // 2. MSI under Program Files & NSIS under LocalAppData\SoloMD are NOT portable
+        assert!(!is_windows_portable_install(
+            Path::new(r"C:\Program Files\SoloMD\SoloMD.exe"),
+            Some(r"C:\Program Files"),
+            Some(r"C:\Program Files (x86)"),
+            Some(r"C:\Users\u\AppData\Local"),
+        ));
+        assert!(!is_windows_portable_install(
+            Path::new(r"C:\Users\u\AppData\Local\SoloMD\SoloMD.exe"),
+            Some(r"C:\Program Files"),
+            Some(r"C:\Program Files (x86)"),
+            Some(r"C:\Users\u\AppData\Local"),
+        ));
+
+        // 3. Asset name switches to -portable.zip when portable_win is true on Windows
+        #[cfg(target_os = "windows")]
+        {
+            let p_name = installer_asset_name("5.4.7", true).unwrap();
+            assert!(p_name.ends_with("-portable.zip"), "got {p_name}");
+            let m_name = installer_asset_name("5.4.7", false).unwrap();
+            assert!(m_name.ends_with(".msi"), "got {m_name}");
+        }
+
+        // 4. Zip extraction stages SoloMD.exe & solomd-mcp.exe and ignores any data/ entry
+        let zip_path = dir.path().join("SoloMD_5.4.7_x64-portable.zip");
+        {
+            let file = fs::File::create(&zip_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            zip.start_file("SoloMD.exe", opts).unwrap();
+            zip.write_all(b"NEW_EXE_BYTES").unwrap();
+            zip.start_file("solomd-mcp.exe", opts).unwrap();
+            zip.write_all(b"NEW_MCP_BYTES").unwrap();
+            zip.start_file("data/evil.txt", opts).unwrap();
+            zip.write_all(b"SHOULD_NOT_EXTRACT").unwrap();
+            zip.finish().unwrap();
+        }
+        let stage = dir.path().join("stage");
+        let staged_exe = extract_portable_zip_to_stage(&zip_path, &stage).unwrap();
+        assert_eq!(fs::read(&staged_exe).unwrap(), b"NEW_EXE_BYTES");
+        assert_eq!(fs::read(stage.join("solomd-mcp.exe")).unwrap(), b"NEW_MCP_BYTES");
+        assert!(!stage.join("data").exists());
     }
 }

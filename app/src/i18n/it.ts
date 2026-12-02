@@ -144,6 +144,10 @@ export const it: I18n = {
     customCss: "File CSS personalizzato…",
     clearCustomCss: "Rimuovi CSS personalizzato",
     welcomeTour: "Tour di benvenuto",
+    tourWelcome: "Benvenuto",
+    tourSyntax: "Sintassi Markdown",
+    tourLiveEdit: "Modifica dal vivo",
+    tourSlideshow: "Modalità presentazione",
   },
   // 5.0 window header (Toolbar.vue)
   // 5.0 phone shell (Sidebar variant=phone, PhoneTabBar, Toolbar)
@@ -536,6 +540,12 @@ export const it: I18n = {
     wordWrap: 'A capo automatico',
     lineNumbers: 'Numeri di riga',
     solidCursor: 'Cursore fisso (senza lampeggio)',
+    sourceLineNumbers: "Mostra numeri di riga in modalità Sorgente / Divisa",
+    sourceLineNumbersHint: "Mostra automaticamente i numeri di riga nelle viste Sorgente e Divisa.",
+    renderStyle: "Stile di rendering Markdown",
+    renderStyleDefault: "Predefinito (SoloMD)",
+    renderStyleGithub: "Stile GitHub",
+    renderStyleHint: "Si applica all’anteprima e alle esportazioni HTML e PDF.",
     selectionBubble: "Mostra una barra di formattazione sul testo selezionato",
     selectionBubbleHint: "Grassetto, corsivo, codice, link, titoli ed elenchi subito sopra la selezione, nelle modalità live e sorgente. Ogni pulsante esegue lo stesso comando della sua scorciatoia.",
     formatBar: "Mostra la barra di formattazione sopra l’editor",
@@ -2184,6 +2194,7 @@ export const it: I18n = {
     alignCenter: 'Centra',
     alignRight: 'Allinea a destra',
     more: 'Altro',
+    tableDelete: 'Elimina tabella',
   },
   tableEditor: {
     heading: 'Editor tabelle',
@@ -2607,6 +2618,9 @@ export const it: I18n = {
     contentLabel: "Content (supports %% selection, @@ cursor, and ${date} variables)",
     contentPlaceholder: "Enter Markdown or HTML snippet…",
     varsHint: "Click to insert variable:",
+    save: "Salva",
+    cancel: "Annulla",
+    confirmDelete: "Eliminare lo snippet \"{name}\"? Questa azione non può essere annullata.",
   },
   slideshowHelp: {
     hint: 'T tema · +/- dimensione testo · F schermo intero · ? aiuto · Esc esci',

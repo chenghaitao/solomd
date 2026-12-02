@@ -144,6 +144,10 @@ export const de: I18n = {
     customCss: "Eigene CSS-Datei…",
     clearCustomCss: "Eigenes CSS entfernen",
     welcomeTour: "Willkommenstour",
+    tourWelcome: "Willkommen",
+    tourSyntax: "Markdown-Syntax",
+    tourLiveEdit: "Live-Bearbeitung",
+    tourSlideshow: "Präsentationsmodus",
   },
   // 5.0 window header (Toolbar.vue)
   // 5.0 phone shell (Sidebar variant=phone, PhoneTabBar, Toolbar)
@@ -536,6 +540,12 @@ export const de: I18n = {
     wordWrap: 'Zeilenumbruch',
     lineNumbers: 'Zeilennummern',
     solidCursor: 'Durchgehender Cursor (kein Blinken)',
+    sourceLineNumbers: "Zeilennummern im Quell- / Geteilt-Modus anzeigen",
+    sourceLineNumbersHint: "Zeigt Zeilennummern automatisch in der Quell- und geteilten Ansicht an, ideal für Zeilenverweise von KI-Agenten.",
+    renderStyle: "Markdown-Darstellungsstil",
+    renderStyleDefault: "Standard (SoloMD)",
+    renderStyleGithub: "GitHub-Stil",
+    renderStyleHint: "Gilt für die Vorschau sowie für exportierte HTML- und PDF-Dateien.",
     selectionBubble: "Formatleiste über markiertem Text anzeigen",
     selectionBubbleHint: "Fett, kursiv, Code, Link, Überschriften und Listen direkt über der Auswahl – im Live- und Quelltextmodus. Jede Schaltfläche führt denselben Befehl aus wie ihr Tastenkürzel.",
     formatBar: "Formatierungsleiste über dem Editor anzeigen",
@@ -2184,6 +2194,7 @@ export const de: I18n = {
     alignCenter: 'Zentriert',
     alignRight: 'Rechtsbündig',
     more: 'Mehr',
+    tableDelete: 'Tabelle löschen',
   },
   tableEditor: {
     heading: 'Tabelleneditor',
@@ -2607,6 +2618,9 @@ export const de: I18n = {
     contentLabel: "Content (supports %% selection, @@ cursor, and ${date} variables)",
     contentPlaceholder: "Enter Markdown or HTML snippet…",
     varsHint: "Click to insert variable:",
+    save: "Speichern",
+    cancel: "Abbrechen",
+    confirmDelete: "Snippet „{name}“ wirklich löschen? Diese Aktion kann nicht rückgängig gemacht werden.",
   },
   slideshowHelp: {
     hint: 'T Design · +/- Schriftgröße · F Vollbild · ? Hilfe · Esc beenden',

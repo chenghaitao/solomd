@@ -13,6 +13,7 @@ import { requestRevealInTree } from '../composables/useFileTreeReveal';
 import { shortcutLabel } from '../lib/keybindings';
 import { revealLabelKey, usesCommandKey } from '../lib/platform';
 import { displayTabTitle, displayTabTooltip } from '../lib/tab-title';
+import { clampContextMenuPosition } from '../lib/context-menu-position';
 import { useI18n } from '../i18n';
 import Icon from './Icons.vue';
 import type { SplitDirection, Tab } from '../types';
@@ -85,10 +86,22 @@ watch(
 
 // ---- Context menu ----
 const ctxMenu = ref<{ x: number; y: number; tabId: string } | null>(null);
+const ctxMenuEl = ref<HTMLElement | null>(null);
 
 function onContextMenu(e: MouseEvent, tabId: string) {
   e.preventDefault();
-  ctxMenu.value = { x: e.clientX, y: e.clientY, tabId };
+  window.dispatchEvent(new CustomEvent('solomd:close-menus', { detail: { except: 'pane-tab-ctx' } }));
+  const rawX = e.clientX;
+  const rawY = e.clientY;
+  const est = clampContextMenuPosition(rawX, rawY, 210, 320, window.innerWidth, window.innerHeight);
+  ctxMenu.value = { x: est.x, y: est.y, tabId };
+  void nextTick(() => {
+    const el = ctxMenuEl.value;
+    if (!el || !ctxMenu.value) return;
+    const r = el.getBoundingClientRect();
+    const clamped = clampContextMenuPosition(rawX, rawY, r.width, r.height, window.innerWidth, window.innerHeight);
+    ctxMenu.value = { ...ctxMenu.value, x: clamped.x, y: clamped.y };
+  });
 }
 
 function closeCtxMenu() {
@@ -554,15 +567,32 @@ function onMiddleUp() {
   middleDragging = false;
 }
 
-// Close context menu (and the #218 tab list) on click outside
-function onDocClick() {
+// Close context menu (and the #218 tab list) on left/right click outside (#741)
+function onDocClick(e?: MouseEvent) {
+  const target = e?.target as HTMLElement | null;
+  if (target?.closest('.ctx-menu, .tab-list-pop')) return;
   if (ctxMenu.value) closeCtxMenu();
   if (tabListPos.value) tabListPos.value = null;
 }
 
-onMounted(() => document.addEventListener('click', onDocClick));
+function onGlobalCloseMenus(e: Event) {
+  const except = (e as CustomEvent<{ except?: string }>).detail?.except;
+  if (except === 'pane-tabbar-ctx') return;
+  if (ctxMenu.value) closeCtxMenu();
+  if (tabListPos.value) tabListPos.value = null;
+}
+
+onMounted(() => {
+  document.addEventListener('click', onDocClick);
+  document.addEventListener('mousedown', onDocClick, true);
+  document.addEventListener('contextmenu', onDocClick, true);
+  window.addEventListener('solomd:close-menus', onGlobalCloseMenus);
+});
 onBeforeUnmount(() => {
   document.removeEventListener('click', onDocClick);
+  document.removeEventListener('mousedown', onDocClick, true);
+  document.removeEventListener('contextmenu', onDocClick, true);
+  window.removeEventListener('solomd:close-menus', onGlobalCloseMenus);
   // Drop any drag listeners still attached if the bar unmounts mid-drag.
   teardownPointer();
   window.removeEventListener('mousemove', onMiddleMove);
@@ -726,6 +756,7 @@ onBeforeUnmount(() => {
     <Teleport to="body">
       <div
         v-if="ctxMenu"
+        ref="ctxMenuEl"
         class="ctx-menu"
         role="menu"
         :style="{ left: ctxMenu.x + 'px', top: ctxMenu.y + 'px' }"

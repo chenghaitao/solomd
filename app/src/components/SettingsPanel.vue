@@ -70,7 +70,10 @@ import Icons from './Icons.vue';
 import { getDict } from '../i18n';
 import { flatten, englishFallbackNeedles, blockMatches, normalize, queryMatcher } from '../lib/settings-search';
 import {
+  approveAndEnablePlugin,
+  computePluginTrustHash,
   getUserPlugins,
+  isPluginPendingTrust,
   saveUserPlugins,
   STARTER_PLUGIN_PRESETS,
   syncWorkspacePlugins,
@@ -106,8 +109,30 @@ function refreshUserPlugins() {
 }
 
 function toggleUserPlugin(id: string) {
+  const target = userPlugins.value.find((p) => p.id === id);
+  if (target && !target.enabled && isPluginPendingTrust(target)) {
+    trustAndEnableUserPlugin(id);
+    return;
+  }
   const next = userPlugins.value.map((p) =>
     p.id === id ? { ...p, enabled: !p.enabled } : p,
+  );
+  saveUserPlugins(next);
+  userPlugins.value = next;
+}
+
+function trustAndEnableUserPlugin(id: string) {
+  const target = userPlugins.value.find((p) => p.id === id);
+  if (!target) return;
+  const caps = (target.capabilities || []).join(', ') || 'default';
+  const msg = isZhLocale.value
+    ? `确认信任并启用工作区插件「${target.name}」吗？\n该插件包含脚本或 Webhook 动作（声明权限：${caps}）。请仅在信任该工作区来源时启用。`
+    : `Trust and enable workspace plugin "${target.name}"?\nThis plugin contains script or webhook actions (declared capabilities: ${caps}). Only approve plugins from workspaces you trust.`;
+  if (typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(msg)) {
+    return;
+  }
+  const next = userPlugins.value.map((p) =>
+    p.id === id ? approveAndEnablePlugin(p) : p,
   );
   saveUserPlugins(next);
   userPlugins.value = next;
@@ -120,11 +145,18 @@ function removeUserPlugin(id: string) {
 }
 
 async function installStarterPlugin(preset: UserPluginManifest) {
+  const installed: UserPluginManifest = {
+    ...preset,
+    enabled: true,
+    source: 'local',
+    trustRequired: false,
+    trustedHash: computePluginTrustHash(preset),
+  };
   const cur = getUserPlugins();
   const idx = cur.findIndex((p) => p.id === preset.id);
   const next = idx >= 0
-    ? cur.map((p, i) => (i === idx ? { ...preset, enabled: true } : p))
-    : [...cur, { ...preset, enabled: true }];
+    ? cur.map((p, i) => (i === idx ? installed : p))
+    : [...cur, installed];
   saveUserPlugins(next);
   userPlugins.value = next;
   const wsFolder = useWorkspaceStore().currentFolder;
@@ -1602,7 +1634,7 @@ function onSelectPdfFont(v: string) {
           <label>
             {{ settings.language === 'zh' ? '图片、图表、公式对齐方式' : 'Images, Diagrams & Math Alignment' }}
           </label>
-          <div style="display:flex;gap:6px;margin-top:6px;">
+          <div class="settings__field settings__field--seg" style="display:flex;gap:6px;justify-content:flex-end;">
             <button
               v-for="opt in (['left', 'center', 'right'] as const)"
               :key="opt"
@@ -1710,6 +1742,28 @@ function onSelectPdfFont(v: string) {
 
         <section data-cat="basics" data-basics="editor">
           <label>
+            <input type="checkbox" :checked="settings.sourceLineNumbers" @change="settings.toggleSourceLineNumbers()" />
+            {{ t('settings.sourceLineNumbers') }}
+          </label>
+          <div class="hint">{{ t('settings.sourceLineNumbersHint') }}</div>
+        </section>
+
+        <section data-cat="basics" data-basics="editor">
+          <label>
+            {{ t('settings.renderStyle') }}
+            <select
+              :value="settings.renderStyle"
+              @change="settings.setRenderStyle(($event.target as HTMLSelectElement).value as 'default' | 'github')"
+            >
+              <option value="default">{{ t('settings.renderStyleDefault') }}</option>
+              <option value="github">{{ t('settings.renderStyleGithub') }}</option>
+            </select>
+          </label>
+          <div class="hint">{{ t('settings.renderStyleHint') }}</div>
+        </section>
+
+        <section data-cat="basics" data-basics="editor">
+          <label>
             <input type="checkbox" :checked="settings.solidCursor" @change="settings.toggleSolidCursor()" />
             {{ t('settings.solidCursor') }}
           </label>
@@ -1744,6 +1798,22 @@ function onSelectPdfFont(v: string) {
             {{ isZhLocale
               ? '开启后，鼠标悬停、点击、移动光标或拖动选中文本时均不显示 #、**、图片语法、链接 URL 及「源码」按钮，体验如同 Typora 的纯粹所见即所得模式。'
               : 'When enabled, hovering, clicking, moving the cursor, or selecting text keeps #, **, image syntax, link URLs, and source buttons completely hidden — just like Typora.' }}
+          </div>
+        </section>
+
+        <section data-cat="basics" data-basics="editor">
+          <label>
+            <input
+              type="checkbox"
+              :checked="settings.hideBlankLinesInLiveEdit"
+              @change="settings.toggleHideBlankLinesInLiveEdit()"
+            />
+            {{ isZhLocale ? '实时模式下隐藏空行（贴近最终排版效果）' : 'Collapse blank lines in Live Edit (WYSIWYG layout)' }}
+          </label>
+          <div class="hint">
+            {{ isZhLocale
+              ? '开启后，实时模式下非光标所在空行将自动折叠为紧凑段距（光标移入该空行时自动展开以便编辑，不影响源码与导出）。'
+              : 'When enabled, inactive blank lines in Live Edit collapse into compact paragraph gaps (moving the cursor onto a blank line expands it for editing; source text and exports are unchanged).' }}
           </div>
         </section>
 
@@ -1799,6 +1869,26 @@ function onSelectPdfFont(v: string) {
             {{ t('settings.confirmSaveMissingFile') }}
           </label>
           <div class="hint">{{ t('settings.confirmSaveMissingFileHint') }}</div>
+        </section>
+
+        <section data-cat="basics" data-basics="editor">
+          <label>{{ isZhLocale ? '列表内粘贴多行文本' : 'Multi-line paste in lists' }}</label>
+          <select
+            :value="settings.listMultiLinePasteMode"
+            @change="settings.setListMultiLinePasteMode(($event.target as HTMLSelectElement).value as 'softBreak' | 'listItems')"
+          >
+            <option value="softBreak">
+              {{ isZhLocale ? '对齐为软换行（默认）' : 'Align as soft breaks (default)' }}
+            </option>
+            <option value="listItems">
+              {{ isZhLocale ? '每行转为同级列表项' : 'Convert each line to a sibling list item' }}
+            </option>
+          </select>
+          <div class="hint">
+            {{ isZhLocale
+              ? '在列表项内粘贴多行纯文本时，默认从第 2 行起自动缩进为软换行续行；切换为“每行转为同级列表项”后会自动补齐 - / 递增编号（表格和代码块仍保持原样缩进）。'
+              : 'When pasting multi-line text inside a list item, lines 2+ align as soft breaks by default. Switch to sibling list items to prefix each line with - or incrementing numbers (tables and fenced code blocks stay intact).' }}
+          </div>
         </section>
 
         <section data-cat="basics" data-basics="preview">
@@ -2412,9 +2502,20 @@ function onSelectPdfFont(v: string) {
               style="display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px;"
             >
               <label style="margin: 0; display: flex; align-items: center; gap: 8px; flex: 1;">
-                <input type="checkbox" :checked="pl.enabled" @change="toggleUserPlugin(pl.id)" />
+                <input
+                  type="checkbox"
+                  :checked="pl.enabled && !isPluginPendingTrust(pl)"
+                  :disabled="isPluginPendingTrust(pl)"
+                  @change="toggleUserPlugin(pl.id)"
+                />
                 <span>
                   <strong>{{ pl.name }}</strong>
+                  <span
+                    v-if="isPluginPendingTrust(pl)"
+                    style="display: inline-block; margin-left: 6px; font-size: 10px; padding: 1px 6px; border-radius: 4px; background: rgba(217, 119, 6, 0.14); color: #b45309; border: 1px solid rgba(217, 119, 6, 0.35);"
+                  >
+                    {{ isZhLocale ? '工作区插件 · 需信任批准' : 'Workspace · Trust required' }}
+                  </span>
                   <span v-if="pl.description" class="setting-hint" style="display: block; margin: 2px 0 0;">
                     {{ pl.description }}
                   </span>
@@ -2432,6 +2533,14 @@ function onSelectPdfFont(v: string) {
                   </span>
                 </span>
               </label>
+              <button
+                v-if="isPluginPendingTrust(pl)"
+                type="button"
+                style="font-size: 11px; padding: 2px 8px;"
+                @click="trustAndEnableUserPlugin(pl.id)"
+              >
+                {{ isZhLocale ? '信任并启用' : 'Trust & Enable' }}
+              </button>
               <button
                 type="button"
                 style="font-size: 11px; padding: 2px 8px;"
@@ -4166,6 +4275,14 @@ select:focus {
 .settings__field--num {
   width: 76px;
   font-variant-numeric: tabular-nums;
+}
+/* #717 — Segmented button rows share the inline right-hand grid slot of
+   .settings__field without inheriting text-input background/padding/height. */
+.settings__field--seg {
+  height: auto;
+  padding: 0;
+  background: transparent;
+  border-radius: 0;
 }
 select {
   width: 100%;

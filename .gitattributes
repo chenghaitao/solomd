@@ -9,3 +9,8 @@
 # active console codepage (936 on a Chinese Windows), so a UTF-8 comment can
 # consume a CR byte even with the endings right. See the header of build.bat.
 *.bat text eol=crlf
+
+# Shell scripts must stay LF on checkout too: v547-issues.test.ts asserts LF
+# endings on the Linux/Flatpak build scripts, and a Windows clone with
+# core.autocrlf=true would otherwise rewrite them to CRLF and fail the test.
+*.sh text eol=lf

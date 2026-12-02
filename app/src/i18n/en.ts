@@ -144,6 +144,10 @@ export const en = {
     customCss: "Custom CSS File…",
     clearCustomCss: "Clear Custom CSS",
     welcomeTour: "Welcome Tour",
+    tourWelcome: "Welcome",
+    tourSyntax: "Markdown Syntax",
+    tourLiveEdit: "Live Edit",
+    tourSlideshow: "Slideshow Mode",
   },
   // 5.0 window header (Toolbar.vue)
   // 5.0 phone shell (Sidebar variant=phone, PhoneTabBar, Toolbar)
@@ -539,6 +543,12 @@ export const en = {
     wordWrap: 'Word Wrap',
     lineNumbers: 'Line Numbers',
     solidCursor: 'Solid cursor (no blinking)',
+    sourceLineNumbers: "Show line numbers in Source / Split mode",
+    sourceLineNumbersHint: "Automatically displays line numbers in Source and Split views so you can jump directly to line numbers referenced by AI agents.",
+    renderStyle: "Markdown Render Style",
+    renderStyleDefault: "Default (SoloMD)",
+    renderStyleGithub: "GitHub Style",
+    renderStyleHint: "Applies to Preview as well as exported HTML and PDF documents.",
     selectionBubble: "Show a format bar over selected text",
     selectionBubbleHint: "Bold, italic, code, link, headings and lists right above a selection, in live and source modes. Every button runs the same command as its shortcut.",
     formatBar: "Show the formatting toolbar above the editor",
@@ -2213,6 +2223,7 @@ export const en = {
     alignCenter: 'Align center',
     alignRight: 'Align right',
     more: 'More',
+    tableDelete: 'Delete table',
   },
   tableEditor: {
     heading: 'Table editor',
@@ -2636,6 +2647,9 @@ export const en = {
     contentLabel: "Content (supports %% selection, @@ cursor, and ${date} variables)",
     contentPlaceholder: "Enter Markdown or HTML snippet…",
     varsHint: "Click to insert variable:",
+    save: "Save",
+    cancel: "Cancel",
+    confirmDelete: "Delete snippet \"{name}\"? This action cannot be undone.",
   },
   slideshowHelp: {
     hint: 'T theme · +/- zoom · F fullscreen · ? help · Esc exit',

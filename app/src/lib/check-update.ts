@@ -242,7 +242,7 @@ export interface DownloadUpdateOptions {
 export async function downloadAndInstallUpdate(
   version: string,
   opts: DownloadUpdateOptions = {},
-): Promise<boolean> {
+): Promise<boolean | 'portable'> {
   if (activeUpdateDownload) return false;
   activeUpdateDownload = true;
   let unlisten: (() => void) | null = null;
@@ -254,12 +254,12 @@ export async function downloadAndInstallUpdate(
         cb(ev.payload);
       });
     }
-    await invoke<string>('download_and_install_update', {
+    const res = await invoke<string>('download_and_install_update', {
       version,
       preferCn,
       channel: opts.channel ?? DEFAULT_CHANNEL,
     });
-    return true;
+    return typeof res === 'string' && res.startsWith('portable:') ? 'portable' : true;
   } catch (e) {
     // A user-initiated cancel is not a failure: no release page, no error.
     if (String(e).toLowerCase().includes('cancelled')) return false;

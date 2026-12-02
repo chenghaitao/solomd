@@ -144,6 +144,10 @@ export const es: I18n = {
     customCss: "Archivo CSS personalizado…",
     clearCustomCss: "Quitar CSS personalizado",
     welcomeTour: "Recorrido de bienvenida",
+    tourWelcome: "Bienvenida",
+    tourSyntax: "Sintaxis Markdown",
+    tourLiveEdit: "Edición en vivo",
+    tourSlideshow: "Modo presentación",
   },
   // 5.0 window header (Toolbar.vue)
   // 5.0 phone shell (Sidebar variant=phone, PhoneTabBar, Toolbar)
@@ -536,6 +540,12 @@ export const es: I18n = {
     wordWrap: 'Ajuste de línea',
     lineNumbers: 'Números de línea',
     solidCursor: 'Cursor fijo (sin parpadeo)',
+    sourceLineNumbers: "Mostrar números de línea en modo Código / Dividido",
+    sourceLineNumbersHint: "Muestra automáticamente los números de línea en vista Código y Dividida para localizar rápido líneas indicadas por agentes de IA.",
+    renderStyle: "Estilo de renderizado Markdown",
+    renderStyleDefault: "Predeterminado (SoloMD)",
+    renderStyleGithub: "Estilo GitHub",
+    renderStyleHint: "Se aplica a la vista previa y a las exportaciones HTML y PDF.",
     selectionBubble: "Mostrar una barra de formato sobre el texto seleccionado",
     selectionBubbleHint: "Negrita, cursiva, código, enlace, títulos y listas justo encima de la selección, en los modos en vivo y código fuente. Cada botón ejecuta el mismo comando que su atajo.",
     formatBar: "Mostrar la barra de formato sobre el editor",
@@ -2184,6 +2194,7 @@ export const es: I18n = {
     alignCenter: 'Centrar',
     alignRight: 'Alinear a la derecha',
     more: 'Más',
+    tableDelete: 'Eliminar tabla',
   },
   tableEditor: {
     heading: 'Editor de tablas',
@@ -2607,6 +2618,9 @@ export const es: I18n = {
     contentLabel: "Content (supports %% selection, @@ cursor, and ${date} variables)",
     contentPlaceholder: "Enter Markdown or HTML snippet…",
     varsHint: "Click to insert variable:",
+    save: "Guardar",
+    cancel: "Cancelar",
+    confirmDelete: "¿Eliminar el fragmento «{name}»? Esta acción no se puede deshacer.",
   },
   slideshowHelp: {
     hint: 'T tema · +/- tamaño del texto · F pantalla completa · ? ayuda · Esc salir',

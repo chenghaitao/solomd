@@ -7,8 +7,15 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 // `.ts` extension, not the usual extension-less style: this module is covered
 // by src/lib/image-resolve.test.ts, which the fork's `node --test` runner loads
-// directly (see the note in markdown.ts).
+// directly (see the note in markdown.ts). Same for remote-image-cache (#754):
+// node's ESM resolver needs the explicit extension.
 import { localPathFromHref } from './file-link.ts';
+import {
+  getCachedRemoteImageUrl,
+  installRemoteImageCache,
+  isRemoteHttpImageUrl,
+  warmRemoteImage,
+} from './remote-image-cache.ts';
 
 /**
  * Normalize a filesystem path so `convertFileSrc` produces a URL the
@@ -240,7 +247,15 @@ export function resolveImageSrc(
   filePath?: string,
 ): string {
   const resolved = resolveImagePath(src, imageRoot, filePath);
-  // If it's still a remote/data/blob URL, return as-is
+  // #754 — Serve already-cached remote http(s) images from memory blob URLs
+  // so tab switches never re-fetch over the network (and still work offline).
+  if (isRemoteHttpImageUrl(resolved)) {
+    const cached = getCachedRemoteImageUrl(resolved);
+    if (cached) return cached;
+    void warmRemoteImage(resolved);
+    return resolved;
+  }
+  // If it's still a data/blob/asset URL, return as-is
   if (/^(https?|data|blob|asset|tauri):/i.test(resolved)) return resolved;
   if (resolved.startsWith('saf:')) {
     return safImageDataUrlCache.get(resolved) ?? TRANSPARENT_PIXEL;
@@ -282,7 +297,9 @@ export function rewriteImageUrls(
   rawHtml: string,
   imageRoot: string | null,
   filePath?: string,
+  opts?: { useRemoteCache?: boolean },
 ): string {
+  const useRemoteCache = opts?.useRemoteCache === true;
   return rawHtml.replace(
     /(<img[^>]*\bsrc=)(["'])([^"']*)\2/gi,
     (_match, prefix: string, q: string, src: string) => {
@@ -291,8 +308,22 @@ export function rewriteImageUrls(
       // `%25E6…` — a double-encoded path that 404s, so images under a Chinese
       // (or space-containing) folder never load (顾河 report, Typora `./images/
       // <笔记名>/` paths). Decode the local path first so it's encoded exactly
-      // once — mirroring rewriteLinkUrls. Remote/data/asset URLs are left alone.
+      // once — mirroring rewriteLinkUrls. Remote/data/asset URLs are left alone
+      // unless live UI caching (`useRemoteCache: true`, #754) is opted in.
       if (!src || /^(https?|data|blob|asset|tauri):/i.test(src)) {
+        if (useRemoteCache && isRemoteHttpImageUrl(src)) {
+          const decoded = decodeHtmlAttr(src);
+          const cached = getCachedRemoteImageUrl(decoded);
+          const remotePrefix = prefix.replace(
+            /^<img\b/i,
+            `<img data-solomd-remote-src="${encodeHtmlAttr(decoded)}"`,
+          );
+          if (cached) {
+            return `${remotePrefix}${q}${cached}${q}`;
+          }
+          void warmRemoteImage(decoded);
+          return `${remotePrefix}${q}${src}${q}`;
+        }
         return `${prefix}${q}${src}${q}`;
       }
       const resolved = resolveImageSrcWithMeta(src, imageRoot, filePath);
@@ -490,6 +521,9 @@ export async function inlineLocalImages(
 }
 
 export function installSvgImageFallbacks(root: ParentNode): void {
+  // #754 — Warm & bind in-memory cache for remote http(s) images in the same pass
+  // so every Preview / Live Edit surface shares zero-reload tab-switch caching.
+  installRemoteImageCache(root);
   const images = root.querySelectorAll<HTMLImageElement>('img[data-solomd-local-src]');
   for (const img of Array.from(images)) {
     if (img.dataset.solomdSvgFallbackBound === '1') continue;

@@ -144,6 +144,10 @@ export const pl: I18n = {
     customCss: "Własny plik CSS…",
     clearCustomCss: "Wyczyść własny CSS",
     welcomeTour: "Przewodnik powitalny",
+    tourWelcome: "Witamy",
+    tourSyntax: "Składnia Markdown",
+    tourLiveEdit: "Edycja na żywo",
+    tourSlideshow: "Tryb prezentacji",
   },
   // 5.0 window header (Toolbar.vue)
   // 5.0 phone shell (Sidebar variant=phone, PhoneTabBar, Toolbar)
@@ -536,6 +540,12 @@ export const pl: I18n = {
     wordWrap: 'Zawijanie wierszy',
     lineNumbers: 'Numery wierszy',
     solidCursor: 'Stały kursor (bez migania)',
+    sourceLineNumbers: "Pokaż numery linii w trybie Źródła / Podzielonym",
+    sourceLineNumbersHint: "Automatycznie wyświetla numery linii w widoku źródła i podzielonym.",
+    renderStyle: "Styl renderowania Markdown",
+    renderStyleDefault: "Domyślny (SoloMD)",
+    renderStyleGithub: "Styl GitHub",
+    renderStyleHint: "Dotyczy podglądu oraz eksportu do HTML i PDF.",
     selectionBubble: "Pokazuj pasek formatowania nad zaznaczonym tekstem",
     selectionBubbleHint: "Pogrubienie, kursywa, kod, link, nagłówki i listy tuż nad zaznaczeniem, w trybie na żywo i źródłowym. Każdy przycisk wykonuje to samo polecenie co jego skrót.",
     formatBar: "Pokaż pasek formatowania nad edytorem",
@@ -2201,6 +2211,7 @@ export const pl: I18n = {
     alignCenter: 'Wyśrodkuj',
     alignRight: 'Wyrównaj do prawej',
     more: 'Więcej',
+    tableDelete: 'Usuń tabelę',
   },
   tableEditor: {
     heading: 'Edytor tabel',
@@ -2624,6 +2635,9 @@ export const pl: I18n = {
     contentLabel: "Content (supports %% selection, @@ cursor, and ${date} variables)",
     contentPlaceholder: "Enter Markdown or HTML snippet…",
     varsHint: "Click to insert variable:",
+    save: "Zapisz",
+    cancel: "Anuluj",
+    confirmDelete: "Usunąć fragment „{name}”? Tej operacji nie można cofnąć.",
   },
   slideshowHelp: {
     hint: 'T motyw · +/- rozmiar tekstu · F pełny ekran · ? pomoc · Esc wyjście',

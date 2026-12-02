@@ -144,6 +144,10 @@ export const sv: I18n = {
     customCss: "Egen CSS-fil…",
     clearCustomCss: "Rensa egen CSS",
     welcomeTour: "Välkomstguide",
+    tourWelcome: "Välkommen",
+    tourSyntax: "Markdown-syntax",
+    tourLiveEdit: "Direktredigering",
+    tourSlideshow: "Presentationsläge",
   },
   // 5.0 window header (Toolbar.vue)
   // 5.0 phone shell (Sidebar variant=phone, PhoneTabBar, Toolbar)
@@ -536,6 +540,12 @@ export const sv: I18n = {
     wordWrap: 'Radbrytning',
     lineNumbers: 'Radnummer',
     solidCursor: 'Fast markör (utan blinkning)',
+    sourceLineNumbers: "Visa radnummer i Käll- / Delat läge",
+    sourceLineNumbersHint: "Visar radnummer automatiskt i käll- och delad vy.",
+    renderStyle: "Markdown-renderingsstil",
+    renderStyleDefault: "Standard (SoloMD)",
+    renderStyleGithub: "GitHub-stil",
+    renderStyleHint: "Gäller förhandsgranskning samt exporterad HTML och PDF.",
     selectionBubble: "Visa ett formatfält över markerad text",
     selectionBubbleHint: "Fetstil, kursiv, kod, länk, rubriker och listor direkt ovanför markeringen, i live- och källkodsläge. Varje knapp kör samma kommando som sitt kortkommando.",
     formatBar: "Visa formateringsfältet ovanför redigeraren",
@@ -2201,6 +2211,7 @@ export const sv: I18n = {
     alignCenter: 'Centrera',
     alignRight: 'Högerjustera',
     more: 'Mer',
+    tableDelete: 'Ta bort tabell',
   },
   tableEditor: {
     heading: 'Tabellredigerare',
@@ -2624,6 +2635,9 @@ export const sv: I18n = {
     contentLabel: "Content (supports %% selection, @@ cursor, and ${date} variables)",
     contentPlaceholder: "Enter Markdown or HTML snippet…",
     varsHint: "Click to insert variable:",
+    save: "Spara",
+    cancel: "Avbryt",
+    confirmDelete: "Ta bort kodsnutten \"{name}\"? Detta kan inte ångras.",
   },
   slideshowHelp: {
     hint: 'T tema · +/- textstorlek · F helskärm · ? hjälp · Esc avsluta',

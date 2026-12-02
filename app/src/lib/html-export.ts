@@ -9,6 +9,7 @@
  */
 import { renderMarkdown, extractImageRoot } from './markdown';
 import { inlineLocalImages, rewriteLinkUrls, rewriteImageUrls, type BinaryReader } from './image-resolve';
+import { buildGithubMarkdownCss, type RenderStylePreset } from './github-markdown-style';
 import { inlineDiagramsInHtml } from './diagram-export';
 import { hasKatex, standaloneKatexCss } from './katex-standalone';
 import { loadRenderDeps } from './render-deps';
@@ -1585,6 +1586,8 @@ export interface StandaloneHtmlInput {
   topicNav?: boolean;
   /** #624 — alignment for images, diagrams, and display math blocks (`left` | `center` | `right`). */
   mediaAlign?: 'left' | 'center' | 'right';
+  /** #756 — Markdown rendering preset ('default' or 'github'). */
+  renderStyle?: RenderStylePreset;
   /** Optional UI language ('zh' | 'en', defaults to auto-detecting CJK). */
   lang?: string;
 }
@@ -1660,11 +1663,13 @@ export async function buildStandaloneHtml(input: StandaloneHtmlInput): Promise<s
     };
   }
   const alignCss = exportMediaAlignCss(input.mediaAlign);
+  const githubCss = input.renderStyle === 'github' ? buildGithubMarkdownCss('body.preview-content') : '';
+  const combinedExtraCss = [githubCss, customCss, alignCss].filter(Boolean).join('\n');
   return HTML_TEMPLATE(
     input.title,
     body,
     headCss,
-    customCss ? `${customCss}\n${alignCss}` : alignCss,
+    combinedExtraCss,
     bodyClasses,
     navOptions,
     input.contentWidth,
@@ -1682,8 +1687,18 @@ export function exportMediaAlignCss(align?: 'left' | 'center' | 'right'): string
   const mLeft = a === 'left' ? '0' : 'auto';
   const mRight = a === 'right' ? '0' : 'auto';
   return `
+.solomd-print-content,
+.pdf-page,
+.img-page,
+.preview-content {
+  --media-align: ${a};
+  --media-margin-left: ${mLeft};
+  --media-margin-right: ${mRight};
+}
 p:has(> img:only-child),
 p:has(> a:only-child > img:only-child),
+div[data-source-line]:has(> img:only-child),
+div[data-source-line]:has(> a:only-child > img:only-child),
 figure,
 .md-diagram,
 .mermaid-wrap,
@@ -1700,11 +1715,20 @@ p:has(> a:only-child > img:only-child) > a > img,
 figure > img {
   display: inline-block;
 }
-/* #704 — Block + auto-margin alignment for standalone images inside <p> / <figure>
-   so PDF print engines and EPUB readers that lack CSS :has() support still honor
-   left / center / right media alignment reliably. */
+/* #704 / #734 — Block + auto-margin alignment for standalone images inside
+   <p> / <figure> / <div data-source-line> / <li> so PDF print engines and EPUB
+   readers (with or without CSS :has() support, and for raw HTML <img> tags)
+   always honor left / center / right export media alignment reliably. */
 p > img:only-child,
 p > a:only-child > img:only-child,
+p > br + img,
+p > br + a:has(> img:only-child) > img,
+div[data-source-line] > img,
+div[data-source-line] > a:only-child > img,
+div[data-source-line] > figure > img,
+li > img:only-child,
+li > br + img,
+li > br + a:has(> img:only-child) > img,
 figure > img,
 .preview-content > img,
 .solomd-print-content > img,

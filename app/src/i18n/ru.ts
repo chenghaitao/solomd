@@ -144,6 +144,10 @@ export const ru: I18n = {
     customCss: "Свой CSS-файл…",
     clearCustomCss: "Очистить свой CSS",
     welcomeTour: "Приветственный тур",
+    tourWelcome: "Добро пожаловать",
+    tourSyntax: "Синтаксис Markdown",
+    tourLiveEdit: "Живое редактирование",
+    tourSlideshow: "Режим презентации",
   },
   // 5.0 window header (Toolbar.vue)
   // 5.0 phone shell (Sidebar variant=phone, PhoneTabBar, Toolbar)
@@ -536,6 +540,12 @@ export const ru: I18n = {
     wordWrap: 'Перенос строк',
     lineNumbers: 'Номера строк',
     solidCursor: 'Немигающий курсор',
+    sourceLineNumbers: "Показывать номера строк в режиме Исходника / Разделения",
+    sourceLineNumbersHint: "Автоматически отображает номера строк в режиме исходного кода и разделённого просмотра.",
+    renderStyle: "Стиль рендеринга Markdown",
+    renderStyleDefault: "По умолчанию (SoloMD)",
+    renderStyleGithub: "Стиль GitHub",
+    renderStyleHint: "Применяется к предпросмотру и экспорту в HTML и PDF.",
     selectionBubble: "Показывать панель форматирования над выделенным текстом",
     selectionBubbleHint: "Жирный, курсив, код, ссылка, заголовки и списки прямо над выделением — в режимах live и исходного кода. Каждая кнопка выполняет ту же команду, что и её сочетание клавиш.",
     formatBar: "Показывать панель форматирования над редактором",
@@ -2175,6 +2185,7 @@ export const ru: I18n = {
     alignCenter: 'Выровнять по центру',
     alignRight: 'Выровнять по правому краю',
     more: 'Ещё',
+    tableDelete: 'Удалить таблицу',
   },
   tableEditor: {
     heading: 'Редактор таблиц',
@@ -2598,6 +2609,9 @@ export const ru: I18n = {
     contentLabel: "Content (supports %% selection, @@ cursor, and ${date} variables)",
     contentPlaceholder: "Enter Markdown or HTML snippet…",
     varsHint: "Click to insert variable:",
+    save: "Сохранить",
+    cancel: "Отмена",
+    confirmDelete: "Удалить сниппет «{name}»? Это действие нельзя отменить.",
   },
   slideshowHelp: {
     hint: 'T тема · +/- размер текста · F полный экран · ? справка · Esc выход',

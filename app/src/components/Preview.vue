@@ -21,6 +21,8 @@ import { useTabsStore } from '../stores/tabs';
 import PreviewSearch from './PreviewSearch.vue';
 import { applySearchMarksIn, clearSearchMarksIn } from '../lib/preview-search-hits';
 import { attachCodeCopyButtons as attachSharedCodeCopyButtons } from '../lib/code-copy';
+import { serializePreviewRangeWithTable } from '../lib/preview-copy';
+import { syncGithubRenderStyleTag } from '../lib/github-markdown-style';
 import { writePngToClipboard } from '../lib/image-clipboard';
 import { previewScrollMemory, tabTopLineMemory, tabViewportAnchorMemory } from '../lib/scroll-memory';
 
@@ -180,6 +182,16 @@ function onMathKeydown(e: KeyboardEvent) {
 
 const renderDepsVersion = useRenderDepsVersion();
 
+// #756 — Keep the scoped GitHub Markdown stylesheet synchronized whenever the
+// user toggles between "Default" and "GitHub" render style.
+watch(
+  () => settings.renderStyle,
+  (style) => {
+    syncGithubRenderStyleTag(style === 'github');
+  },
+  { immediate: true },
+);
+
 const html = computed(() => {
   // #141 — establish a reactive dep on the hard-breaks toggle so flipping the
   // setting re-renders immediately (renderMarkdown reads the md singleton's
@@ -193,7 +205,9 @@ const html = computed(() => {
   // And for KaTeX / highlight.js arriving after the first render.
   void renderDepsVersion.value;
   const source = props.source || '';
-  return rewriteImageUrls(renderMarkdown(source), extractImageRoot(source), props.filePath);
+  return rewriteImageUrls(renderMarkdown(source), extractImageRoot(source), props.filePath, {
+    useRemoteCache: true,
+  });
 });
 
 // v4.10 issue #163 — render ```plantuml fences through the configured
@@ -1033,35 +1047,17 @@ function onHostScroll() {
   });
 }
 
-// #189 — copying rendered content into mail clients / rich editors dropped
-// the table borders: the copied HTML referenced our stylesheet classes,
-// which don't travel with the clipboard. When the selection contains a
-// table, rewrite the text/html clipboard flavor with the essential styles
-// inlined (neutral light palette — the paste target is typically a white
-// document regardless of the app theme).
+// #189 / #739 — copying rendered content into WeChat MP / mail clients / rich
+// editors dropped table borders AND (previously) stripped computed typography
+// styles from headings/paragraphs surrounding the table. Inline both computed
+// styles and crisp table borders whenever the selection includes a <table>.
 function onPreviewCopy(e: ClipboardEvent) {
   const sel = window.getSelection();
   if (!sel || sel.isCollapsed || !e.clipboardData) return;
   const range = sel.getRangeAt(0);
-  const frag = range.cloneContents();
-  if (!frag.querySelector('table')) return;
-  const wrap = document.createElement('div');
-  wrap.appendChild(frag);
-  for (const table of Array.from(wrap.querySelectorAll('table'))) {
-    table.setAttribute(
-      'style',
-      'border-collapse:collapse;border-spacing:0;' + (table.getAttribute('style') || ''),
-    );
-    for (const cell of Array.from(table.querySelectorAll('th,td'))) {
-      const isHeader = cell.tagName === 'TH';
-      cell.setAttribute(
-        'style',
-        `border:1px solid #c9c9c9;padding:6px 12px;${isHeader ? 'background:#f2f2f2;font-weight:600;' : ''}` +
-          (cell.getAttribute('style') || ''),
-      );
-    }
-  }
-  e.clipboardData.setData('text/html', wrap.innerHTML);
+  const html = serializePreviewRangeWithTable(range, host.value);
+  if (!html) return;
+  e.clipboardData.setData('text/html', html);
   e.clipboardData.setData('text/plain', sel.toString());
   e.preventDefault();
 }
@@ -1091,6 +1087,7 @@ defineExpose({ scrollToLine, openSearch });
       :class="{
         'preview-content--fit': settings.previewFitWidth,
         'preview-content--reading': skin === 'reading',
+        'preview-content--github': settings.renderStyle === 'github',
         'cb-numbered-on': settings.codeBlockLineNumbers,
         'cb-wrap-on': settings.codeBlockWrap,
       }"
@@ -1331,6 +1328,14 @@ defineExpose({ scrollToLine, openSearch });
 :where(.preview-content) ul,
 :where(.preview-content) ol {
   padding-left: 1.8em;
+  margin: var(--paragraph-spacing, 0.9em) 0;
+}
+:where(.preview-content) li > ul,
+:where(.preview-content) li > ol {
+  margin: 0.2em 0;
+}
+:where(.preview-content) li > p {
+  margin: 0.25em 0;
 }
 :where(.preview-content) ol > li {
   padding-left: 0.2em;
@@ -1402,6 +1407,20 @@ defineExpose({ scrollToLine, openSearch });
 :where(.preview-content) p:has(> img:only-child),
 :where(.preview-content) p:has(> a:only-child > img:only-child) {
   text-align: var(--media-align, left);
+}
+:where(.preview-content) > img,
+:where(.preview-content) > div[data-source-line] > img,
+:where(.preview-content) > a:only-child > img,
+:where(.preview-content) > div[data-source-line] > a:only-child > img,
+:where(.preview-content) > figure > img,
+:where(.preview-content) > div[data-source-line] > figure > img,
+:where(.preview-content) p > br + img,
+:where(.preview-content) p > br + a:has(> img:only-child) > img,
+:where(.preview-content) li > br + img,
+:where(.preview-content) li > br + a:has(> img:only-child) > img {
+  display: block;
+  margin-left: var(--media-margin-left, 0);
+  margin-right: var(--media-margin-right, auto);
 }
 :where(.preview-content) img {
   max-width: 100%;

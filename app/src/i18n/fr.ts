@@ -144,6 +144,10 @@ export const fr: I18n = {
     customCss: "Fichier CSS personnalisé…",
     clearCustomCss: "Effacer le CSS personnalisé",
     welcomeTour: "Visite guidée",
+    tourWelcome: "Bienvenue",
+    tourSyntax: "Syntaxe Markdown",
+    tourLiveEdit: "Édition en direct",
+    tourSlideshow: "Mode présentation",
   },
   // 5.0 window header (Toolbar.vue)
   // 5.0 phone shell (Sidebar variant=phone, PhoneTabBar, Toolbar)
@@ -536,6 +540,12 @@ export const fr: I18n = {
     wordWrap: 'Retour à la ligne',
     lineNumbers: 'Numéros de ligne',
     solidCursor: 'Curseur fixe (sans clignotement)',
+    sourceLineNumbers: "Afficher les numéros de ligne en mode Source / Partagé",
+    sourceLineNumbersHint: "Affiche automatiquement les numéros de ligne en vue Source et Partagée pour repérer facilement les lignes indiquées par un agent IA.",
+    renderStyle: "Style de rendu Markdown",
+    renderStyleDefault: "Par défaut (SoloMD)",
+    renderStyleGithub: "Style GitHub",
+    renderStyleHint: "S’applique à l’aperçu ainsi qu’aux exports HTML et PDF.",
     selectionBubble: "Afficher une barre de mise en forme sur le texte sélectionné",
     selectionBubbleHint: "Gras, italique, code, lien, titres et listes juste au-dessus de la sélection, en mode direct et source. Chaque bouton exécute la même commande que son raccourci.",
     formatBar: "Afficher la barre de mise en forme au-dessus de l’éditeur",
@@ -2184,6 +2194,7 @@ export const fr: I18n = {
     alignCenter: 'Centrer',
     alignRight: 'Aligner à droite',
     more: 'Plus',
+    tableDelete: 'Supprimer le tableau',
   },
   tableEditor: {
     heading: 'Éditeur de tableau',
@@ -2607,6 +2618,9 @@ export const fr: I18n = {
     contentLabel: "Content (supports %% selection, @@ cursor, and ${date} variables)",
     contentPlaceholder: "Enter Markdown or HTML snippet…",
     varsHint: "Click to insert variable:",
+    save: "Enregistrer",
+    cancel: "Annuler",
+    confirmDelete: "Supprimer le snippet « {name} » ? Cette action est irréversible.",
   },
   slideshowHelp: {
     hint: 'T thème · +/- taille du texte · F plein écran · ? aide · Esc quitter',

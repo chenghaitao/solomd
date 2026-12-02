@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { open as openDialog, confirm as confirmDialog } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { useSettingsStore } from '../stores/settings';
 import { useWorkspaceStore } from '../stores/workspace';
@@ -37,6 +37,22 @@ const vaultSyncBusyId = ref('');
 
 function openSyncConflicts() {
   window.dispatchEvent(new CustomEvent('solomd:open-sync-conflicts'));
+}
+
+async function confirmPushConflict(msg: string): Promise<boolean> {
+  if (!msg.includes('检测到多端并发修改') && !/concurrent modification/i.test(msg)) {
+    return false;
+  }
+  const isZh = settings.language === 'zh';
+  const promptMsg = isZh
+    ? `${msg}\n\n是否立即从云端同步下载并处理冲突？`
+    : `${msg}\n\nPull from cloud now to merge conflicts?`;
+  return confirmDialog(promptMsg, {
+    title: isZh ? '同步冲突保护' : 'Sync Conflict Protection',
+    kind: 'warning',
+    okLabel: isZh ? '立即同步下载' : 'Pull Now',
+    cancelLabel: isZh ? '稍后处理' : 'Later',
+  }).catch(() => window.confirm(promptMsg));
 }
 
 interface SyncProgressPayload {
@@ -620,6 +636,11 @@ async function pushCloudApi() {
     apiStatusKind.value = 'err';
     finishChannelProgress('cloud_api', false, `❌ ${msg}`);
     toasts.error(msg);
+    if (await confirmPushConflict(msg)) {
+      apiPushing.value = false;
+      void pullCloudApi();
+      return;
+    }
   } finally {
     apiPushing.value = false;
   }
@@ -659,6 +680,9 @@ async function pullCloudApi() {
     toasts.success(res.message);
     window.dispatchEvent(new CustomEvent('solomd:remote-pulled'));
     window.dispatchEvent(new CustomEvent('solomd:snapshot-saved'));
+    if (/(?:冲突|conflict)/i.test(res.message)) {
+      window.dispatchEvent(new CustomEvent('solomd:open-sync-conflicts'));
+    }
   } catch (e) {
     const msg = String((e as Error)?.message ?? e);
     apiStatusText.value = msg;
@@ -775,6 +799,11 @@ async function pushWorkspace() {
     statusKind.value = 'err';
     finishChannelProgress('webdav', false, `❌ ${msg}`);
     toasts.error(msg);
+    if (await confirmPushConflict(msg)) {
+      pushing.value = false;
+      void pullWorkspace();
+      return;
+    }
   } finally {
     pushing.value = false;
   }
@@ -814,6 +843,9 @@ async function pullWorkspace() {
     toasts.success(res.message);
     window.dispatchEvent(new CustomEvent('solomd:remote-pulled'));
     window.dispatchEvent(new CustomEvent('solomd:snapshot-saved'));
+    if (/(?:冲突|conflict)/i.test(res.message)) {
+      window.dispatchEvent(new CustomEvent('solomd:open-sync-conflicts'));
+    }
   } catch (e) {
     const msg = String((e as Error)?.message ?? e);
     statusText.value = msg;
@@ -908,6 +940,11 @@ async function pushCloudVault() {
     vaultStatusKind.value = 'err';
     finishChannelProgress('local_vault', false, `❌ ${msg}`);
     toasts.error(msg);
+    if (await confirmPushConflict(msg)) {
+      vaultPushing.value = false;
+      void pullCloudVault();
+      return;
+    }
   } finally {
     vaultPushing.value = false;
   }
@@ -944,6 +981,9 @@ async function pullCloudVault() {
     toasts.success(res.message);
     window.dispatchEvent(new CustomEvent('solomd:remote-pulled'));
     window.dispatchEvent(new CustomEvent('solomd:snapshot-saved'));
+    if (/(?:冲突|conflict)/i.test(res.message)) {
+      window.dispatchEvent(new CustomEvent('solomd:open-sync-conflicts'));
+    }
   } catch (e) {
     const msg = String((e as Error)?.message ?? e);
     vaultStatusText.value = msg;

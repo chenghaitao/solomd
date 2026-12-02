@@ -64,6 +64,12 @@ import {
 } from '../lib/editor-commands';
 import { CursorHistoryQueue } from '../lib/cursor-history';
 import { caretRowInfo, caretTopPx, caretPointPx, lastVisualRowStart, firstVisualRowEnd, measureLineHeights, offsetAtPoint, selectionBoxPx } from '../lib/textarea-metrics';
+import {
+  safeCursorLineBoundaryBackward,
+  safeSelectLineBoundaryBackward,
+  safeCursorLineBoundaryForward,
+  safeSelectLineBoundaryForward,
+} from '../lib/cm-line-boundary';
 import { activeParagraphLines, lineAt } from '../lib/focus-paragraph';
 import { transformCase, nextCaseInCycle, caseTargetRange, type CaseMode } from '../lib/text-case';
 import { applyFormat, applyHighlightColor, FORMAT_KINDS, listIndentEdit, type FormatKind } from '../lib/md-format';
@@ -149,7 +155,7 @@ import { computeListContinuation, computeListSoftBreak, isLazyListContinuationLi
 import { listContinuationKeymap } from '../lib/cm-list-continuation';
 import SelectionBubble, { type BubbleSelection } from './SelectionBubble.vue';
 import TableToolbar from './TableToolbar.vue';
-import { applyTableAction, cellStart, colAfterAction, rowAfterAction, tableAt, type TableAction, type TableToolbarState } from '../lib/table-toolbar';
+import { applyTableAction, cellStart, colAfterAction, rowAfterAction, tableAt, tableDeleteRange, type TableAction, type TableToolbarState } from '../lib/table-toolbar';
 import { lineContext, nextHeadingKind, type Box } from '../lib/selection-bubble';
 import EditorContextMenu, { type EditorMenuAction, type EditorMenuSpell } from './EditorContextMenu.vue';
 import { lookupMisspelling, addToSpellDict } from '../lib/spell-suggest';
@@ -262,6 +268,7 @@ function imagePasteOpts(): ImagePasteOptions {
     getAssetsDirName: () => settings.assetsDirName,
     getCustomPath: () => settings.attachmentCustomPath,
     getPastedImageFormat: () => settings.pastedImageFormat,
+    getListMultiLinePasteMode: () => settings.listMultiLinePasteMode,
     getUploader: (filename: string) =>
       resolveUploader(settings as unknown as ImageUploadSettings, filename),
     notify: (kind, key, params) => {
@@ -788,20 +795,28 @@ const plainEditorStyle = computed(() => ({
 // them, not only when the gutter is visible.
 const plainLineHeights = ref<number[]>([]);
 const plainScrollTop = ref(0);
+// #753 — Show line numbers automatically in Source / Split modes when
+// `sourceLineNumbers` is enabled (default ON), while keeping Live / WYSIWYG
+// clean unless the global `showLineNumbers` toggle is turned on.
+const effectiveShowLineNumbers = computed(
+  () =>
+    settings.showLineNumbers ||
+    (settings.sourceLineNumbers && (settings.viewMode === 'edit' || settings.viewMode === 'split')),
+);
 const plainMetricsEnabled = computed(
   () =>
     usePlainWindowsEditor &&
     !plainLiveEnabled.value &&
     // #316 — the focus shade and the drawn caret take their y from the same
     // measured line tops, so they keep the metrics warm too.
-    (settings.showLineNumbers ||
+    (effectiveShowLineNumbers.value ||
       settings.viewMode === 'split' ||
       props.typewriterMode ||
       props.focusMode ||
       settings.solidCursor),
 );
 const plainGutterEnabled = computed(
-  () => plainMetricsEnabled.value && settings.showLineNumbers,
+  () => plainMetricsEnabled.value && effectiveShowLineNumbers.value,
 );
 const plainGutterWidth = computed(
   () => `${Math.max(String(plainLineHeights.value.length).length, 2)}ch`,
@@ -859,7 +874,7 @@ watch(
 );
 watch(plainText, schedulePlainGutter);
 watch(
-  () => [settings.wordWrap, settings.fontSize, settings.fontFamily, settings.showLineNumbers],
+  () => [settings.wordWrap, settings.fontSize, settings.fontFamily, effectiveShowLineNumbers.value],
   () => nextTick(recomputePlainGutter),
 );
 onBeforeUnmount(() => {
@@ -1144,6 +1159,7 @@ function renderPlainBlock(src: string, precomputedRoot?: string | null): string 
     rendered,
     root,
     props.tab.filePath,
+    { useRemoteCache: true },
   );
   putPlainRenderCache(key, html);
   return html;
@@ -1831,7 +1847,9 @@ function handlePlainPaste(event: ClipboardEvent) {
       if (raw && el) {
         const from = el.selectionStart ?? 0;
         const to = el.selectionEnd ?? 0;
-        const indented = indentCodeBlockPaste(el.value, from, to, raw);
+        const indented = indentCodeBlockPaste(el.value, from, to, raw, {
+          listMultiLineMode: settings.listMultiLinePasteMode,
+        });
         if (indented !== raw) {
           event.preventDefault();
           plainInsertText(indented);
@@ -4582,7 +4600,9 @@ async function onEditorMenuAction(id: EditorMenuAction) {
       if (text) {
         const out =
           props.tab.language === 'markdown'
-            ? indentCodeBlockPaste(v.state.doc.toString(), sel.from, sel.to, text)
+            ? indentCodeBlockPaste(v.state.doc.toString(), sel.from, sel.to, text, {
+                listMultiLineMode: settings.listMultiLinePasteMode,
+              })
             : text;
         v.dispatch({ ...v.state.replaceSelection(out), userEvent: 'input.paste', scrollIntoView: true });
       }
@@ -4619,7 +4639,9 @@ async function onEditorMenuAction(id: EditorMenuAction) {
     if (!text) return;
     const out =
       props.tab.language === 'markdown'
-        ? indentCodeBlockPaste(el.value, el.selectionStart ?? 0, el.selectionEnd ?? 0, text)
+        ? indentCodeBlockPaste(el.value, el.selectionStart ?? 0, el.selectionEnd ?? 0, text, {
+            listMultiLineMode: settings.listMultiLinePasteMode,
+          })
         : text;
     el.focus();
     document.execCommand('insertText', false, out);
@@ -5021,18 +5043,17 @@ const fontSizeTheme = (
 ) => {
   const lh = Number.isFinite(lineHeight) ? Math.max(1.2, Math.min(2.6, lineHeight)) : 1.8;
   const ps = Number.isFinite(paragraphSpacing) ? Math.max(0, Math.min(2.0, paragraphSpacing)) : 0.9;
-  // #679 — In CodeMirror, soft-wrapped visual lines share a single `.cm-line`,
-  // while every hard Enter (`\n`) starts a new `.cm-line`. Apply the configured
-  // `paragraphSpacing` directly as `paddingBottom` on hard-Enter paragraph lines
-  // (excluding code fences, lists, quotes, headings, and blank lines) rather than
-  // shrinking it to 45% or requiring blank lines between paragraphs.
-  const paraPadEm = Math.max(0, Math.round(ps * 1000) / 1000);
+  // #679 / #709 — Apply a balanced fraction (45%, matching the plain-block editor)
+  // of `paragraphSpacing` on hard-Enter lines, and NEVER stack extra bottom padding
+  // onto lines already followed by a blank line (`<br:only-child>`) so blank-line
+  // paragraphs and before/after list gaps stay natural and match Split Preview.
+  const paraPadEm = Math.max(0, Math.round(ps * 0.45 * 1000) / 1000);
   return EditorView.theme({
     '&': { fontSize: `${px}px`, height: '100%' },
     // 5.0 §5 + #612 — body 16/1.8 by default, user-configurable lineHeight & paragraphSpacing,
     // 20px above the first line (#435, #440), room to scroll the last line up to the eye.
     '.cm-scroller': { fontFamily: buildEditorFontStack(family), lineHeight: String(lh) },
-    '&.cm-live-edit .cm-content > .cm-line:not(.cm-md-fenced-line):not(.cm-md-list-line):not(.cm-md-quote-line):not([class*="cm-md-heading-line-"]):not(:has(> br:only-child))': {
+    '&.cm-live-edit .cm-content > .cm-line:not(.cm-md-fenced-line):not(.cm-md-list-line):not(.cm-md-quote-line):not([class*="cm-md-heading-line-"]):not(:has(> br:only-child)):not(:has(+ .cm-line > br:only-child))': {
       paddingBottom: `${paraPadEm}em`,
     },
     // #709 — Give the trailing line of a list or blockquote block the same
@@ -5132,6 +5153,21 @@ function buildExtensions() {
     listContinuationKeymap(() => listContinuationOptions()),
     baseKeymapCompartment.of(baseKeymap()),
     keymap.of([
+      // #749 — Guard Home / Shift+Home / End / Shift+End against CodeMirror 6
+      // `posAtCoords` jumping to the next line on paragraph lines with bottom
+      // spacing in Live Edit mode.
+      {
+        key: 'Home',
+        run: safeCursorLineBoundaryBackward,
+        shift: safeSelectLineBoundaryBackward,
+        preventDefault: true,
+      },
+      {
+        key: 'End',
+        run: safeCursorLineBoundaryForward,
+        shift: safeSelectLineBoundaryForward,
+        preventDefault: true,
+      },
       ...historyKeymap,
       // CodeMirror redoes on Ctrl+Y only on Windows (Ctrl+Shift+Z is Linux's,
       // ⌘⇧Z the Mac's); people type Ctrl+Shift+Z there too, and the plain
@@ -5141,7 +5177,7 @@ function buildExtensions() {
       { key: 'Shift-Tab', run: (v) => listIndentCommand(v, true) },
       indentWithTab,
     ]),
-    lineNumCompartment.of(settings.showLineNumbers ? lineNumbers() : []),
+    lineNumCompartment.of(effectiveShowLineNumbers.value ? lineNumbers() : []),
     wrapCompartment.of(settings.wordWrap ? EditorView.lineWrapping : []),
     langCompartment.of(
       windowsImeSafeMode
@@ -5227,7 +5263,9 @@ function buildExtensions() {
     EditorView.clipboardInputFilter.of((text, state) => {
       if (props.tab.language !== 'markdown' || state.selection.ranges.length !== 1) return text;
       const sel = state.selection.main;
-      return indentCodeBlockPaste(state.doc.toString(), sel.from, sel.to, text);
+      return indentCodeBlockPaste(state.doc.toString(), sel.from, sel.to, text, {
+        listMultiLineMode: settings.listMultiLinePasteMode,
+      });
     }),
     EditorView.domEventHandlers({
       mousedown(event, v) {
@@ -6107,6 +6145,13 @@ function onTableToolbarAction(action: TableAction): void {
   const own = usePlainWindowsEditor ? plainHostEl.value : view?.dom ?? null;
   const session = getActiveTableCellSession(own);
   if (session) {
+    if (action === 'table-delete') {
+      const docText = usePlainWindowsEditor ? plainText.value || '' : view?.state.doc.toString() ?? '';
+      const del = tableDeleteRange(docText, session.from, session.to);
+      session.cancelCommit();
+      replaceDocRange(del.from, del.to, '', del.caret);
+      return;
+    }
     const model = session.getCurrentModel();
     if (!model) return;
     const next = applyTableAction(model, action, session.row, session.col);
@@ -6137,6 +6182,11 @@ function onTableToolbarAction(action: TableAction): void {
   if (!ed) return;
   const hit = tableAt(ed.text, ed.caret);
   if (!hit) return;
+  if (action === 'table-delete') {
+    const del = tableDeleteRange(ed.text, hit.from, hit.to);
+    replaceDocRange(del.from, del.to, '', del.caret);
+    return;
+  }
   const next = applyTableAction(hit.model, action, hit.row, hit.col);
   if (next === hit.model) return;
   // A table nested in a list item is indented; serialization produces flush-left
@@ -6896,7 +6946,7 @@ watch(
 );
 
 watch(
-  () => settings.showLineNumbers,
+  effectiveShowLineNumbers,
   (s) => {
     view?.dispatch({ effects: lineNumCompartment.reconfigure(s ? lineNumbers() : []) });
   }
@@ -7632,6 +7682,8 @@ const cls = computed(() => ({
   // CSS as the preview so behaviour matches across modes.
   'cb-wrap-on': settings.codeBlockWrap,
   'cb-numbered-on': settings.codeBlockLineNumbers,
+  // #737 — Collapse inactive blank lines in Live Edit for WYSIWYG parity with Preview.
+  'cm-collapse-blank-lines': settings.hideBlankLinesInLiveEdit,
 }));
 </script>
 
@@ -8807,7 +8859,13 @@ const cls = computed(() => ({
 }
 .plain-block__render :deep(.plain-mermaid-block svg),
 .plain-block__render :deep(.plain-plantuml-block img),
-.plain-block__render :deep(.plain-whiteboard-block svg) {
+.plain-block__render :deep(.plain-whiteboard-block svg),
+.plain-block__render :deep(> img),
+.plain-block__render :deep(> div[data-source-line] > img),
+.plain-block__render :deep(> a:only-child > img),
+.plain-block__render :deep(> div[data-source-line] > a:only-child > img),
+.plain-block__render :deep(> figure > img),
+.plain-block__render :deep(> div[data-source-line] > figure > img) {
   display: block;
   max-width: 100%;
   height: auto;
@@ -8865,5 +8923,17 @@ const cls = computed(() => ({
   color: var(--text-3);
   background: var(--bg);
   border: 1px dashed color-mix(in srgb, var(--accent) 40%, var(--border));
+}
+.cm-collapse-blank-lines :deep(.cm-live-edit .cm-content > .cm-line:not(.cm-activeLine):not(.cm-md-fenced-line):has(> br:only-child)) {
+  height: 4px;
+  line-height: 4px;
+  font-size: 4px;
+  min-height: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+  overflow: hidden;
+}
+.cm-collapse-blank-lines :deep(.cm-live-edit .cm-content > .cm-line:not(.cm-md-fenced-line):not(:has(> br:only-child)):has(+ .cm-line:not(.cm-activeLine):not(.cm-md-fenced-line):has(> br:only-child))) {
+  padding-bottom: calc(var(--paragraph-spacing, 0.9em) * 0.45);
 }
 </style>
