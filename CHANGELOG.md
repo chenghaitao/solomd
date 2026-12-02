@@ -19,6 +19,48 @@
 
 ---
 
+## [5.4.8] — 2026-12-02
+
+同步上游至 **v5.4.8**（`fa1dec3a` → `5c8a6cb0`，33 个提交 / 208 个文件 / +9347 −1032），合并提交
+`e4af18b6`。上游 v5.4.4–v5.4.8 全部内容，与上游同号发布。
+
+### 同步上游内容
+
+| 版本 | 主要内容 |
+| --- | --- |
+| v5.4.4 | #724–#734：PDF/EPUB 导出、纯 WYSIWYG 间距、`.textpack`、片段、WebDAV/百度网盘同步与冲突；桌面 textpack 命令注册与临时目录清理、WebdavSyncSettings 冲突处理全通道修复 |
+| v5.4.5 | #734 续图对齐、#735 textpack IO 流式（大 DOCX/二进制导出不再整块进内存）、#737 Live Edit 空行折叠；桌面 bin watcher 导入修复 + runner.rs 原始二进制 IPC 命令与 lib/runner 一致性测试 |
+| v5.4.6 | **插件脚本安全加固**：不透明源沙箱隔离、workspace 信任强制、移除 unsafe-eval（CWE-693/CWE-94）；多架构 glibc 2.28 Linux CI（#601）与 Flatpak/Flathub 打包及 CI（#266） |
+| v5.4.7 | #739–#749 编辑器/同步/便携版 UX、#601/#266 Linux CI 打包；#752/#750 同步竞态与 manifest 缓存、#753 源码模式行号、#754 远程图片 LRU 缓存、#756 GitHub 风格渲染；Windows 反斜杠路径在 POSIX 测试宿主的兼容处理 |
+| v5.4.8 | #760 同步树一致性、#758/#761 推送日志与速度、#738 右键菜单钳位；cargo-zigbuild 版本固定与 GNOME 47 appstream-compose 兼容 |
+| main 未发版部分 | 编辑器列表粘贴软换行与多级切换专项测试套件（`list-paste-and-toggle.test.ts`） |
+
+### 冲突处理（27 个文件）
+
+| 文件 | 处理 |
+| --- | --- |
+| `app/package.json` / `tauri.conf.json` / `Cargo.toml`+`lock` / `mcp-server/*` / `scripts/solomd` | 取上游 5.4.8，fork 与上游同号，无需再 bump |
+| `i18n/*.ts`（16 个） | 上游在冲突位置重复添加 `insertTableDialog`/`tableToolbar`（fork 5.4.x 已引入过），删除重复块并把上游新增的 `tableDelete` 键（15 语言）补进 fork 已有区块 |
+| `app/src/lib/check-update.ts` | 融合：保留 fork 的 `DownloadUpdateOptions`（channel 参数，fork 无 Gitee 镜像）与用户取消静默处理，加入上游的 `'portable'` 原地替换返回值；调用方 `useUpdateCheck.ts` 已自动融合两种用法 |
+| `app/src/lib/image-resolve.ts` | 融合：保留 fork 的 `.ts` 后缀导入约定（`node --test` 需要），上游新增的 `remote-image-cache` 导入也改为 `.ts` 后缀 |
+| `app/src/composables/useCommands.ts` | 融合：fork 的 `useI18n` + 上游的 `isPluginPendingTrust`（#666 插件信任检查） |
+| `app/src/components/Sidebar.vue` | 仅注释差异，保留 fork 的 #495 说明 |
+| `.gitattributes` | fork 追加 `*.sh text eol=lf`：Windows 克隆 autocrlf 会把新增脚本写成 CRLF，`v547-issues.test.ts` 断言 LF 结尾会挂 |
+
+### 排除项
+
+- `app-store/release-notes/5.4.3–5.4.8/`（96 个文案文件）已删除；应用内遥测保持删除。
+- `web/` 与 `mcp-server/` 全量跟随上游。
+
+### 验证
+
+- `vue-tsc --noEmit` 0 错误（修一处：`UpdateCenter.vue` 适配 `'portable'` 返回类型）；`node:test` **757/757**（基线 753，上游 +4 套件）；
+  `vite build` 成功，入口 chunk **1,738.17 kB / gzip 530.02 kB**（与基线一致）。
+- 本机 Rust 工具链暂缺，`cargo metadata --locked` 改为文本校验：两个 `Cargo.lock` 与上游逐字节一致（toml/lock 版本均 5.4.8），CI 的 cargo test/build 在推送后运行。
+- `scripts/*.sh` 统一转 LF 并由 `.gitattributes` 固化，`v547-issues.test.ts` 7/7 通过。
+
+---
+
 ## [5.4.3] — 2026-11-26
 
 同步上游至 **v5.4.2**（`c55f3e24` → `fa1dec3a`，40 个提交 / 323 个文件 / +16630 −1330），
