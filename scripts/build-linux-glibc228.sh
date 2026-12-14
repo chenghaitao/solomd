@@ -85,6 +85,11 @@ build_native() {
   if [[ -d "$GNU_LIBDIR" ]]; then
     export LIBRARY_PATH="${GNU_LIBDIR}${LIBRARY_PATH:+:$LIBRARY_PATH}"
   fi
+  # Host shared libraries on Ubuntu 22.04 (e.g. libgmodule-2.0.so, liblzma.so)
+  # reference GLIBC_2.34 symbols internally while zigbuild links SoloMD against
+  # a GLIBC 2.28 stub libc; allow unresolved symbols inside transitive .so deps
+  # (SoloMD itself is audited strictly by verify_max_glibc right after build).
+  export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-Wl,--allow-shlib-undefined"
 
   if ! cargo-zigbuild --version; then
     echo "ERROR: cargo-zigbuild not working on PATH ($PATH). Install via: sudo python3 -m pip install cargo-zigbuild" >&2
@@ -101,7 +106,10 @@ build_native() {
   # Wrapper passed to `tauri build --runner` so Tauri keeps the standard target
   # directory (`target/<triple>/release`) while cargo-zigbuild pins `.2.28`.
   RUNNER_WRAPPER="$(mktemp /tmp/solomd-zigbuild-runner.XXXXXX.sh)"
-  trap 'rm -f "$RUNNER_WRAPPER"' RETURN
+  # RETURN traps also fire when the *calling* function returns, where this
+  # `local` no longer exists; under `set -u` that was an unbound-variable
+  # failure that turned a successful build red (v5.5.5). Default it.
+  trap 'rm -f "${RUNNER_WRAPPER:-}"' RETURN
   cat > "$RUNNER_WRAPPER" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail

@@ -108,6 +108,63 @@ function closeCtxMenu() {
   ctxMenu.value = null;
 }
 
+// Access keys (#863): each enabled menu item gets a single-key accelerator,
+// shown at the right edge via CSS (data-key). Latin labels use their first
+// unused letter; labels without usable letters (e.g. Chinese) get 1-9 / spare
+// letters in order.
+function assignCtxAccessKeys() {
+  const el = ctxMenuEl.value;
+  if (!el) return;
+  const used = new Set<string>();
+  const items = Array.from(el.querySelectorAll<HTMLButtonElement>('.ctx-item:not(:disabled)'));
+  const pending: HTMLButtonElement[] = [];
+  for (const btn of items) {
+    const text = (btn.textContent || '').toLowerCase();
+    const letters = text.match(/[a-z]/g) || [];
+    const pick = letters.find((ch) => !used.has(ch));
+    if (pick) {
+      used.add(pick);
+      btn.dataset.key = pick.toUpperCase();
+    } else {
+      delete btn.dataset.key;
+      pending.push(btn);
+    }
+  }
+  const spare = '123456789abcdefghijklmnopqrstuvwxyz'.split('').filter((ch) => !used.has(ch));
+  for (const btn of pending) {
+    const ch = spare.shift();
+    if (ch) btn.dataset.key = ch.toUpperCase();
+  }
+}
+
+function onCtxKeydown(e: KeyboardEvent) {
+  if (!ctxMenu.value) return;
+  if (e.key === 'Escape') {
+    closeCtxMenu();
+    return;
+  }
+  if (e.ctrlKey || e.metaKey || e.altKey || e.key.length !== 1) return;
+  const key = e.key.toUpperCase();
+  const el = ctxMenuEl.value;
+  const btn = el && Array.from(el.querySelectorAll<HTMLButtonElement>('.ctx-item:not(:disabled)'))
+    .find((b) => b.dataset.key === key);
+  if (btn) {
+    e.preventDefault();
+    e.stopPropagation();
+    btn.click();
+  }
+}
+
+watch(ctxMenu, (v, old) => {
+  if (v && !old) {
+    window.addEventListener('keydown', onCtxKeydown, true);
+    void nextTick(assignCtxAccessKeys);
+  } else if (!v && old) {
+    window.removeEventListener('keydown', onCtxKeydown, true);
+  }
+});
+onBeforeUnmount(() => window.removeEventListener('keydown', onCtxKeydown, true));
+
 function splitPane(direction: SplitDirection) {
   tiles.splitPane(props.paneId, direction);
   closeCtxMenu();
@@ -247,7 +304,7 @@ async function onTabAction(action: 'close' | 'closeLeft' | 'closeRight' | 'close
   const idx = list.findIndex((t) => t.id === m.tabId);
   if (idx < 0) return;
   if (action === 'openInNewWindow') {
-    const path = list[idx]?.filePath;
+    const path = list[idx]?.textpackPath || list[idx]?.filePath;
     if (!path) return;
     files.spawnAuxWindow(path);
     return;
@@ -264,7 +321,7 @@ async function onTabAction(action: 'close' | 'closeLeft' | 'closeRight' | 'close
     return;
   }
   if (action === 'copyFilePath') {
-    const path = list[idx]?.filePath;
+    const path = list[idx]?.textpackPath || list[idx]?.filePath;
     if (!path) return;
     try {
       await copyTextSafe(path);
@@ -275,7 +332,7 @@ async function onTabAction(action: 'close' | 'closeLeft' | 'closeRight' | 'close
     return;
   }
   if (action === 'copyRelativePath') {
-    const path = list[idx]?.filePath;
+    const path = list[idx]?.textpackPath || list[idx]?.filePath;
     if (!path) return;
     try {
       await copyTextSafe(relativeFilePath(path));
@@ -286,13 +343,13 @@ async function onTabAction(action: 'close' | 'closeLeft' | 'closeRight' | 'close
     return;
   }
   if (action === 'revealInFolder') {
-    const path = list[idx]?.filePath;
+    const path = list[idx]?.textpackPath || list[idx]?.filePath;
     if (!path) return;
     try { await revealInFileManager(path); } catch (e) { useToastsStore().error(`${e}`); }
     return;
   }
   if (action === 'revealInFileTree') {
-    const path = list[idx]?.filePath;
+    const path = list[idx]?.textpackPath || list[idx]?.filePath;
     if (!path) return;
     if (!settings.showFileTree) settings.toggleFileTree();
     // Revealing is a view action, so the workspace is left alone when the file
@@ -335,9 +392,13 @@ async function onTabAction(action: 'close' | 'closeLeft' | 'closeRight' | 'close
 // cursor shows 🚫 and tabs won't move. Pointer events bypass that interception
 // and behave identically on macOS, Windows, and Linux.
 const SPLIT_EDGE = 50; // px from a pane edge that arms drag-to-split
-const DRAG_THRESHOLD = 4; // px of movement before a press counts as a drag
+// #788 — Euclidean 8px threshold + hold/fast-drag guard so external Magic Trackpad
+// tap-to-click micro-jitter never misclassifies a tab tap as a tab drag.
+const DRAG_THRESHOLD = 8;
+const DRAG_HOLD_MS = 80;
+const DRAG_FAST_THRESHOLD = 14;
 
-let pointerStart: { x: number; y: number; tabId: string } | null = null;
+let pointerStart: { x: number; y: number; t: number; tabId: string } | null = null;
 let dragging = false;
 // Set briefly after a real drag so the trailing synthetic `click` doesn't
 // re-activate the tab the user just dropped.
@@ -346,7 +407,7 @@ let suppressClick = false;
 function onTabPointerDown(e: PointerEvent, tabId: string) {
   // Left button only — middle closes the tab, right opens the context menu.
   if (e.button !== 0) return;
-  pointerStart = { x: e.clientX, y: e.clientY, tabId };
+  pointerStart = { x: e.clientX, y: e.clientY, t: Date.now(), tabId };
   dragging = false;
   window.addEventListener('pointermove', onPointerMove);
   window.addEventListener('pointerup', onPointerUp);
@@ -376,9 +437,15 @@ function tabIdAt(x: number, y: number): string | null {
 
 function onPointerMove(e: PointerEvent) {
   if (!pointerStart) return;
+  if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
+    onPointerCancel();
+    return;
+  }
   if (!dragging) {
-    const moved = Math.abs(e.clientX - pointerStart.x) + Math.abs(e.clientY - pointerStart.y);
+    const moved = Math.hypot(e.clientX - pointerStart.x, e.clientY - pointerStart.y);
+    const elapsed = Date.now() - pointerStart.t;
     if (moved < DRAG_THRESHOLD) return;
+    if (elapsed < DRAG_HOLD_MS && moved < DRAG_FAST_THRESHOLD) return;
     dragging = true;
     tiles.beginTabDrag(pointerStart.tabId);
   }
@@ -1077,6 +1144,14 @@ onBeforeUnmount(() => {
   border: none;
   border-radius: var(--r-sm);
   cursor: default;
+}
+.ctx-item[data-key]::after {
+  content: attr(data-key);
+  float: right;
+  margin-left: 24px;
+  opacity: 0.5;
+  font-size: 11px;
+  font-family: var(--font-mono, monospace);
 }
 .ctx-item:hover:not(:disabled) {
   background: var(--fill-1);

@@ -2,6 +2,7 @@
 import { onMounted, onBeforeUnmount, ref, watch, watchEffect, computed, provide, nextTick, defineAsyncComponent } from 'vue';
 import { useLazyComponent } from './composables/useLazyComponent';
 import { macTitleBar, winTitleBar } from './lib/chrome';
+import { appendLocalLog } from './lib/app-log';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
@@ -33,11 +34,15 @@ const AgentPanel = defineAsyncComponent(() => import('./components/AgentPanel.vu
 import RsSplitter from './components/RsSplitter.vue';
 import RsIcon from './components/Icons.vue';
 const SyncConflictModal = defineAsyncComponent(() => import('./components/SyncConflictModal.vue'));
+import SyncConflictGuardModal from './components/SyncConflictGuardModal.vue';
+import { isAbsoluteLocalPath, parseWikilinkTarget } from './lib/obsidian-wikilinks';
+const UnusedAssetsModal = defineAsyncComponent(() => import('./components/UnusedAssetsModal.vue'));
 import { useAutoCommit } from './composables/useAutoCommit';
 import { useGithubSync } from './composables/useGithubSync';
 import { useSessionRestore } from './composables/useSessionRestore';
 import SessionRestoreDialog from './components/SessionRestoreDialog.vue';
 import WhiteboardOverlay from './components/WhiteboardOverlay.vue';
+import ExcalidrawOverlay from './components/ExcalidrawOverlay.vue';
 import AIRewriteOverlay from './components/AIRewriteOverlay.vue';
 const BasesView = defineAsyncComponent(() => import('./components/BasesView.vue'));
 import { BASES_OPEN_EVENT, BASES_CLOSE_EVENT } from './composables/useBasesView';
@@ -82,6 +87,7 @@ import type { Theme, ViewMode } from './types';
 import { useAppMenu } from './composables/useAppMenu';
 import { useUpdateCheck } from './composables/useUpdateCheck';
 import { updateCenterOpen, openUpdateCenter } from './composables/useUpdateCenter';
+import { consumeUpgradeRestorePending } from './lib/upgrade-restore';
 import { useCommands } from './composables/useCommands';
 import { useI18n } from './i18n';
 import { quickCaptureError } from './lib/quick-capture-status';
@@ -218,7 +224,7 @@ function onOpenInsertTableDialog() {
 const customExportDialogOpen = ref(false);
 const customExportPreset = ref<{
   scope?: 'current' | 'folder';
-  format?: 'pdf' | 'html' | 'docx' | 'epub' | 'odt' | 'latex' | 'rtf' | 'png' | 'textpack';
+  format?: 'pdf' | 'pdf-image' | 'html' | 'docx' | 'epub' | 'odt' | 'latex' | 'rtf' | 'png' | 'textpack' | 'mdz';
 } | null>(null);
 function onOpenCustomExportDialog(e?: Event) {
   const detail = (e as CustomEvent | undefined)?.detail;
@@ -240,7 +246,8 @@ function onInsertTableConfirm(rows: number, cols: number, align: 'left' | 'cente
 // (e.g. the AI button → `integrations`), set this before opening; the
 // SettingsPanel watches it and switches activeCategory accordingly.
 const settingsInitialSection = ref<string | null>(null);
-function openSettingsAt(section: string | null = null) {
+const settingsInitialSyncBranch = ref<string | null>(null);
+function openSettingsAt(section: string | null = null, syncBranch: string | null = null) {
   // Every "AI isn't set up yet" path (toolbar AI, rewrite overlay, agent
   // panel) lands here with `integrations`. Until the wizard has been seen,
   // that first reach for AI gets the guided setup instead of a settings page.
@@ -249,6 +256,7 @@ function openSettingsAt(section: string | null = null) {
     return;
   }
   settingsInitialSection.value = section;
+  settingsInitialSyncBranch.value = syncBranch;
   settingsOpen.value = true;
 }
 const helpOpen = ref(false);
@@ -534,6 +542,9 @@ let wheelZoomAccum = 0;
 function onWheelZoom(e: WheelEvent): void {
   if (!(e.ctrlKey || e.metaKey)) return;
   if (!settings.wheelZoomEnabled) return; // #215 — gesture switched off entirely
+  if ((e.target as Element | null)?.closest?.('.wb-overlay, .excalidraw-overlay, .excalidraw-file-view, .cm-live-block--tldraw')) {
+    return;
+  }
   e.preventDefault();
   if (e.deltaY === 0) return;
 
@@ -1014,6 +1025,20 @@ watchEffect(() => {
   });
 });
 
+// #850 — tidy legacy flat daily notes into the year/month folders the
+// configured format asks for, once per workspace after it opens.
+const dailyNotesOrganized = new Set<string>();
+watchEffect(() => {
+  const folder = workspace.currentFolder;
+  if (!folder || !settings.dailyNotesEnabled) return;
+  if (folder.startsWith('saf:') || folder.startsWith('content://')) return;
+  if (dailyNotesOrganized.has(folder)) return;
+  dailyNotesOrganized.add(folder);
+  void import('./composables/useDailyNotes').then(({ useDailyNotes }) => {
+    useDailyNotes().organizeDailyNotes().catch(() => {});
+  });
+});
+
 // v2.4: push the active folder into the capture endpoint's view of the
 // world, so the localhost HTTP server knows where to write captured notes
 // (or returns 503 when no folder is open).
@@ -1421,6 +1446,14 @@ function onDomMenuAction(e: Event) {
   if (id) dispatchMenuAction(id);
 }
 
+// #824 — Record network offline/online transitions in the unified daily log.
+function onNetworkOffline() {
+  appendLocalLog('网络中断');
+}
+function onNetworkOnline() {
+  appendLocalLog('网络连接恢复');
+}
+
 // Window size + position are persisted by tauri-plugin-window-state on the
 // Rust side. The plugin clamps restored coordinates to the current monitor
 // set, which prevents the "window is off-screen, only taskbar thumbnail
@@ -1648,7 +1681,11 @@ onMounted(async () => {
   // setting look dead whenever restore-tabs was off: last-used mode always
   // won). Defer instead: apply reading the moment the first readable tab
   // appears (file opened / first text typed), then stop watching.
-  if (settings.startupViewMode && settings.startupViewMode !== settings.viewMode) {
+  // Discussion #816 — Consume one-shot post-upgrade restore marker now that
+  // tabs & tiles stores have hydrated; skip pinned startupViewMode override
+  // so the user returns to the exact editor mode they were writing in.
+  const restoredFromUpgrade = consumeUpgradeRestorePending();
+  if (!restoredFromUpgrade && settings.startupViewMode && settings.startupViewMode !== settings.viewMode) {
     const hasReadable = () =>
       tabs.tabs.some((t) => t.filePath || (t.content && t.content.trim().length > 0));
     if (settings.startupViewMode !== 'reading' || hasReadable()) {
@@ -1863,6 +1900,8 @@ onMounted(async () => {
   // Windows unified title bar: the in-app menubar (Toolbar.vue) dispatches
   // the same action ids through a DOM event — no Tauri round-trip needed.
   window.addEventListener('solomd:menu-action', onDomMenuAction);
+  window.addEventListener('offline', onNetworkOffline);
+  window.addEventListener('online', onNetworkOnline);
 
   // Drag-drop file open
   try {
@@ -1896,8 +1935,8 @@ onMounted(async () => {
 
   // Auto-check for updates — once startup has settled; nobody waits on it,
   // and it shouldn't share the main thread with the first keystrokes.
-  // Desktop only: mobile ships through the app stores and is updated by the OS,
-  // so the startup check must never pop the desktop update centre there.
+  // Mobile ships through the app stores and is updated by the OS, so the
+  // startup check must never pop the desktop update centre there.
   if (!isMobile() && settings.autoCheckUpdate) runWhenIdle(() => void checkForUpdatesNow());
 
   // QA hook: `?updateCenter` opens the dialog straight away so the layout can
@@ -1906,6 +1945,9 @@ onMounted(async () => {
   if (typeof location !== 'undefined' && location.search.includes('updateCenter')) {
     openUpdateCenter();
   }
+
+  // #824 — Mark UI boot ready in the unified daily log.
+  appendLocalLog('SoloMD启动就绪');
 });
 
 async function checkForUpdatesNow(): Promise<void> {
@@ -1960,10 +2002,62 @@ function onCloseTypeLens() { typeLensOpen.value = false; }
 function onOpenView() { viewOpen.value = true; basesOpen.value = false; typeLensOpen.value = false; }
 function onCloseView() { viewOpen.value = false; }
 
+function scheduleAnchorJumpAfterOpen(anchor?: string) {
+  const clean = (anchor || '').trim();
+  if (!clean) return;
+  const fire = () => {
+    window.dispatchEvent(
+      new CustomEvent('solomd:anchor-goto', {
+        detail: { anchor: clean, highlight: true },
+      }),
+    );
+  };
+  nextTick(() => {
+    window.requestAnimationFrame(() => {
+      fire();
+      window.setTimeout(fire, 120);
+    });
+  });
+}
+
 async function onWikiOpen(e: Event) {
   const detail = (e as CustomEvent).detail || {};
-  const target: string = detail.target || '';
-  if (!target) return;
+  const rawTarget: string = detail.target || '';
+  const explicitHeading: string | undefined =
+    typeof detail.heading === 'string' && detail.heading.trim() ? detail.heading.trim() : undefined;
+  const parsed = parseWikilinkTarget(rawTarget);
+  const target = parsed.target;
+  const heading = explicitHeading || parsed.heading;
+
+  // #825 — Same-file heading or block reference (`[[#Heading]]`, `[[#^blockid]]`).
+  if (!target) {
+    if (heading) {
+      window.dispatchEvent(
+        new CustomEvent('solomd:anchor-goto', {
+          detail: { anchor: heading, highlight: true },
+        }),
+      );
+    }
+    return;
+  }
+
+  // #825 — Local absolute filesystem path (`[[C:/.../note.md#^blockid]]`,
+  // `[[/Users/.../note.md]]`), including standalone `.md` files outside the workspace.
+  if (isAbsoluteLocalPath(target)) {
+    const candidates = /\.[a-z0-9]+$/i.test(target) ? [target] : [`${target}.md`, target];
+    for (const cand of candidates) {
+      try {
+        await files.openPath(cand, { bypassNewWindow: true });
+        scheduleAnchorJumpAfterOpen(heading);
+        return;
+      } catch {
+        // try next candidate
+      }
+    }
+    console.warn('[wiki-open] absolute openPath failed:', target);
+    return;
+  }
+
   // #116 — a path-like target (`./sub/foo.md`, `../notes/bar.md`, `dir/x.md`)
   // is a RELATIVE reference, not a bare wiki stem. Resolve it against the
   // active file's directory and open directly — the same logic Preview.vue
@@ -1980,18 +2074,25 @@ async function onWikiOpen(e: Event) {
       // "./sub/foo.md" → "sub/foo.md"; "../notes/bar.md" is kept so the
       // filesystem normalizes dir + "../…" itself.
       const cleaned = target.startsWith('./') ? target.slice(2) : target;
-      try {
-        await files.openPath(dir + cleaned, { bypassNewWindow: true });
-        return;
-      } catch (err) {
-        console.warn('[wiki-open] relative openPath failed:', dir + cleaned, err);
-        // fall through to stem resolution as a best effort
+      const relCandidates = /\.[a-z0-9]+$/i.test(cleaned)
+        ? [dir + cleaned]
+        : [dir + cleaned + '.md', dir + cleaned];
+      for (const cand of relCandidates) {
+        try {
+          await files.openPath(cand, { bypassNewWindow: true });
+          scheduleAnchorJumpAfterOpen(heading);
+          return;
+        } catch (err) {
+          console.warn('[wiki-open] relative openPath failed:', cand, err);
+          // fall through to stem resolution as a best effort
+        }
       }
     }
   }
   const path = await workspaceIndex.resolve(target);
   if (path) {
     await files.openPath(path, { bypassNewWindow: true });
+    scheduleAnchorJumpAfterOpen(heading);
   } else {
     // #278 — the index can miss a folder-style target (a file created since
     // the last scan, or a path the scanner normalized differently). Try it
@@ -2005,6 +2106,7 @@ async function onWikiOpen(e: Event) {
       for (const cand of candidates) {
         try {
           await files.openPath(cand, { bypassNewWindow: true });
+          scheduleAnchorJumpAfterOpen(heading);
           return;
         } catch {
           // try the next candidate
@@ -2019,10 +2121,11 @@ async function onWikiOpen(e: Event) {
   }
 }
 function onOpenSettingsEvent(e: Event) {
-  // Optional `detail.section` lets callers (toolbar AI button, RAG
-  // empty state, etc.) deep-link into a specific Settings category.
-  const section = (e as CustomEvent).detail?.section ?? null;
-  openSettingsAt(section);
+  // Optional `detail.section` & `detail.syncBranch` let callers (toolbar AI
+  // button, RAG empty state, sync auth recovery guide, etc.) deep-link straight
+  // into a specific Settings category and Sync sub-tab.
+  const detail = (e as CustomEvent<{ section?: string | null; syncBranch?: string | null }>).detail;
+  openSettingsAt(detail?.section ?? null, detail?.syncBranch ?? null);
 }
 function onOpenAgentWizard() {
   wizardOpen.value = true;
@@ -2033,6 +2136,25 @@ function onLeaveCenterOverlay() {
   if (basesOpen.value) basesOpen.value = false;
   if (typeLensOpen.value) typeLensOpen.value = false;
   if (viewOpen.value) viewOpen.value = false;
+}
+
+// #856 — Alt+1…0 pick the Nth visible right-sidebar pane (tabbed layout
+// switches the active tab; stacked layout scrolls the pane into view).
+// An index past the visible panes does nothing.
+function onSwitchRsPane(e: Event) {
+  const index = Number((e as CustomEvent<{ index?: number }>).detail?.index);
+  if (!Number.isInteger(index) || index < 0) return;
+  const pane = visibleRsPanes.value[index];
+  if (!pane) return;
+  settings.ensureRightSidebarVisible();
+  settings.setActiveRightTab(pane.id);
+  if (settings.rightSidebarLayout !== 'tabs') {
+    void nextTick(() => {
+      document
+        .querySelector(`[data-rs-pane="${pane.id}"]`)
+        ?.scrollIntoView({ block: 'nearest' });
+    });
+  }
 }
 
 window.addEventListener('solomd:wiki-open', onWikiOpen as EventListener);
@@ -2049,6 +2171,8 @@ window.addEventListener(VIEW_CLOSE_EVENT, onCloseView as EventListener);
 window.addEventListener('solomd:leave-center-overlay', onLeaveCenterOverlay);
 window.addEventListener('solomd:open-settings', onOpenSettingsEvent as EventListener);
 window.addEventListener('solomd:open-sync-conflicts', onOpenSyncConflictsEvent);
+window.addEventListener('solomd:open-unused-assets', onOpenUnusedAssetsEvent);
+window.addEventListener('solomd:switch-rs-pane', onSwitchRsPane);
 
 function onPageHide() {
   flushPendingEdits();
@@ -2083,6 +2207,8 @@ onBeforeUnmount(() => {
   window.removeEventListener(VIEW_CLOSE_EVENT, onCloseView as EventListener);
   window.removeEventListener('solomd:open-settings', onOpenSettingsEvent as EventListener);
   window.removeEventListener('solomd:open-sync-conflicts', onOpenSyncConflictsEvent);
+  window.removeEventListener('solomd:open-unused-assets', onOpenUnusedAssetsEvent);
+  window.removeEventListener('solomd:switch-rs-pane', onSwitchRsPane);
   window.removeEventListener('solomd:open-agent-wizard', onOpenAgentWizard);
   window.removeEventListener('solomd:open-image-url-dialog', onOpenImageUrlDialog);
   window.removeEventListener('solomd:open-insert-table-dialog', onOpenInsertTableDialog);
@@ -2096,6 +2222,8 @@ onBeforeUnmount(() => {
     unlistenMenu = null;
   }
   window.removeEventListener('solomd:menu-action', onDomMenuAction);
+  window.removeEventListener('offline', onNetworkOffline);
+  window.removeEventListener('online', onNetworkOnline);
   if (unlistenWindowDestroyed) {
     unlistenWindowDestroyed();
     unlistenWindowDestroyed = null;
@@ -2229,6 +2357,12 @@ function phoneShowEditor() {
 // covering it with a stale drawer scrim.
 watch(isNarrow, (narrow, wasNarrow) => {
   if (wasNarrow === undefined || narrow === wasNarrow) return;
+  // #778 — Foldable posture continuity only applies on mobile/tablet devices.
+  // On desktop (especially Linux WebKitGTK where the WebView can briefly report
+  // 0×0 before window-state restores), a `true -> false` transition saw
+  // `phone.view === 'home'` and forcibly flipped `settings.showFileTree` back
+  // to `true` on every launch, erasing the user's collapsed-sidebar preference.
+  if (!isMobile()) return;
   if (wasNarrow && !narrow) {
     // Unfolded (outer → inner display):
     if (phone.view === 'editor') {
@@ -2459,6 +2593,13 @@ function onOpenSyncConflictsEvent() {
   syncConflictOpen.value = true;
 }
 
+// #759 — Unused Assets (`_assets/`) Cleanup modal state.
+const unusedAssetsOpen = ref(false);
+function onOpenUnusedAssetsEvent() {
+  settingsOpen.value = false;
+  unusedAssetsOpen.value = true;
+}
+
 // #647 — Right sidebar vertical multi-tab layout support.
 const RS_PANE_ICONS: Record<string, string> = {
   search: 'search',
@@ -2526,16 +2667,24 @@ function startPaneReorder(e: PointerEvent, id: string) {
     return host?.getAttribute('data-rs-pane') || null;
   };
   const onMove = (m: PointerEvent) => {
+    if (m.pointerType === 'mouse' && (m.buttons & 1) === 0) {
+      cleanup();
+      return;
+    }
     const over = paneUnder(m.clientX, m.clientY);
     dragOverPaneId.value = over && over !== id ? over : null;
   };
-  const onUp = () => {
+  const cleanup = () => {
     document.removeEventListener('pointermove', onMove);
     document.removeEventListener('pointerup', onUp);
-    const src = draggingPaneId.value;
-    const tgt = dragOverPaneId.value;
+    document.removeEventListener('pointercancel', cleanup);
     draggingPaneId.value = null;
     dragOverPaneId.value = null;
+  };
+  const onUp = () => {
+    const src = draggingPaneId.value;
+    const tgt = dragOverPaneId.value;
+    cleanup();
     if (!src || !tgt || src === tgt) return;
     // Index into the full order list (not just the visible subset) so the
     // reorder survives toggling pane visibility off + on.
@@ -2546,6 +2695,7 @@ function startPaneReorder(e: PointerEvent, id: string) {
   };
   document.addEventListener('pointermove', onMove);
   document.addEventListener('pointerup', onUp);
+  document.addEventListener('pointercancel', cleanup);
 }
 
 // Sidebar visibility / pane composition changes the editor's available
@@ -3041,7 +3191,8 @@ watchEffect(() => { void settings.aiEnabled; void settings.aiProvider; refreshAi
       v-if="SettingsPanelC"
       :open="settingsLazyOpen"
       :initial-section="settingsInitialSection"
-      @close="settingsOpen = false; settingsInitialSection = null; refreshAiHasKey()"
+      :initial-sync-branch="settingsInitialSyncBranch"
+      @close="settingsOpen = false; settingsInitialSection = null; settingsInitialSyncBranch = null; refreshAiHasKey()"
     />
     <component :is="MarkdownHelpC" v-if="MarkdownHelpC" :open="helpLazyOpen" :tab="helpTab" @close="helpOpen = false" />
     <component
@@ -3061,6 +3212,8 @@ watchEffect(() => { void settings.aiEnabled; void settings.aiProvider; refreshAi
     />
     <component :is="AgentSetupWizardC" v-if="!IS_APP_STORE_BUILD && AgentSetupWizardC" :open="wizardLazyOpen" @close="wizardOpen = false" />
     <SyncConflictModal v-if="syncConflictOpen" v-model="syncConflictOpen" />
+    <SyncConflictGuardModal />
+    <UnusedAssetsModal v-if="unusedAssetsOpen" v-model="unusedAssetsOpen" />
     <UnsavedDialog
       :open="unsavedOpen"
       :mode="unsavedMode"
@@ -3097,6 +3250,7 @@ watchEffect(() => { void settings.aiEnabled; void settings.aiProvider; refreshAi
     <ViewEditorDialog />
     <TemplatePickerDialog />
     <WhiteboardOverlay />
+    <ExcalidrawOverlay />
     <FileChangedDialog
       :open="fileChangedOpen"
       :file-name="fileChangedFileName"

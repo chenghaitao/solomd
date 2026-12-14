@@ -3,6 +3,7 @@ import { computed, ref, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { bindMermaidInteractions, renderMermaidCached } from '../lib/mermaid-lazy';
 import { mermaidThemeFor } from '../lib/themes';
 import { openRenderedLink } from '../lib/link-open';
+import { findNearestAnchorLine } from '../lib/external-reload-scroll';
 import { renderMarkdown, extractImageRoot } from '../lib/markdown';
 import { togglePreviewTask } from '../lib/preview-task-toggle';
 import { useRenderDepsVersion } from '../composables/useRenderDepsVersion';
@@ -18,6 +19,14 @@ import { useToastsStore } from '../stores/toasts';
 import { useI18n } from '../i18n';
 import { useSettingsStore } from '../stores/settings';
 import { useTabsStore } from '../stores/tabs';
+import { useWorkspaceStore } from '../stores/workspace';
+import { useWorkspaceIndexStore } from '../stores/workspaceIndex';
+import {
+  expandNoteEmbedsInMarkdown,
+  loadNoteEmbed,
+  normalizeEmbedPathKey,
+  type EmbedIndexEntry,
+} from '../lib/note-embed';
 import PreviewSearch from './PreviewSearch.vue';
 import { applySearchMarksIn, clearSearchMarksIn } from '../lib/preview-search-hits';
 import { attachCodeCopyButtons as attachSharedCodeCopyButtons } from '../lib/code-copy';
@@ -52,6 +61,8 @@ const props = withDefaults(
 const emit = defineEmits<{ (e: 'topline', line: number): void }>();
 const settings = useSettingsStore();
 const tabs = useTabsStore();
+const workspace = useWorkspaceStore();
+const workspaceIndex = useWorkspaceIndexStore();
 const { t } = useI18n();
 const host = ref<HTMLDivElement | null>(null);
 const scrollHostRef = ref<HTMLDivElement | null>(null);
@@ -210,6 +221,106 @@ const html = computed(() => {
   });
 });
 
+// #837 — Hydrate Obsidian note & block embeds (`![[Note]]`, `![[Note#^id]]`,
+// `![[Note#Heading]]`, `![[E:/.../Note.md]]`) emitted as `.md-note-embed`
+// placeholders by markdown-it. Runs before PlantUML/Mermaid/image/copy hooks
+// so diagrams, images, and code blocks inside embedded notes hydrate too.
+let noteEmbedRenderSeq = 0;
+
+async function processNoteEmbeds() {
+  if (!host.value) return;
+  const nodes = Array.from(
+    host.value.querySelectorAll<HTMLElement>('.md-note-embed[data-embed-raw]'),
+  );
+  if (nodes.length === 0) return;
+
+  const seq = ++noteEmbedRenderSeq;
+  const entries = workspaceIndex.entries as readonly EmbedIndexEntry[];
+  const visited = new Set<string>();
+  if (props.filePath) visited.add(normalizeEmbedPathKey(props.filePath));
+
+  for (const node of nodes) {
+    if (seq !== noteEmbedRenderSeq || !host.value || !node.isConnected) return;
+    const raw = node.dataset.embedRaw || '';
+    if (!raw) continue;
+
+    const loaded = await loadNoteEmbed(raw, {
+      currentFilePath: props.filePath,
+      currentContent: props.source,
+      entries,
+      visited,
+    });
+    if (seq !== noteEmbedRenderSeq || !host.value || !node.isConnected) return;
+
+    const card = document.createElement('div');
+    card.className = 'md-note-embed-card';
+
+    const header = document.createElement('div');
+    header.className = 'md-note-embed-card__header';
+    const titleLink = document.createElement('a');
+    titleLink.className = 'md-note-embed-card__title md-wikilink';
+    titleLink.href = '#';
+    titleLink.textContent = loaded.display;
+    if (node.dataset.embedTarget) titleLink.dataset.wikilinkTarget = node.dataset.embedTarget;
+    if (node.dataset.embedHeading) titleLink.dataset.wikilinkHeading = node.dataset.embedHeading;
+    header.appendChild(titleLink);
+    card.appendChild(header);
+
+    const body = document.createElement('div');
+    body.className = 'md-note-embed-card__body';
+
+    if (loaded.status === 'ok') {
+      const nextVisited = new Set(visited);
+      if (loaded.resolvedPath) nextVisited.add(normalizeEmbedPathKey(loaded.resolvedPath));
+      const expanded = await expandNoteEmbedsInMarkdown(loaded.markdown, {
+        currentFilePath: loaded.resolvedPath ?? props.filePath,
+        entries,
+        visited: nextVisited,
+        maxDepth: 4,
+      });
+      if (seq !== noteEmbedRenderSeq || !host.value || !node.isConnected) return;
+      const rendered = rewriteImageUrls(
+        renderMarkdown(expanded),
+        extractImageRoot(expanded),
+        loaded.resolvedPath ?? props.filePath,
+        { useRemoteCache: true },
+      );
+      body.innerHTML = rendered || '<div class="md-note-embed-card__notice">（空内容）</div>';
+      installSvgImageFallbacks(body);
+    } else {
+      card.classList.add('md-note-embed-card--missing');
+      const notice = document.createElement('div');
+      notice.className = 'md-note-embed-card__notice';
+      notice.textContent =
+        loaded.status === 'cycle'
+          ? `检测到循环嵌入：${loaded.display}`
+          : loaded.status === 'section-missing'
+            ? `未找到嵌入的章节或块：${loaded.display}`
+            : `未找到嵌入笔记：${loaded.display}`;
+      body.appendChild(notice);
+    }
+
+    card.appendChild(body);
+
+    // Promote standalone `<p><span class="md-note-embed">...</span></p>` to a
+    // block card so valid HTML structure and margins are preserved.
+    const parent = node.parentElement;
+    if (
+      parent &&
+      parent.tagName === 'P' &&
+      Array.from(parent.childNodes).every(
+        (ch) => ch === node || (ch.nodeType === Node.TEXT_NODE && !ch.textContent?.trim()),
+      )
+    ) {
+      const srcLine = parent.getAttribute('data-source-line');
+      if (srcLine) card.setAttribute('data-source-line', srcLine);
+      parent.replaceWith(card);
+    } else {
+      node.replaceWith(card);
+    }
+  }
+}
+
 // v4.10 issue #163 — render ```plantuml fences through the configured
 // PlantUML server. Opt-in (`plantumlEnabled`); when off the fence stays a
 // plain code block. Display is an <img> (no fetch → no CORS); onerror keeps
@@ -268,6 +379,7 @@ let mermaidViewportObserver: IntersectionObserver | null = null;
 let restoringTabScroll = false;
 let explicitLineJumped = false;
 let mermaidRenderPending = false;
+let pendingImageLoads = 0;
 let mermaidSettleTimer: ReturnType<typeof setTimeout> | null = null;
 let userScrolledDuringRender = false;
 
@@ -276,9 +388,12 @@ function markMermaidUserIntent(): void {
   userScrolledDuringRender = true;
 }
 
-/** Only persist a scroll offset once the DOM has its final height. */
+/** Only persist a scroll offset once the DOM has its final height (diagrams + images). */
 function canPersistScrollMemory(): boolean {
-  return !restoringTabScroll && (!mermaidRenderPending || userScrolledDuringRender);
+  return (
+    !restoringTabScroll &&
+    ((!mermaidRenderPending && pendingImageLoads <= 0) || userScrolledDuringRender)
+  );
 }
 
 /**
@@ -402,11 +517,58 @@ async function processMermaid() {
   }, 150);
 }
 
+function processExcalidrawBlocks() {
+  if (!host.value || !props.tabId) return;
+  const blocks = host.value.querySelectorAll<HTMLElement>('.excalidraw-block');
+  if (blocks.length === 0) return;
+  void import('../lib/excalidraw').then(({ findExcalidrawFences }) => {
+    const fences = findExcalidrawFences(props.source || '');
+    const isZh = (settings.language || '').toLowerCase().startsWith('zh');
+    const editLabel = isZh ? '✎ 编辑画板' : '✎ Edit Excalidraw';
+    Array.from(blocks).forEach((wrap, idx) => {
+      if (wrap.dataset.interactiveBound === '1') return;
+      wrap.dataset.interactiveBound = '1';
+      const fence = fences[idx];
+      wrap.classList.add('excalidraw-block--clickable');
+      wrap.setAttribute('role', 'button');
+      wrap.setAttribute('tabindex', '0');
+      wrap.title = isZh ? '点击打开 Excalidraw 交互式画板' : 'Click to edit in Excalidraw';
+      const openFull = (ev: Event) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        window.dispatchEvent(
+          new CustomEvent('solomd:excalidraw-open', {
+            detail: {
+              tabId: props.tabId,
+              fenceIndex: fence?.index ?? idx,
+              boardId: fence?.boardId ?? '',
+              sceneJson: fence?.body ?? '{}',
+            },
+          }),
+        );
+      };
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'excalidraw-block__edit-btn';
+      editBtn.textContent = editLabel;
+      editBtn.addEventListener('click', openFull);
+      wrap.appendChild(editBtn);
+      wrap.addEventListener('click', openFull);
+      wrap.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          openFull(ev);
+        }
+      });
+    });
+  });
+}
+
 // v4.6 F7 — render ```tldraw fences as static board thumbnails in the preview.
 // The fence body is a TLStoreSnapshot; we ask the runtime adapter (dynamic
 // import) to export it to a printable SVG so non-editing surfaces stay light.
 // The board class survives markdown-it as `code.language-tldraw`.
 async function processWhiteboards() {
+  processExcalidrawBlocks();
   if (!host.value) return;
   const blocks = host.value.querySelectorAll('pre > code.language-tldraw');
   if (blocks.length === 0) return;
@@ -516,6 +678,24 @@ function attachImageOverlayHandlers() {
 
   const images = host.value.querySelectorAll('img');
   for (const img of Array.from(images)) {
+    // #864 — Re-anchor the preview scroll position as async local / MDZip / web
+    // images decode and expand layout height above the target line, preventing
+    // large downward viewport drift after switching from Edit/LiveEdit to Preview.
+    if (!img.complete && (img as HTMLElement).dataset.scrollSettleBound !== '1') {
+      (img as HTMLElement).dataset.scrollSettleBound = '1';
+      pendingImageLoads += 1;
+      let settled = false;
+      const onImgSettled = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(safetyTimer);
+        pendingImageLoads = Math.max(0, pendingImageLoads - 1);
+        scheduleMermaidScrollRestore();
+      };
+      const safetyTimer = setTimeout(onImgSettled, 2500);
+      img.addEventListener('load', onImgSettled, { once: true });
+      img.addEventListener('error', onImgSettled, { once: true });
+    }
     if ((img as HTMLElement).dataset.overlayBound === '1') continue;
     (img as HTMLElement).dataset.overlayBound = '1';
     img.addEventListener('click', (e: MouseEvent) => {
@@ -563,8 +743,23 @@ function attachCodeCopyButtons() {
   attachSharedCodeCopyButtons(host.value, {
     label: t('toolbar.copy'),
     onError: (err) => useToastsStore().error(`Copy failed: ${err}`),
+    run: {
+      enabled: settings.codeBlockRunEnabled,
+      label: t('codeRun.run'),
+      runningLabel: t('codeRun.running'),
+      copyOutputLabel: t('toolbar.copy'),
+      clearLabel: t('codeRun.clear'),
+      workspace: workspace.currentFolder,
+      timeoutSec: settings.codeBlockRunTimeoutSec,
+      maxLines: settings.codeBlockRunMaxLines,
+    },
   });
 }
+
+watch(
+  () => [settings.codeBlockRunEnabled, settings.codeBlockRunTimeoutSec, settings.codeBlockRunMaxLines],
+  () => attachCodeCopyButtons(),
+);
 
 // ── #162: single-diagram PNG export / copy ──────────────────────────
 
@@ -688,22 +883,97 @@ watch(
     // every tab opened afterwards.
     userScrolledDuringRender = false;
     mermaidRenderPending = false;
+    pendingImageLoads = 0;
     explicitLineJumped = false;
     await nextTick();
     restoreTabScroll(newId);
   },
 );
 
+// #820 — Capture the user's current reading anchor in Reading/Preview mode
+// right before `v-html` swaps on an external/AI file reload, then restore to
+// the nearest matching block instead of letting the scroll container jump to 0.
+let pendingSourceReloadAnchor: {
+  tabId: string | undefined;
+  scrollTop: number;
+  line: number;
+  text: string;
+  offsetTop: number;
+} | null = null;
+
+function capturePreviewReadingAnchor() {
+  const article = host.value;
+  const container = article?.parentElement as HTMLElement | null;
+  if (!article || !container || container.scrollTop <= 2) return null;
+  const cTop = container.getBoundingClientRect().top;
+  const nodes = article.querySelectorAll<HTMLElement>('[data-source-line]');
+  let best: HTMLElement | null = null;
+  let bestTop = -Infinity;
+  for (const el of nodes) {
+    const r = el.getBoundingClientRect();
+    if (r.bottom <= cTop) continue;
+    if (r.top <= cTop + 12) {
+      if (r.top > bestTop) {
+        best = el;
+        bestTop = r.top;
+      }
+    } else if (!best) {
+      best = el;
+      bestTop = r.top;
+      break;
+    }
+  }
+  const line = best ? Number(best.getAttribute('data-source-line') || 1) : 1;
+  const text = best ? (best.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120) : '';
+  const offsetTop = best ? Math.max(0, best.getBoundingClientRect().top - cTop) : TOP_GAP;
+  return {
+    tabId: props.tabId,
+    scrollTop: container.scrollTop,
+    line: Number.isFinite(line) && line > 0 ? line : 1,
+    text,
+    offsetTop,
+  };
+}
+
+function restorePreviewReadingAnchor(
+  anchor: NonNullable<typeof pendingSourceReloadAnchor>,
+) {
+  const container = host.value?.parentElement as HTMLElement | null;
+  if (!container || props.tabId !== anchor.tabId) return;
+  const lines = (props.source || '').replace(/\r\n?/g, '\n').split('\n');
+  const targetLine = findNearestAnchorLine(lines, anchor.line, anchor.text);
+  if (!scrollToSourceLineQuiet(targetLine, anchor.offsetTop)) {
+    container.scrollTop = anchor.scrollTop;
+  }
+}
+
+watch(
+  () => props.source,
+  (next, prev) => {
+    if (next === prev || restoringTabScroll) return;
+    pendingSourceReloadAnchor = capturePreviewReadingAnchor();
+  },
+  { flush: 'pre' },
+);
+
 watch(html, async () => {
   // A re-render (incl. our own math write-back) invalidates popup geometry.
   mathEdit.value = null;
   const activeTabId = props.tabId;
+  const reloadAnchor = pendingSourceReloadAnchor;
+  pendingSourceReloadAnchor = null;
   await nextTick();
   if (activeTabId && restoringTabScroll) {
     restoreTabScroll(activeTabId);
+  } else if (reloadAnchor && reloadAnchor.tabId === activeTabId) {
+    restorePreviewReadingAnchor(reloadAnchor);
   }
+  await processNoteEmbeds();
   processPlantuml();
   await processMermaid();
+  if (reloadAnchor && reloadAnchor.tabId === activeTabId && !userScrolledDuringRender) {
+    restorePreviewReadingAnchor(reloadAnchor);
+  }
   await processWhiteboards();
   attachImageOverlayHandlers();
   attachCodeCopyButtons();
@@ -720,6 +990,26 @@ watch(
     if (!host.value) return;
     host.value.innerHTML = html.value;
     await nextTick();
+    await processNoteEmbeds();
+    processPlantuml();
+    await processMermaid();
+    await processWhiteboards();
+    attachImageOverlayHandlers();
+    attachCodeCopyButtons();
+    enableTaskCheckboxes();
+  },
+);
+
+// #837 — If a workspace note embed rendered as missing before the workspace
+// index finished scanning at startup, re-hydrate once the index becomes ready.
+watch(
+  () => workspaceIndex.ready,
+  async (ready) => {
+    if (!ready || !host.value) return;
+    if (!host.value.querySelector('.md-note-embed-card--missing')) return;
+    host.value.innerHTML = html.value;
+    await nextTick();
+    await processNoteEmbeds();
     processPlantuml();
     await processMermaid();
     await processWhiteboards();
@@ -812,6 +1102,7 @@ onMounted(async () => {
   if (props.tabId && (previewScrollMemory.has(props.tabId) || tabTopLineMemory.has(props.tabId))) {
     restoreTabScroll(props.tabId);
   }
+  await processNoteEmbeds();
   processPlantuml();
   await processMermaid();
   await processWhiteboards();
@@ -1390,14 +1681,11 @@ defineExpose({ scrollToLine, openSearch });
   border: 1px solid var(--border);
   padding: 6px 12px;
   overflow-wrap: break-word;
+  vertical-align: middle;
 }
 :where(.preview-content) th::after,
 :where(.preview-content) td::after {
-  content: '\00a0';
-  display: inline-block;
-  width: 0;
-  overflow: hidden;
-  visibility: hidden;
+  content: '\200b';
 }
 :where(.preview-content) hr {
   border: none;
@@ -1498,6 +1786,62 @@ defineExpose({ scrollToLine, openSearch });
 :where(.preview-content) .whiteboard-block--empty {
   color: var(--text-faint);
   font-style: italic;
+}
+:where(.preview-content) .whiteboard-block {
+  position: relative;
+}
+:where(.preview-content) .whiteboard-block__edit-btn,
+:where(.preview-content) .excalidraw-block__edit-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 3;
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 3px 9px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  cursor: pointer;
+  opacity: 0.88;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+:where(.preview-content) .whiteboard-block__edit-btn:hover,
+:where(.preview-content) .excalidraw-block__edit-btn:hover {
+  opacity: 1;
+  border-color: var(--accent, #ff9f40);
+  color: var(--accent, #ff9f40);
+}
+:where(.preview-content) .excalidraw-block {
+  position: relative;
+  display: flex;
+  justify-content: center;
+  margin: 1.5em 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+}
+:where(.preview-content) .excalidraw-block--clickable {
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+:where(.preview-content) .excalidraw-block--clickable:hover {
+  border-color: var(--accent, #ff9f40);
+  box-shadow: 0 0 0 1px var(--accent, #ff9f40);
+}
+:where(.preview-content) .excalidraw-block--clickable:focus-visible {
+  outline: 2px solid var(--accent, #ff9f40);
+  outline-offset: 2px;
+}
+@media print {
+  .whiteboard-block__edit-btn,
+  .excalidraw-block__edit-btn {
+    display: none !important;
+  }
 }
 :where(.preview-content) .katex-display {
   /* KaTeX draws tall delimiters, limits and \dfrac a few px past the formula

@@ -152,6 +152,20 @@ export function resolveSyncTargetFolder(
 
 export type PastedImageFormat = 'png' | 'webp' | 'jpg';
 
+export type ThinkingEffort = 'default' | 'low' | 'medium' | 'high';
+export type AiAssistantMode = 'ask' | 'edit' | 'agent';
+
+export interface SavedAiModelProfile {
+  id: string;
+  name: string;
+  provider: string;
+  apiFormat?: 'openai' | 'anthropic' | 'ollama';
+  model: string;
+  baseUrl?: string;
+  keySlot?: string;
+  thinkingEffort?: ThinkingEffort;
+}
+
 interface Settings {
   theme: Theme;
   /** #604 — Keep the desktop window pinned above other windows. */
@@ -325,6 +339,8 @@ interface Settings {
   updateChannel: 'fork' | 'official';
   /** Version the user asked to stop being nagged about ('' = none). */
   ignoredUpdateVersion: string;
+  /** Discussion #816 — Automatically relaunch SoloMD and restore pre-upgrade session after installing an update (default ON). */
+  autoRelaunchAfterUpdate: boolean;
   // Preview layout
   previewFitWidth: boolean;
   /** v4.10 issue #165 — preview/reading content column width in px (was a
@@ -390,6 +406,13 @@ interface Settings {
   dailyNotesFolder: string;
   dailyNotesFormat: string;
   dailyNotesTemplate: string;
+  // #850 — one-time upgrade of the pre-#830 flat default to `YYYY/MM/…` so
+  // existing installs start grouping new daily notes by year/month.
+  dailyNotesLayoutMigrated: boolean;
+  // #859 — per-document opt-in for scripts inside the sandboxed HTML preview
+  // (absolute file path -> enabled). Persisted so switching Preview/Reading
+  // no longer resets the toggle.
+  htmlPreviewAllowScripts: Record<string, boolean>;
   // #571 — automatically update workspace wikilinks and relative Markdown
   // links when renaming or moving files/folders inside the workspace.
   autoUpdateLinksOnRename: boolean;
@@ -437,6 +460,11 @@ interface Settings {
   aiModel: string;
   aiModels: Record<string, string>;
   aiBaseUrl: string;
+  aiBaseUrls: Record<string, string>;
+  aiSavedProfiles: SavedAiModelProfile[];
+  aiActiveProfileId: string;
+  aiThinkingEffort: ThinkingEffort;
+  aiAssistantMode: AiAssistantMode;
   // #327: Optional custom background, text, highlight & active-line color overrides for light and dark theme families.
   customBgLight: string;
   customTextLight: string;
@@ -533,9 +561,9 @@ interface Settings {
   // designated vault folders and saving an external file never triggers sync.
   syncVaults: SyncVaultEntry[];
   syncOnlyRegisteredVaults: boolean;
-  // #535 / #359 / #505 — Custom export dialog remembered directory & format.
+  // #535 / #359 / #505 / #798 — Custom export dialog remembered directory & format.
   lastCustomExportDir: string;
-  lastCustomExportFormat: 'pdf' | 'pdf-image' | 'html' | 'docx' | 'epub' | 'odt' | 'latex' | 'rtf' | 'png' | 'textpack';
+  lastCustomExportFormat: 'pdf' | 'pdf-image' | 'html' | 'docx' | 'epub' | 'odt' | 'latex' | 'rtf' | 'png' | 'textpack' | 'mdz';
   // v2.5 F2: writing stats — show the per-doc word/char goal pill in the
   // status bar. Off-by-default-ish: the pill stays inert unless the doc's
   // YAML front matter sets a `goal:` key, so this toggle is a hard kill
@@ -605,6 +633,10 @@ interface Settings {
   // preview (and Pandoc/PDF/PNG exports — they all share the preview HTML).
   // Default off so existing exports don't surprise anyone. Issue #65.
   codeBlockLineNumbers: boolean;
+  // #751 — Opt-in local fenced code block execution (default OFF for security).
+  codeBlockRunEnabled: boolean;
+  codeBlockRunTimeoutSec: number;
+  codeBlockRunMaxLines: number;
   // Quick capture: a system-wide hotkey that opens a small box, takes a line
   // of text and files it in the Inbox without bringing the app forward. The
   // chord is an OS-level accelerator (Tauri's spelling, e.g.
@@ -804,6 +836,10 @@ interface Settings {
   ghImageBranch: string;
   ghImageToken: string;
   ghImagePathPrefix: string;
+  /** #847 — optional custom save directory template (e.g. `images/{y}/{m}/`). */
+  ghImageDirTemplate: string;
+  /** #847 — optional custom filename template (e.g. `{y}{m}{d}{h}{i}{s}{ms}-{origin}`). */
+  ghImageFilenameTemplate: string;
   ghImageCdn: 'raw' | 'jsdelivr';
   // v4.6 F6 — Inbox workflow. Master opt-out for the whole inbox surface
   // (file-tree row, status-bar pill, dedicated InboxView, ⌘E auto-advance).
@@ -1003,6 +1039,7 @@ function defaults(): Settings {
     autoCheckUpdate: true,
     updateChannel: 'fork',
     ignoredUpdateVersion: '',
+    autoRelaunchAfterUpdate: true,
     language: (() => {
       // Detect browser language on first run. Maps navigator BCP-47 tag
       // to one of the 15 shipped UI locales; everything else → 'en'.
@@ -1045,8 +1082,10 @@ function defaults(): Settings {
     spellcheckEnabled: false,
     dailyNotesEnabled: true,
     dailyNotesFolder: 'Daily',
-    dailyNotesFormat: 'YYYY-MM-DD.md',
+    dailyNotesFormat: 'YYYY/MM/YYYY-MM-DD.md',
     dailyNotesTemplate: '',
+    dailyNotesLayoutMigrated: true,
+    htmlPreviewAllowScripts: {},
     autoUpdateLinksOnRename: true,
     showTagsPanel: true,
     showTasksPanel: false,
@@ -1068,6 +1107,11 @@ function defaults(): Settings {
     aiModel: '',
     aiModels: {},
     aiBaseUrl: '',
+    aiBaseUrls: {},
+    aiSavedProfiles: [],
+    aiActiveProfileId: '',
+    aiThinkingEffort: 'default',
+    aiAssistantMode: 'agent',
     customBgLight: '',
     customTextLight: '',
     customBgDark: '',
@@ -1165,6 +1209,9 @@ function defaults(): Settings {
     printTheme: 'light',
     foldingEnabled: true,
     codeBlockLineNumbers: false,
+    codeBlockRunEnabled: false,
+    codeBlockRunTimeoutSec: 10,
+    codeBlockRunMaxLines: 200,
     codeBlockWrap: false,
     explorerFullNames: false,
     explorerDoubleClickFolders: false,
@@ -1221,6 +1268,8 @@ function defaults(): Settings {
     ghImageBranch: 'main',
     ghImageToken: '',
     ghImagePathPrefix: 'images/',
+    ghImageDirTemplate: '',
+    ghImageFilenameTemplate: '',
     ghImageCdn: 'jsdelivr',
     inboxWorkflowEnabled: true,
     autoAdvanceInboxAfterOrganize: true,
@@ -1316,6 +1365,57 @@ function load(): Settings {
       if (merged.aiProvider && merged.aiModel && !merged.aiModels[merged.aiProvider]) {
         merged.aiModels[merged.aiProvider] = merged.aiModel;
       }
+      merged.aiBaseUrls = {};
+      if (parsed.aiBaseUrls && typeof parsed.aiBaseUrls === 'object') {
+        for (const [k, v] of Object.entries(parsed.aiBaseUrls)) {
+          if (typeof v === 'string' && v.trim() !== '') merged.aiBaseUrls[k] = v.trim();
+        }
+      }
+      if (merged.aiProvider && merged.aiBaseUrl && !merged.aiBaseUrls[merged.aiProvider]) {
+        merged.aiBaseUrls[merged.aiProvider] = merged.aiBaseUrl.trim();
+      }
+      const validThinking: readonly ThinkingEffort[] = ['default', 'low', 'medium', 'high'];
+      if (!validThinking.includes(merged.aiThinkingEffort)) {
+        merged.aiThinkingEffort = 'default';
+      }
+      const validModes: readonly AiAssistantMode[] = ['ask', 'edit', 'agent'];
+      if (!validModes.includes(merged.aiAssistantMode)) {
+        merged.aiAssistantMode = 'agent';
+      }
+      merged.aiSavedProfiles = [];
+      if (Array.isArray(parsed.aiSavedProfiles)) {
+        for (const item of parsed.aiSavedProfiles) {
+          if (
+            item &&
+            typeof item === 'object' &&
+            typeof item.id === 'string' &&
+            item.id.trim() &&
+            typeof item.provider === 'string' &&
+            item.provider.trim() &&
+            typeof item.model === 'string' &&
+            item.model.trim()
+          ) {
+            merged.aiSavedProfiles.push({
+              id: item.id.trim(),
+              name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : `${item.provider} / ${item.model}`,
+              provider: item.provider.trim(),
+              apiFormat:
+                item.apiFormat === 'openai' || item.apiFormat === 'anthropic' || item.apiFormat === 'ollama'
+                  ? item.apiFormat
+                  : undefined,
+              model: item.model.trim(),
+              baseUrl: typeof item.baseUrl === 'string' ? item.baseUrl.trim() : undefined,
+              keySlot: typeof item.keySlot === 'string' && item.keySlot.trim() ? item.keySlot.trim() : undefined,
+              thinkingEffort: validThinking.includes(item.thinkingEffort as ThinkingEffort)
+                ? (item.thinkingEffort as ThinkingEffort)
+                : undefined,
+            });
+          }
+        }
+      }
+      if (typeof parsed.aiActiveProfileId !== 'string') {
+        merged.aiActiveProfileId = '';
+      }
       merged.splitRatio = clampSplitRatio(merged.splitRatio);
       if (!LT_MODES.includes(merged.ltMode)) merged.ltMode = 'off';
       if (merged.ltLevel !== 'picky') merged.ltLevel = 'default';
@@ -1332,6 +1432,13 @@ function load(): Settings {
           else if (Array.isArray(v) && v.length && v.every((c) => typeof c === 'string')) {
             merged.keybindings[k] = v as string[];
           }
+        }
+      }
+      // #859 — per-file HTML preview script opt-ins; booleans only.
+      merged.htmlPreviewAllowScripts = {};
+      if (parsed.htmlPreviewAllowScripts && typeof parsed.htmlPreviewAllowScripts === 'object') {
+        for (const [k, v] of Object.entries(parsed.htmlPreviewAllowScripts)) {
+          if (typeof v === 'boolean') merged.htmlPreviewAllowScripts[k] = v;
         }
       }
       // One-time v4.0 upgrade: any saved settings blob written before
@@ -1374,6 +1481,13 @@ function load(): Settings {
         merged.pdfDefaults = { ...merged.pdfDefaults, toc: true };
         merged.pdfTocDefaultOnMigrated = true;
       }
+      // #823 — Keep `exportIncludeTocPage` and `pdfDefaults.toc` aligned on load
+      // when only one of them was persisted by an older build.
+      if (typeof parsed.exportIncludeTocPage === 'boolean') {
+        merged.pdfDefaults = { ...merged.pdfDefaults, toc: parsed.exportIncludeTocPage };
+      } else {
+        merged.exportIncludeTocPage = merged.pdfDefaults.toc;
+      }
       if (!parsed.smartQuotesOptInMigrated) {
         merged.smartQuotes = false;
         merged.smartQuotesOptInMigrated = true;
@@ -1412,6 +1526,17 @@ function load(): Settings {
       if (!parsed.v507HighlightLineMigrated) {
         merged.highlightCurrentLine = true;
         merged.v507HighlightLineMigrated = true;
+      }
+      // #850 — 5.5.4 changed the default format to `YYYY/MM/…`, but a saved
+      // blob from an earlier build still carries the old flat default and
+      // silently keeps creating flat notes. Move that stale value once; an
+      // explicitly chosen flat format in newer builds is left alone by the
+      // marker, and users can pick "Flat" again in Settings.
+      if (!parsed.dailyNotesLayoutMigrated) {
+        if ((parsed.dailyNotesFormat ?? '').trim() === 'YYYY-MM-DD.md') {
+          merged.dailyNotesFormat = 'YYYY/MM/YYYY-MM-DD.md';
+        }
+        merged.dailyNotesLayoutMigrated = true;
       }
       if (!parsed.v535FormatBarDefaultOnMigrated) {
         merged.formatBar = true;
@@ -2006,6 +2131,10 @@ export const useSettingsStore = defineStore('settings', {
       this.autoCheckUpdate = !this.autoCheckUpdate;
       this.persist();
     },
+    toggleAutoRelaunchAfterUpdate() {
+      this.autoRelaunchAfterUpdate = !this.autoRelaunchAfterUpdate;
+      this.persist();
+    },
     toggleRestoreSession() {
       this.restoreSession = !this.restoreSession;
       this.persist();
@@ -2194,6 +2323,12 @@ export const useSettingsStore = defineStore('settings', {
       this.dailyNotesTemplate = t;
       this.persist();
     },
+    // #859 — persist the per-file script opt-in for HTML previews.
+    setHtmlPreviewAllowScripts(filePath: string, allow: boolean) {
+      if (!filePath) return;
+      this.htmlPreviewAllowScripts = { ...this.htmlPreviewAllowScripts, [filePath]: allow };
+      this.persist();
+    },
     toggleAiEnabled() {
       this.aiEnabled = !this.aiEnabled;
       this.persist();
@@ -2202,17 +2337,29 @@ export const useSettingsStore = defineStore('settings', {
       if (this.aiProvider && this.aiModel) {
         this.aiModels = { ...(this.aiModels || {}), [this.aiProvider]: this.aiModel };
       }
+      if (this.aiProvider && this.aiBaseUrl?.trim()) {
+        this.aiBaseUrls = { ...(this.aiBaseUrls || {}), [this.aiProvider]: this.aiBaseUrl.trim() };
+      }
       this.aiProvider = p;
+      this.aiActiveProfileId = '';
       const savedModel = this.aiModels?.[p];
       if (typeof savedModel === 'string' && savedModel.trim() !== '') {
         this.aiModel = savedModel;
       }
+      const savedUrl = this.aiBaseUrls?.[p];
+      this.aiBaseUrl = typeof savedUrl === 'string' ? savedUrl : '';
       this.persist();
     },
     setAiModel(m: string) {
       this.aiModel = m;
       if (this.aiProvider) {
         this.aiModels = { ...(this.aiModels || {}), [this.aiProvider]: m };
+      }
+      if (this.aiActiveProfileId) {
+        const active = this.aiSavedProfiles.find((x) => x.id === this.aiActiveProfileId);
+        if (active && active.model !== m) {
+          this.aiActiveProfileId = '';
+        }
       }
       this.persist();
     },
@@ -2287,6 +2434,70 @@ export const useSettingsStore = defineStore('settings', {
     },
     setAiBaseUrl(u: string) {
       this.aiBaseUrl = u;
+      if (this.aiProvider) {
+        const next = { ...(this.aiBaseUrls || {}) };
+        if (u.trim()) next[this.aiProvider] = u.trim();
+        else delete next[this.aiProvider];
+        this.aiBaseUrls = next;
+      }
+      this.persist();
+    },
+    setAiThinkingEffort(effort: ThinkingEffort) {
+      this.aiThinkingEffort = effort;
+      this.persist();
+    },
+    setAiAssistantMode(mode: AiAssistantMode) {
+      this.aiAssistantMode = mode;
+      this.persist();
+    },
+    upsertAiProfile(profile: Omit<SavedAiModelProfile, 'id'> & { id?: string }): SavedAiModelProfile {
+      const id =
+        profile.id?.trim() ||
+        `aip-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+      const clean: SavedAiModelProfile = {
+        id,
+        name: profile.name.trim() || `${profile.provider} / ${profile.model}`,
+        provider: profile.provider.trim(),
+        apiFormat: profile.apiFormat,
+        model: profile.model.trim(),
+        baseUrl: profile.baseUrl?.trim() || undefined,
+        keySlot: profile.keySlot?.trim() || undefined,
+        thinkingEffort: profile.thinkingEffort,
+      };
+      const idx = this.aiSavedProfiles.findIndex((p) => p.id === id);
+      if (idx >= 0) {
+        const copy = [...this.aiSavedProfiles];
+        copy[idx] = clean;
+        this.aiSavedProfiles = copy;
+      } else {
+        this.aiSavedProfiles = [...this.aiSavedProfiles, clean];
+      }
+      this.aiActiveProfileId = clean.id;
+      this.persist();
+      return clean;
+    },
+    removeAiProfile(id: string) {
+      this.aiSavedProfiles = this.aiSavedProfiles.filter((p) => p.id !== id);
+      if (this.aiActiveProfileId === id) {
+        this.aiActiveProfileId = '';
+      }
+      this.persist();
+    },
+    activateAiProfile(id: string) {
+      const found = this.aiSavedProfiles.find((p) => p.id === id);
+      if (!found) return;
+      this.aiActiveProfileId = found.id;
+      this.aiProvider = found.provider;
+      this.aiModel = found.model;
+      this.aiModels = { ...(this.aiModels || {}), [found.provider]: found.model };
+      this.aiBaseUrl = found.baseUrl || '';
+      if (found.baseUrl) {
+        this.aiBaseUrls = { ...(this.aiBaseUrls || {}), [found.provider]: found.baseUrl };
+      }
+      if (found.thinkingEffort) {
+        this.aiThinkingEffort = found.thinkingEffort;
+      }
+      this.aiEnabled = true;
       this.persist();
     },
     setWorkspaceBibliography(p: string) {
@@ -2385,7 +2596,7 @@ export const useSettingsStore = defineStore('settings', {
       this.lastCustomExportDir = dir;
       this.persist();
     },
-    setLastCustomExportFormat(fmt: 'pdf' | 'pdf-image' | 'html' | 'docx' | 'epub' | 'odt' | 'latex' | 'rtf' | 'png' | 'textpack') {
+    setLastCustomExportFormat(fmt: 'pdf' | 'pdf-image' | 'html' | 'docx' | 'epub' | 'odt' | 'latex' | 'rtf' | 'png' | 'textpack' | 'mdz') {
       this.lastCustomExportFormat = fmt;
       this.persist();
     },
@@ -2451,10 +2662,14 @@ export const useSettingsStore = defineStore('settings', {
      */
     setPdfDefaults(patch: Partial<PdfDefaults>) {
       this.pdfDefaults = mergePdfDefaults({ ...this.pdfDefaults, ...patch });
+      if (typeof patch.toc === 'boolean') {
+        this.exportIncludeTocPage = this.pdfDefaults.toc;
+      }
       this.persist();
     },
     resetPdfDefaults() {
       this.pdfDefaults = defaultPdfDefaults();
+      this.exportIncludeTocPage = this.pdfDefaults.toc;
       this.persist();
     },
     togglePomodoroShowControls() {
@@ -2547,6 +2762,20 @@ export const useSettingsStore = defineStore('settings', {
 
     toggleCodeBlockLineNumbers() {
       this.codeBlockLineNumbers = !this.codeBlockLineNumbers;
+      this.persist();
+    },
+    toggleCodeBlockRunEnabled() {
+      this.codeBlockRunEnabled = !this.codeBlockRunEnabled;
+      this.persist();
+    },
+    setCodeBlockRunTimeoutSec(sec: number) {
+      const n = Math.max(1, Math.min(60, Math.round(Number(sec) || 10)));
+      this.codeBlockRunTimeoutSec = n;
+      this.persist();
+    },
+    setCodeBlockRunMaxLines(lines: number) {
+      const n = Math.max(10, Math.min(2000, Math.round(Number(lines) || 200)));
+      this.codeBlockRunMaxLines = n;
       this.persist();
     },
     toggleCodeBlockWrap() {
@@ -2786,6 +3015,8 @@ export const useSettingsStore = defineStore('settings', {
           | 'ghImageBranch'
           | 'ghImageToken'
           | 'ghImagePathPrefix'
+          | 'ghImageDirTemplate'
+          | 'ghImageFilenameTemplate'
           | 'ghImageCdn'
         >
       >,
@@ -2795,7 +3026,8 @@ export const useSettingsStore = defineStore('settings', {
         'picgoEndpoint', 'imageUploadCommand', 'smmsToken',
         's3Endpoint', 's3Region', 's3Bucket', 's3AccessKeyId',
         's3SecretAccessKey', 's3PathPrefix', 's3CustomDomain', 's3UsePathStyle',
-        'ghImageRepo', 'ghImageBranch', 'ghImageToken', 'ghImagePathPrefix', 'ghImageCdn',
+        'ghImageRepo', 'ghImageBranch', 'ghImageToken', 'ghImagePathPrefix',
+        'ghImageDirTemplate', 'ghImageFilenameTemplate', 'ghImageCdn',
       ];
       for (const k of keys) {
         if (k in patch && (patch as any)[k] !== undefined) {
@@ -2817,6 +3049,18 @@ export const useSettingsStore = defineStore('settings', {
     toggleAutoAdvanceInbox() {
       this.autoAdvanceInboxAfterOrganize = !this.autoAdvanceInboxAfterOrganize;
       this.persist();
+    },
+    /** #812 — Align the frontend deviceId (Settings header + `${uuid}` snippets)
+     *  with the canonical backend `~/.solomd-device-id` logged by sync. */
+    setDeviceId(id: string) {
+      const cleaned = (id || '').trim();
+      if (!cleaned) return;
+      this.deviceId = cleaned;
+      try {
+        localStorage.setItem(DEVICE_ID_KEY, cleaned);
+      } catch {
+        /* ignore */
+      }
     },
   },
 });

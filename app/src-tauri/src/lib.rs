@@ -3,6 +3,7 @@ pub mod app_build;
 pub mod iap;
 pub mod ios_folder;
 pub mod commands;
+pub mod mdzip;
 pub mod set_default;
 pub mod convert;
 // Image-bed (图床) upload: PicGo / shell command / sm.ms / S3-compatible / GitHub.
@@ -111,6 +112,7 @@ pub mod cookbook;
 #[cfg(debug_assertions)]
 pub mod dev_bridge;
 pub mod portable;
+pub mod html_preview;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -151,6 +153,11 @@ pub fn run() {
     let builder = builder.manage(watcher::WatcherState::new());
     #[cfg(not(target_os = "android"))]
     let builder = builder.manage(recipe_runner::RecipesState::new());
+    // #859 — Isolated origin for HTML previews: serves only in-memory content
+    // registered via `html_preview_register`, with its own CSP.
+    let builder = builder.register_uri_scheme_protocol("solomd-html", |_app, request| {
+        html_preview::respond(request.uri().path())
+    });
     let app = builder
         .setup(|app| {
             #[cfg(debug_assertions)]
@@ -216,6 +223,7 @@ pub fn run() {
             ios_folder::ios_set_appearance,
             ios_folder::ios_scoped_files,
             commands::read_file,
+            commands::resolve_shortcut_path,
             commands::read_binary_file,
             commands::read_binary_file_raw,
             commands::fetch_image_bytes,
@@ -226,6 +234,9 @@ pub fn run() {
             commands::cleanup_temp_dir,
             commands::extract_textpack,
             commands::repack_textpack,
+            mdzip::extract_mdz,
+            mdzip::update_mdz_archive,
+            mdzip::export_mdz_archive,
             commands::print_webview,
             commands::print_webview_to_pdf,
             commands::copy_file,
@@ -444,12 +455,21 @@ pub fn run() {
             webdav_sync::cloud_api_poll_device_auth,
             webdav_sync::cloud_api_push_workspace,
             webdav_sync::cloud_api_pull_workspace,
+            webdav_sync::sync_check_remote_updates_for_path,
+            webdav_sync::sync_get_workspace_shard_info,
+            webdav_sync::sync_mark_pending_push,
+            webdav_sync::sync_has_pending_push,
+            commands::scan_unused_assets,
+            commands::cleanup_unused_assets,
+            commands::run_code_block,
+            commands::consolidate_note_images,
             webdav_sync::sync_save_file_snapshot,
             webdav_sync::sync_list_file_versions,
             webdav_sync::sync_get_file_version_diff,
             webdav_sync::sync_restore_file_version,
             webdav_sync::sync_prune_file_versions,
             webdav_sync::sync_get_log_dir,
+            webdav_sync::append_app_log,
             webdav_sync::sync_export_logs_to_desktop,
             webdav_sync::sync_list_conflicts,
             webdav_sync::sync_diff_conflict,
@@ -511,6 +531,10 @@ pub fn run() {
             commands::update_frontmatter_property,
             commands::delete_frontmatter_property,
             commands::convert_image_format,
+            commands::read_snippets_file,
+            commands::write_snippets_file,
+            html_preview::html_preview_register,
+            html_preview::html_preview_release,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

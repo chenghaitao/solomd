@@ -237,6 +237,7 @@ export interface DownloadUpdateOptions {
   /** Where the installer comes from; the fork has no Gitee mirror. */
   channel?: UpdateChannel;
   onProgress?: (p: UpdateProgressPayload) => void;
+  autoRelaunch?: boolean;
 }
 
 export async function downloadAndInstallUpdate(
@@ -258,6 +259,7 @@ export async function downloadAndInstallUpdate(
       version,
       preferCn,
       channel: opts.channel ?? DEFAULT_CHANNEL,
+      autoRelaunch: opts.autoRelaunch ?? true,
     });
     return typeof res === 'string' && res.startsWith('portable:') ? 'portable' : true;
   } catch (e) {

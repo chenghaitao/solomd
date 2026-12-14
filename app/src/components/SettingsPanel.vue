@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import { useAppMenu } from '../composables/useAppMenu';
-import { ref, computed, watch, onUnmounted, nextTick } from 'vue';
+import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue';
+import { getVersion } from '@tauri-apps/api/app';
+import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { shortcutLabel } from '../lib/keybindings';
 import { invoke } from '@tauri-apps/api/core';
 import { useSettingsStore } from '../stores/settings';
+import { useCloudSyncStore } from '../stores/cloudSync';
 import { useTabsStore } from '../stores/tabs';
 import { useToastsStore } from '../stores/toasts';
 import { useWorkspaceStore } from '../stores/workspace';
@@ -13,6 +16,7 @@ import { themeOptions, themeFamily } from '../lib/themes';
 import { useI18n } from '../i18n';
 import { winTitleBar } from '../lib/chrome';
 import { quickCaptureError } from '../lib/quick-capture-status';
+import { previewGithubImagePath } from '../lib/image-upload';
 
 function openToolbarCustomize() {
   // #644 — Close Settings first so ToolbarCustomizeModal (same DsModal z-index,
@@ -20,6 +24,25 @@ function openToolbarCustomize() {
   emit('close');
   window.dispatchEvent(new CustomEvent('solomd:open-toolbar-customize'));
 }
+
+function openUnusedAssetsModal() {
+  emit('close');
+  window.dispatchEvent(new CustomEvent('solomd:open-unused-assets'));
+}
+
+const ghImagePreview = computed(() =>
+  previewGithubImagePath(
+    {
+      ghImageRepo: settings.ghImageRepo,
+      ghImageBranch: settings.ghImageBranch,
+      ghImagePathPrefix: settings.ghImagePathPrefix,
+      ghImageDirTemplate: settings.ghImageDirTemplate,
+      ghImageFilenameTemplate: settings.ghImageFilenameTemplate,
+      ghImageCdn: settings.ghImageCdn,
+    },
+    'screenshot.png',
+  ),
+);
 import {
   activeKeyActions,
   combosFor,
@@ -43,7 +66,10 @@ import { usesCommandKey } from '../lib/platform';
 import { isMasBuild } from '../lib/check-update';
 import { useUpdateCheck } from '../composables/useUpdateCheck';
 import { IS_APP_STORE_BUILD } from '../lib/app-build';
+import SupportDialog from './SupportDialog.vue';
+import { supporterRecord, badgeInfo, initSupporterState } from '../lib/supporter';
 import { useFiles } from '../composables/useFiles';
+import { useDailyNotes } from '../composables/useDailyNotes';
 import AISettings from './AISettings.vue';
 import CitationPickerSettings from './CitationPickerSettings.vue';
 import CaptureEndpointSettings from './CaptureEndpointSettings.vue';
@@ -61,7 +87,7 @@ import CloudFolderBanner from './CloudFolderBanner.vue';
 import ProxySettings from './ProxySettings.vue';
 import LanguageToolSettings from './LanguageToolSettings.vue';
 import ThemeMarketplace from './ThemeMarketplace.vue';
-import { isIOS, isMobile, hasGitBackend, isWindowsEditorRuntime, resolveWindowsEditorEngine } from '../lib/platform';
+import { isMobile, hasGitBackend, isWindowsEditorRuntime, resolveWindowsEditorEngine } from '../lib/platform';
 import type { WindowsEditorEngine } from '../lib/platform';
 import { loadCustomTheme } from '../lib/custom-theme';
 import { openPath } from '@tauri-apps/plugin-opener';
@@ -101,7 +127,10 @@ const autoEngineName = computed(() =>
 );
 
 const { t, lang } = useI18n();
+const supportModalOpen = ref(false);
 const isZhLocale = computed(() => String(lang.value || '').startsWith('zh'));
+const activeSupporterBadge = computed(() => badgeInfo(supporterRecord.value.active, isZhLocale.value));
+void initSupporterState();
 const userPlugins = ref<UserPluginManifest[]>(getUserPlugins());
 
 function refreshUserPlugins() {
@@ -408,6 +437,29 @@ const activeCategoryLabelKey = computed(
 
 // Shared with Help → Check for Updates (composables/useUpdateCheck.ts).
 const { checking: checkingUpdate, manualCheckUpdate } = useUpdateCheck();
+const appVersion = ref('');
+onMounted(() => {
+  void getVersion()
+    .then((v) => {
+      appVersion.value = v;
+    })
+    .catch(() => {});
+});
+async function copyAppVersion() {
+  if (!appVersion.value) return;
+  const text = `v${appVersion.value}`;
+  try {
+    await writeText(text);
+    toasts.success(isZhLocale.value ? `已复制版本号 ${text}` : `Copied version ${text}`);
+  } catch {
+    try {
+      await navigator.clipboard?.writeText(text);
+      toasts.success(isZhLocale.value ? `已复制版本号 ${text}` : `Copied version ${text}`);
+    } catch {
+      /* ignore */
+    }
+  }
+}
 
 const settingDefault = ref(false);
 
@@ -444,27 +496,46 @@ async function setAsDefault() {
   }
 }
 
-const props = defineProps<{ open: boolean; initialSection?: string | null }>();
+const props = defineProps<{
+  open: boolean;
+  initialSection?: string | null;
+  initialSyncBranch?: string | null;
+}>();
 const emit = defineEmits<{ (e: 'close'): void }>();
 
-// Deep-link support: callers (toolbar AI button, RAG empty state, etc.)
-// pass `initial-section` to land on a specific category instead of the
-// default `basics`. We watch open transitions to true rather than the
-// section value alone, because the parent leaves the section ref in place
-// after close — re-opening would otherwise jump back to the same anchor.
-// Every category, `keys` included — it was missing, so the shortcut sheet's
-// "change shortcuts" link opened Settings on Basics instead.
+// Deep-link support: callers (toolbar AI button, RAG empty state, sync auth
+// expiry guide, etc.) pass `initial-section` (and optionally `initial-sync-branch`)
+// to land directly on the target category and Sync sub-tab.
 const VALID_CATEGORIES = new Set<SettingsCategory>([
   'basics', 'writing', 'sync', 'integrations', 'export', 'keys', 'advanced',
 ]);
+const VALID_SYNC_BRANCHES = new Set<SyncSubTab>([
+  'git', 'vaults', 'cloud_api', 'local_vault', 'webdav', 'history',
+]);
+function applyInitialDeepLink() {
+  const target = props.initialSection;
+  if (target && VALID_CATEGORIES.has(target as SettingsCategory)) {
+    activeCategory.value = target as SettingsCategory;
+  }
+  const branch = props.initialSyncBranch;
+  if (branch && VALID_SYNC_BRANCHES.has(branch as SyncSubTab)) {
+    activeCategory.value = 'sync';
+    activeSyncBranch.value = branch as SyncSubTab;
+  }
+}
 watch(
   () => props.open,
   (isOpen) => {
     if (!isOpen) return;
-    const target = props.initialSection;
-    if (target && VALID_CATEGORIES.has(target as SettingsCategory)) {
-      activeCategory.value = target as SettingsCategory;
-    }
+    // #812 — Ensure the Settings header Device ID matches backend sync log UUID.
+    void useCloudSyncStore().ensureDeviceId().catch(() => {});
+    applyInitialDeepLink();
+  },
+);
+watch(
+  () => [props.initialSection, props.initialSyncBranch] as const,
+  () => {
+    if (props.open) applyInitialDeepLink();
   },
 );
 
@@ -974,6 +1045,28 @@ async function openDictsFolder() {
 void refreshSpellDicts();
 const tabs = useTabsStore();
 const toasts = useToastsStore();
+const dailyNotes = useDailyNotes();
+const organizingDaily = ref(false);
+async function organizeDailyNotes() {
+  if (organizingDaily.value) return;
+  organizingDaily.value = true;
+  try {
+    const res = await dailyNotes.organizeDailyNotes();
+    if (res.moved > 0) {
+      toasts.success(t('settings.dailyNotesOrganizeDone', { count: res.moved }));
+    }
+    if (res.failed > 0) {
+      toasts.error(t('settings.dailyNotesOrganizeFailed', { count: res.failed }));
+    }
+    if (res.moved === 0 && res.failed === 0) {
+      toasts.info(t('settings.dailyNotesOrganizeNone'));
+    }
+  } catch (e) {
+    toasts.error(t('settings.dailyNotesOrganizeFailed', { count: 0, error: String(e) }));
+  } finally {
+    organizingDaily.value = false;
+  }
+}
 const workspace = useWorkspaceStore();
 const files = useFiles();
 const rag = useRagStore();
@@ -1332,6 +1425,50 @@ function onSelectPdfFont(v: string) {
               <span class="settings__nav-label">{{ t(c.labelKey) }}</span>
             </button>
           </template>
+          <div class="settings__nav-supporter-wrap">
+            <button
+              type="button"
+              class="settings__nav-item settings__nav-supporter"
+              :class="{ 'settings__nav-supporter--active': Boolean(activeSupporterBadge) }"
+              @click="supportModalOpen = true"
+            >
+              <Icons class="settings__nav-icon settings__nav-supporter-icon" name="heart" :size="16" />
+              <span class="settings__nav-label">
+                {{
+                  activeSupporterBadge
+                    ? `${activeSupporterBadge.icon} ${activeSupporterBadge.label}`
+                    : t('about.sponsor')
+                }}
+              </span>
+              <span class="settings__nav-supporter-pill">
+                {{
+                  activeSupporterBadge
+                    ? (isZhLocale ? '已点亮' : 'Active')
+                    : (isZhLocale ? '✨ 徽章' : '✨ Badge')
+                }}
+              </span>
+            </button>
+            <div v-if="appVersion" class="settings__nav-version-row">
+              <button
+                type="button"
+                class="settings__nav-version"
+                :title="isZhLocale ? '点击复制版本号' : 'Click to copy version'"
+                @click="copyAppVersion"
+              >
+                SoloMD v{{ appVersion }}
+              </button>
+              <button
+                v-if="!isPhoneOrTablet && !masBuild"
+                type="button"
+                class="settings__nav-update-btn"
+                :disabled="checkingUpdate"
+                :title="t('settings.checkUpdate')"
+                @click="manualCheckUpdate"
+              >
+                {{ checkingUpdate ? '…' : (isZhLocale ? '检查更新' : 'Update') }}
+              </button>
+            </div>
+          </div>
         </nav>
       <div
         ref="bodyEl"
@@ -1750,20 +1887,6 @@ function onSelectPdfFont(v: string) {
 
         <section data-cat="basics" data-basics="editor">
           <label>
-            {{ t('settings.renderStyle') }}
-            <select
-              :value="settings.renderStyle"
-              @change="settings.setRenderStyle(($event.target as HTMLSelectElement).value as 'default' | 'github')"
-            >
-              <option value="default">{{ t('settings.renderStyleDefault') }}</option>
-              <option value="github">{{ t('settings.renderStyleGithub') }}</option>
-            </select>
-          </label>
-          <div class="hint">{{ t('settings.renderStyleHint') }}</div>
-        </section>
-
-        <section data-cat="basics" data-basics="editor">
-          <label>
             <input type="checkbox" :checked="settings.solidCursor" @change="settings.toggleSolidCursor()" />
             {{ t('settings.solidCursor') }}
           </label>
@@ -1893,6 +2016,20 @@ function onSelectPdfFont(v: string) {
 
         <section data-cat="basics" data-basics="preview">
           <label>
+            {{ t('settings.renderStyle') }}
+            <select
+              :value="settings.renderStyle"
+              @change="settings.setRenderStyle(($event.target as HTMLSelectElement).value as 'default' | 'github')"
+            >
+              <option value="default">{{ t('settings.renderStyleDefault') }}</option>
+              <option value="github">{{ t('settings.renderStyleGithub') }}</option>
+            </select>
+          </label>
+          <div class="hint">{{ t('settings.renderStyleHint') }}</div>
+        </section>
+
+        <section data-cat="basics" data-basics="preview">
+          <label>
             <input type="checkbox" :checked="settings.autoNumberHeadings" @change="settings.toggleAutoNumberHeadings()" />
             {{ t('settings.autoNumberHeadings') }}
           </label>
@@ -1999,6 +2136,61 @@ function onSelectPdfFont(v: string) {
             {{ t('settings.codeBlockWrap') }}
           </label>
           <p class="setting-hint">{{ t('settings.codeBlockWrapHint') }}</p>
+        </section>
+
+        <!-- #751 — Opt-in local fenced code block execution (default OFF) -->
+        <section data-cat="basics" data-basics="editor">
+          <label>
+            <input
+              type="checkbox"
+              :checked="settings.codeBlockRunEnabled"
+              @change="settings.toggleCodeBlockRunEnabled()"
+            />
+            {{ t('settings.codeBlockRunEnabled') }}
+          </label>
+          <p class="setting-hint">{{ t('settings.codeBlockRunEnabledHint') }}</p>
+          <div v-if="settings.codeBlockRunEnabled" class="setting-subrow" style="display:flex;gap:16px;margin-top:8px;flex-wrap:wrap;">
+            <label style="display:flex;align-items:center;gap:6px;">
+              <span>{{ t('settings.codeBlockRunTimeout') }}</span>
+              <input
+                type="number"
+                min="1"
+                max="60"
+                style="width:68px;"
+                :value="settings.codeBlockRunTimeoutSec"
+                @change="settings.setCodeBlockRunTimeoutSec(Number(($event.target as HTMLInputElement).value))"
+              />
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;">
+              <span>{{ t('settings.codeBlockRunMaxLines') }}</span>
+              <input
+                type="number"
+                min="10"
+                max="2000"
+                step="10"
+                style="width:76px;"
+                :value="settings.codeBlockRunMaxLines"
+                @change="settings.setCodeBlockRunMaxLines(Number(($event.target as HTMLInputElement).value))"
+              />
+            </label>
+          </div>
+        </section>
+
+        <!-- #759 — Clean up unreferenced images & attachments under _assets/ -->
+        <section data-cat="basics" data-basics="editor">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+            <div>
+              <strong>{{ t('unusedAssets.title') }}</strong>
+              <p class="setting-hint" style="margin:2px 0 0;">{{ t('unusedAssets.subtitle') }}</p>
+            </div>
+            <button
+              type="button"
+              class="btn"
+              @click="openUnusedAssetsModal"
+            >
+              {{ t('unusedAssets.openBtn') }}
+            </button>
+          </div>
         </section>
 
         <section data-cat="basics" data-basics="navigation">
@@ -2913,6 +3105,22 @@ function onSelectPdfFont(v: string) {
           <p class="setting-hint">{{ t('settings.attachmentCustomPathHint') }}</p>
         </section>
 
+        <section data-cat="writing">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+            <div>
+              <strong>{{ t('unusedAssets.title') }}</strong>
+              <p class="setting-hint" style="margin:2px 0 0;">{{ t('unusedAssets.subtitle') }}</p>
+            </div>
+            <button
+              type="button"
+              class="btn"
+              @click="openUnusedAssetsModal"
+            >
+              {{ t('unusedAssets.openBtn') }}
+            </button>
+          </div>
+        </section>
+
         <!-- 图床 / image upload (external image hosting) — like Typora / MarkText.
              Instead of (or alongside) copying a pasted image locally, upload it
              to an image host and insert the returned URL. -->
@@ -3047,7 +3255,33 @@ function onSelectPdfFont(v: string) {
             </section>
             <section data-cat="writing">
               <label>{{ t('settings.ghImagePathPrefix') }}</label>
-              <input class="img-field" type="text" :value="settings.ghImagePathPrefix" @change="settings.setImageUpload({ ghImagePathPrefix: ($event.target as HTMLInputElement).value })" placeholder="images/" />
+              <input class="img-field" type="text" :value="settings.ghImagePathPrefix" @input="settings.setImageUpload({ ghImagePathPrefix: ($event.target as HTMLInputElement).value })" placeholder="images/" />
+            </section>
+            <section data-cat="writing">
+              <label>{{ t('settings.ghImageDirTemplate') }}</label>
+              <input
+                class="img-field"
+                type="text"
+                :value="settings.ghImageDirTemplate"
+                @input="settings.setImageUpload({ ghImageDirTemplate: ($event.target as HTMLInputElement).value })"
+                placeholder="images/{y}/{m}/"
+              />
+            </section>
+            <section data-cat="writing">
+              <label>{{ t('settings.ghImageFilenameTemplate') }}</label>
+              <input
+                class="img-field"
+                type="text"
+                :value="settings.ghImageFilenameTemplate"
+                @input="settings.setImageUpload({ ghImageFilenameTemplate: ($event.target as HTMLInputElement).value })"
+                placeholder="{y}{m}{d}{h}{i}{s}{ms}-{origin}"
+              />
+              <p class="setting-hint">{{ t('settings.ghImageTemplateHint') }}</p>
+              <div class="gh-template-preview">
+                <span class="gh-template-preview__label">{{ t('settings.ghImageTemplatePreview') }}</span>
+                <code class="gh-template-preview__code">{{ ghImagePreview.key }}</code>
+                <code class="gh-template-preview__url">{{ ghImagePreview.url }}</code>
+              </div>
             </section>
             <section data-cat="writing">
               <label>{{ t('settings.ghImageCdn') }}</label>
@@ -3186,9 +3420,46 @@ function onSelectPdfFont(v: string) {
             type="text"
             :value="settings.dailyNotesFormat"
             @input="settings.setDailyNotesFormat(($event.target as HTMLInputElement).value)"
-            placeholder="YYYY-MM-DD.md"
+            placeholder="YYYY/MM/YYYY-MM-DD.md"
             class="settings__field"
           />
+          <div class="settings__preset-chips">
+            <button
+              type="button"
+              class="settings__preset-chip"
+              :class="{ 'is-active': settings.dailyNotesFormat === 'YYYY/MM/YYYY-MM-DD.md' }"
+              @click="settings.setDailyNotesFormat('YYYY/MM/YYYY-MM-DD.md')"
+            >
+              {{ lang === 'zh' ? '按年/月归类（YYYY/MM/YYYY-MM-DD.md）' : 'Year/Month (YYYY/MM/YYYY-MM-DD.md)' }}
+            </button>
+            <button
+              type="button"
+              class="settings__preset-chip"
+              :class="{ 'is-active': settings.dailyNotesFormat === 'YYYY/YYYY-MM-DD.md' }"
+              @click="settings.setDailyNotesFormat('YYYY/YYYY-MM-DD.md')"
+            >
+              {{ lang === 'zh' ? '按年归类（YYYY/YYYY-MM-DD.md）' : 'Year (YYYY/YYYY-MM-DD.md)' }}
+            </button>
+            <button
+              type="button"
+              class="settings__preset-chip"
+              :class="{ 'is-active': settings.dailyNotesFormat === 'YYYY-MM-DD.md' }"
+              @click="settings.setDailyNotesFormat('YYYY-MM-DD.md')"
+            >
+              {{ lang === 'zh' ? '平铺目录（YYYY-MM-DD.md）' : 'Flat (YYYY-MM-DD.md)' }}
+            </button>
+          </div>
+          <div class="settings__preset-chips" style="margin-top: 8px;">
+            <button
+              type="button"
+              class="settings__preset-chip"
+              :disabled="organizingDaily"
+              @click="organizeDailyNotes"
+            >
+              {{ t('settings.dailyNotesOrganize') }}
+            </button>
+          </div>
+          <p class="setting-hint">{{ t('settings.dailyNotesOrganizeHint') }}</p>
         </section>
 
         <div data-cat="export"><CitationPickerSettings /></div>
@@ -3471,12 +3742,25 @@ function onSelectPdfFont(v: string) {
           </div>
         </section>
 
-        <section v-if="!isIOS() && !masBuild" data-cat="advanced">
-          <!-- Auto-check only exists on desktop; mobile is updated by the OS
-               app store, so Android keeps just the manual "check" button. -->
+        <section v-if="!isPhoneOrTablet && !masBuild" data-cat="advanced">
+          <div v-if="appVersion" class="setting-hint" style="margin-top: 0; margin-bottom: 8px; font-weight: 500;">
+            {{ isZhLocale ? `当前版本：SoloMD v${appVersion}` : `Current version: SoloMD v${appVersion}` }}
+          </div>
           <label v-if="!isPhoneOrTablet">
             <input type="checkbox" :checked="settings.autoCheckUpdate" @change="settings.toggleAutoCheckUpdate()" />
             {{ t('settings.autoCheckUpdate') }}
+          </label>
+          <label style="margin-top: 6px;">
+            <input
+              type="checkbox"
+              :checked="settings.autoRelaunchAfterUpdate"
+              @change="settings.toggleAutoRelaunchAfterUpdate()"
+            />
+            {{
+              settings.language?.startsWith('zh')
+                ? '升级安装完成后自动重启并恢复上次打开的文档与状态'
+                : 'Automatically relaunch and restore open tabs & state after update'
+            }}
           </label>
           <div class="row" style="gap: 8px; align-items: center; margin-top: 8px;">
             <button :disabled="checkingUpdate" @click="manualCheckUpdate">
@@ -3539,6 +3823,10 @@ function onSelectPdfFont(v: string) {
     <ThemeMarketplace
       :open="themeMarketplaceOpen"
       @close="themeMarketplaceOpen = false"
+    />
+    <SupportDialog
+      :open="supportModalOpen"
+      @close="supportModalOpen = false"
     />
   </DsModal>
 </template>
@@ -3765,6 +4053,176 @@ function onSelectPdfFont(v: string) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.settings__nav-supporter-wrap {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: var(--bd-hair);
+}
+.settings__nav-supporter {
+  width: 100%;
+  height: 34px;
+  min-height: 34px;
+  padding: 0 10px;
+  background: color-mix(in srgb, #f59e0b 8%, var(--fill-1));
+  border: 1px solid color-mix(in srgb, #f59e0b 22%, var(--border, rgba(128, 128, 128, 0.16)));
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
+}
+.settings__nav-supporter:hover {
+  background: color-mix(in srgb, #f59e0b 14%, var(--fill-1));
+  border-color: color-mix(in srgb, #f59e0b 36%, var(--border, rgba(128, 128, 128, 0.25)));
+}
+.settings__nav-supporter .settings__nav-supporter-icon {
+  color: #f43f5e;
+}
+.settings__nav-supporter-pill {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: #b45309;
+  background: color-mix(in srgb, #f59e0b 18%, transparent);
+  border: 1px solid color-mix(in srgb, #f59e0b 32%, transparent);
+}
+:root[data-theme="dark"] .settings__nav-supporter-pill {
+  color: #fbbf24;
+}
+.settings__nav-supporter--active {
+  background: color-mix(in srgb, #f59e0b 12%, var(--fill-1));
+  border-color: color-mix(in srgb, #f59e0b 35%, transparent);
+}
+.settings__nav-version-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 2px 4px 0;
+}
+.settings__nav-version {
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  border-radius: 5px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-3);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.settings__nav-version:hover {
+  color: var(--text-1, var(--text));
+  background: var(--fill-1);
+}
+.settings__nav-update-btn {
+  border: none;
+  background: transparent;
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  color: var(--accent-text, var(--accent));
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.settings__nav-update-btn:hover:not(:disabled) {
+  background: var(--fill-1);
+  text-decoration: underline;
+}
+.settings__nav-update-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.settings__supporter-guide {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin: 12px 0;
+  padding: 13px 16px;
+  border-radius: 10px;
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, #f59e0b 8%, var(--bg-elev, var(--fill-1))) 0%,
+    color-mix(in srgb, #f43f5e 6%, var(--bg-elev, var(--fill-1))) 100%
+  );
+  border: 1px solid color-mix(in srgb, #f59e0b 26%, var(--border, rgba(128, 128, 128, 0.18)));
+}
+.settings__body[data-active-cat="basics"] > .settings__supporter-guide[data-cat="basics"] {
+  display: flex;
+}
+.settings__supporter-guide-main {
+  min-width: 0;
+  flex: 1;
+}
+.settings__supporter-guide-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 3px;
+}
+.settings__supporter-guide-sparkle {
+  font-size: 14px;
+  line-height: 1;
+}
+.settings__supporter-guide-tag {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  color: #b45309;
+  background: color-mix(in srgb, #f59e0b 18%, transparent);
+  border: 1px solid color-mix(in srgb, #f59e0b 32%, transparent);
+}
+:root[data-theme="dark"] .settings__supporter-guide-tag {
+  color: #fbbf24;
+}
+.settings__supporter-guide-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-2);
+}
+.settings__supporter-guide-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 13px;
+  border-radius: 8px;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #fff !important;
+  background: linear-gradient(135deg, #f43f5e 0%, #e11d48 100%) !important;
+  border: none !important;
+  box-shadow: 0 2px 6px rgba(225, 29, 72, 0.22);
+  cursor: pointer !important;
+  transition: filter 0.15s ease, transform 0.12s ease;
+}
+.settings__supporter-guide-btn:hover {
+  filter: brightness(1.06);
+}
+.settings__supporter-guide-btn:active {
+  transform: translateY(1px);
+}
+.settings__supporter-guide-heart {
+  color: #fff;
+  flex-shrink: 0;
+}
+@media (max-width: 640px) {
+  .settings__supporter-guide {
+    flex-direction: column;
+    align-items: flex-start;
+  }
 }
 .settings__nav-sublist {
   display: flex;
@@ -4623,5 +5081,57 @@ input[type='range']:disabled {
   letter-spacing: 0.01em;
   user-select: text;
   white-space: nowrap;
+}
+.ds-modal.settings-modal .settings__preset-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.ds-modal.settings-modal .settings__preset-chip {
+  font-size: 11.5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft, var(--bg));
+  color: var(--text-2);
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+.ds-modal.settings-modal .settings__preset-chip:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.ds-modal.settings-modal .settings__preset-chip.is-active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  font-weight: 600;
+}
+.ds-modal.settings-modal .gh-template-preview {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft, var(--bg-elev));
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.ds-modal.settings-modal .gh-template-preview__label {
+  font-size: 11px;
+  color: var(--text-faint, var(--text-3));
+}
+.ds-modal.settings-modal .gh-template-preview__code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text);
+  word-break: break-all;
+}
+.ds-modal.settings-modal .gh-template-preview__url {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-faint, var(--text-3));
+  word-break: break-all;
 }
 </style>

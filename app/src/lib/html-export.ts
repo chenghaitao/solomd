@@ -825,7 +825,9 @@ const NAV_SIDEBAR_SCRIPT = `<script>
     }
   });
 
-  var headings = Array.prototype.slice.call(articleEl.querySelectorAll('h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]'));
+  var headings = Array.prototype.slice.call(articleEl.querySelectorAll('h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]')).filter(function (el) {
+    return !(el.closest && el.closest('.md-toc, blockquote, details'));
+  });
   mainEl.addEventListener('scroll', function () {
     if (!headings.length || !navLinks.length) return;
     var mainRect = mainEl.getBoundingClientRect();
@@ -1169,9 +1171,27 @@ ${headCss ? `<style>${headCss}</style>\n` : ''}<style>
   blockquote p { margin: .4em 0; }
   blockquote > :first-child { margin-top: 0; }
   blockquote > :last-child { margin-bottom: 0; }
-  blockquote ul, blockquote ol { padding-left: 1.3em; margin: .35em 0; }
-  blockquote ul.contains-task-list { padding-left: 0; }
+  blockquote ul, blockquote ol { padding-left: 1.5em; margin: .35em 0; }
+  blockquote ul.contains-task-list { padding-left: 1.5em; }
   ul, ol { padding-left: 1.8em; margin: .9em 0; }
+  ul.contains-task-list { padding-left: 1.8em; }
+  /* #767 — Suppress bullet dots on task-list items (both normal body & inside blockquotes),
+     keep bullets on non-task items in mixed lists, and align checkbox in the marker gutter. */
+  li.task-list-item,
+  ul.contains-task-list > li.task-list-item,
+  blockquote ul.contains-task-list > li.task-list-item {
+    list-style: none;
+    list-style-type: none;
+  }
+  ul.contains-task-list > li:not(.task-list-item),
+  blockquote ul.contains-task-list > li:not(.task-list-item) {
+    list-style-type: disc;
+  }
+  li.task-list-item > input.task-list-item-checkbox,
+  li.task-list-item > p:first-child > input.task-list-item-checkbox {
+    margin: 0 .45em 0 -1.35em;
+    vertical-align: middle;
+  }
   li { margin: .3em 0; }
   li > p { margin: .3em 0; }
   table {
@@ -1184,17 +1204,14 @@ ${headCss ? `<style>${headCss}</style>\n` : ''}<style>
     border: 1px solid var(--rule);
     padding: 8px 14px;
     text-align: left;
+    vertical-align: middle;
     /* #370 — a long unbreakable run breaks inside its cell instead of pushing
        the table past the page (and off the paper when printed). */
     overflow-wrap: anywhere;
     word-break: break-word;
   }
   th::after, td::after {
-    content: '\\00a0';
-    display: inline-block;
-    width: 0;
-    overflow: hidden;
-    visibility: hidden;
+    content: '\\200b';
   }
   /* #271 — short cells stay on one line (see markdown.ts table_short_cells). */
   .cell-nowrap { white-space: nowrap; }
@@ -1468,25 +1485,46 @@ export function prepareHtmlNavSidebar(
   let headingCounter = 0;
   let bookRootId = '';
   const headings: ExtractedHeading[] = [];
+  let skipContainerDepth = 0;
 
+  // #772 — Skip headings nested inside <blockquote> / <details> containers so
+  // quoted callout titles (`> ### ...`) match SoloMD's document Outline and
+  // never pollute the exported HTML navigation tree.
   const bodyWithIds = rawBody.replace(
-    /<h([1-6])\b([^>]*)>([\s\S]*?)<\/h\1>/gi,
-    (_full, lvlStr: string, attrs: string, inner: string) => {
+    /<(\/?)(blockquote|details)\b[^>]*>|<h([1-6])\b([^>]*)>([\s\S]*?)<\/h\3>/gi,
+    (
+      full,
+      closingSlash?: string,
+      containerTag?: string,
+      lvlStr?: string,
+      attrs?: string,
+      inner?: string,
+    ) => {
+      if (containerTag) {
+        if (closingSlash) {
+          skipContainerDepth = Math.max(0, skipContainerDepth - 1);
+        } else {
+          skipContainerDepth += 1;
+        }
+        return full;
+      }
+      if (!lvlStr) return full;
+      if (skipContainerDepth > 0) return full;
       headingCounter++;
       const tagLevel = Number.parseInt(lvlStr, 10);
-      const customLevelMatch = /\bdata-toc-level=(["'])(\d+)\1/i.exec(attrs);
+      const customLevelMatch = /\bdata-toc-level=(["'])(\d+)\1/i.exec(attrs || '');
       const level = customLevelMatch ? Number.parseInt(customLevelMatch[2], 10) : tagLevel;
-      const isFolder = /\bdata-toc-folder=(["'])1\1/i.test(attrs);
-      const isBookRoot = /\bdata-book-root=(["'])1\1/i.test(attrs);
-      const idMatch = /\bid=(["'])([^"']+)\1/i.exec(attrs);
+      const isFolder = /\bdata-toc-folder=(["'])1\1/i.test(attrs || '');
+      const isBookRoot = /\bdata-book-root=(["'])1\1/i.test(attrs || '');
+      const idMatch = /\bid=(["'])([^"']+)\1/i.exec(attrs || '');
       const id = idMatch ? idMatch[2] : `solomd-h-${headingCounter}`;
       if (isBookRoot && !bookRootId) bookRootId = id;
-      const nextAttrs = idMatch ? attrs : `${attrs} id="${id}"`;
-      const text = stripTagsAndComments(inner);
+      const nextAttrs = idMatch ? (attrs || '') : `${attrs || ''} id="${id}"`;
+      const text = stripTagsAndComments(inner || '');
       if (text) {
         headings.push({ level, text, id, isFolder });
       }
-      return `<h${lvlStr}${nextAttrs}>${inner}</h${lvlStr}>`;
+      return `<h${lvlStr}${nextAttrs}>${inner || ''}</h${lvlStr}>`;
     },
   );
 

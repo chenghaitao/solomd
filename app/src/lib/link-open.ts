@@ -13,6 +13,7 @@
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { useFiles } from '../composables/useFiles';
 import { localPathFromHref } from './file-link.ts';
+import { parseWikilinkTarget } from './obsidian-wikilinks';
 
 /**
  * #380 — Convert a `file://...` URI (e.g. `file:///Users/me/doc.md` or
@@ -41,13 +42,17 @@ export function fileUrlToLocalPath(href: string): string | null {
  * click was consumed — the caller's event has been prevented.
  */
 export function openRenderedLink(anchor: Element, e: Event, filePath?: string | null): boolean {
-  // Wikilink (F1, v2.0): intercept and dispatch resolution to App.vue.
+  // Wikilink (F1, v2.0 / #825): intercept and dispatch resolution + optional
+  // `#heading` / `#^blockid` anchor to App.vue.
   if (anchor.classList.contains('md-wikilink')) {
     const target = anchor.getAttribute('data-wikilink-target') || '';
-    if (!target) return false;
+    const heading = anchor.getAttribute('data-wikilink-heading') || undefined;
+    if (!target && !heading) return false;
     e.preventDefault();
     e.stopPropagation();
-    window.dispatchEvent(new CustomEvent('solomd:wiki-open', { detail: { target } }));
+    window.dispatchEvent(
+      new CustomEvent('solomd:wiki-open', { detail: { target, heading } }),
+    );
     return true;
   }
   const href =
@@ -192,7 +197,13 @@ export function openMarkdownHref(
 ): boolean {
   if (wikilink) {
     if (!href) return false;
-    window.dispatchEvent(new CustomEvent('solomd:wiki-open', { detail: { target: href } }));
+    const parsed = parseWikilinkTarget(href);
+    if (!parsed.target && !parsed.heading) return false;
+    window.dispatchEvent(
+      new CustomEvent('solomd:wiki-open', {
+        detail: { target: parsed.target, heading: parsed.heading },
+      }),
+    );
     return true;
   }
   if (!href) return false;

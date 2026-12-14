@@ -190,6 +190,18 @@ export function useShortcuts(hooks: Hooks = {}) {
     // Mirrors the file-tree toggle on the right: hides / shows the Outline /
     // Backlinks / Tags / History / Agent strip wholesale.
     'view.toggleRightSidebar': () => settings.toggleRightSidebar(),
+    // #856 — Alt+1…0 pick the Nth visible right-sidebar pane. App.vue owns
+    // the visible order and the actual switch; out-of-range indices no-op.
+    ...Object.fromEntries(
+      Array.from({ length: 10 }, (_, i) => [
+        `rs.pane${i + 1}`,
+        () => {
+          window.dispatchEvent(
+            new CustomEvent('solomd:switch-rs-pane', { detail: { index: i } }),
+          );
+        },
+      ]),
+    ),
     'view.toggleOutline': () => runById('view.toggleOutline'),
     'view.toggleInspector': () => settings.toggleInspector(),
     'view.toggleToolbar': () => settings.toggleToolbarHidden(),
@@ -329,6 +341,12 @@ export function useShortcuts(hooks: Hooks = {}) {
     const bindings = resolveBindings(settings.keybindings);
     const actionId = bindings.get(combo);
     if (!actionId) return;
+    if (
+      document.querySelector('.excalidraw-overlay, .wb-overlay') ||
+      (e.target instanceof Element && !!e.target.closest('.excalidraw'))
+    ) {
+      if (actionId !== 'file.save') return;
+    }
     // A chord CodeMirror's own keymap already handled (it calls
     // preventDefault) belongs to the editor: ⌘⇧Z redoing *and* starting a
     // Pomodoro session, AI rewrite opening its overlay twice. Only file /

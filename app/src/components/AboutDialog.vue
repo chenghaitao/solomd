@@ -32,13 +32,13 @@ onMounted(async () => {
 });
 
 // Sponsor nicknames, fetched from the site so a new name shows up without an
-// app release. Silent on failure (offline, blocked): the section just stays
-// hidden. Fetched once per session, only when the dialog is first opened.
-const sponsors = ref<string[]>([]);
-// People who test SoloMD carefully and send detailed bug reports. Kept: it is
-// a credit, not a promotion — the promoter list and the promote button that
-// shipped alongside it in upstream stay out of this fork.
-const testers = ref<string[]>([]);
+// app release. Seeded with the built-in credits so they remain visible offline.
+const sponsors = ref<string[]>(['tyysoft(太阳雨)']);
+const testers = ref<string[]>([
+  '张工', '冰瞬若风', 'tyysoft(太阳雨)', 'lcfactorization', 'ScienceZone',
+  'Limoncello-Zoey', 'davi-jorge-art', 'zhuhaisto', 'licryle', 'ed-edwin',
+  'xjfnet', 'Snowboy801',
+]);
 let sponsorsLoaded = false;
 async function loadSponsors() {
   if (IS_APP_STORE_BUILD || sponsorsLoaded) return;

@@ -10,6 +10,10 @@ export interface SnippetItem {
   content: string;
   category?: string;
   updatedAt: number;
+  /** #857 — pinned snippets sit above the unpinned list and keep their order. */
+  pinned?: boolean;
+  /** When the item was pinned; the most recent pin sits highest. */
+  pinnedAt?: number;
 }
 
 export interface SnippetExpandContext {
@@ -18,6 +22,8 @@ export interface SnippetExpandContext {
   title: string;
   filebaseprev: string;
   filebasenext: string;
+  /** #811 — Current device ID (formatted as 8-char uppercase for `${uuid}`). */
+  uuid?: string;
   now?: Date;
 }
 
@@ -104,7 +110,18 @@ export const SNIPPET_VARIABLES: Array<{ token: string; descZh: string; descEn: s
   { token: '${dd}', descZh: '2 位日期 (01-31)', descEn: '2-digit day' },
   { token: '${weekday}', descZh: '英文星期', descEn: 'English weekday' },
   { token: '${weekdaycn}', descZh: '中文星期', descEn: 'Chinese weekday' },
+  { token: '${uuid}', descZh: '当前设备 ID（8 位大写）', descEn: 'Current device ID (8-char uppercase)' },
 ];
+
+/**
+ * #811 — Format the machine-local Device ID for `${uuid}` watermarks:
+ * uses the same 8-char Device ID shown in Settings, normalized to UPPERCASE.
+ */
+export function formatSnippetDeviceUuid(deviceId: string | null | undefined): string {
+  const trimmed = (deviceId ?? '').trim();
+  if (!trimmed) return '';
+  return trimmed.slice(0, 8).toUpperCase();
+}
 
 export function extractFirstH1Title(markdown: string): string {
   for (const line of markdown.split(/\r?\n/)) {
@@ -161,6 +178,7 @@ export function expandSnippet(
     title: ctx.title,
     filebaseprev: ctx.filebaseprev,
     filebasenext: ctx.filebasenext,
+    uuid: formatSnippetDeviceUuid(ctx.uuid),
   };
 
   // Replace `%%` (selection alias) and `${varName}` tokens.
@@ -187,15 +205,227 @@ export function toInsertMarkdownPayload(expanded: ExpandedSnippet): string {
   );
 }
 
+export interface SnippetsExportEnvelope {
+  version: 1;
+  exportedAt: string;
+  snippets: SnippetItem[];
+}
+
+export function serializeSnippetsJson(
+  items: SnippetItem[],
+  opts: { includePins?: boolean } = {},
+): string {
+  const payload: SnippetsExportEnvelope = {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    snippets: items.map((s) => ({
+      id: s.id,
+      name: s.name,
+      ...(s.category ? { category: s.category } : {}),
+      content: s.content,
+      updatedAt: s.updatedAt,
+      // #857 — pins are a local list preference; the export dialog omits
+      // them, while the snippets.json mirror keeps them for this device.
+      ...(opts.includePins && s.pinned
+        ? { pinned: true, ...(s.pinnedAt !== undefined ? { pinnedAt: s.pinnedAt } : {}) }
+        : {}),
+    })),
+  };
+  return JSON.stringify(payload, null, 2) + '\n';
+}
+
+function normalizeSnippetCandidate(
+  x: unknown,
+  idx: number,
+  keepPins = false,
+): SnippetItem | null {
+  if (!x || typeof x !== 'object') return null;
+  const rec = x as Record<string, unknown>;
+  const name = typeof rec.name === 'string' ? rec.name.trim() : '';
+  const content = typeof rec.content === 'string' ? rec.content : '';
+  if (!name || !content) return null;
+  const rawId = typeof rec.id === 'string' ? rec.id.trim() : '';
+  const id = rawId || `snip-imp-${Date.now()}-${idx}`;
+  const rawCategory = typeof rec.category === 'string' ? rec.category.trim() : '';
+  const updatedAt =
+    typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt)
+      ? rec.updatedAt
+      : Date.now();
+  const pinnedAt =
+    typeof rec.pinnedAt === 'number' && Number.isFinite(rec.pinnedAt)
+      ? rec.pinnedAt
+      : undefined;
+  return {
+    id,
+    name,
+    ...(rawCategory ? { category: rawCategory } : {}),
+    content,
+    updatedAt,
+    ...(keepPins && rec.pinned === true ? { pinned: true, ...(pinnedAt !== undefined ? { pinnedAt } : {}) } : {}),
+  };
+}
+
+/**
+ * Parse an exported snippets JSON file. Accepts either SoloMD's versioned
+ * envelope (`{ version: 1, snippets: [...] }`) or a bare `SnippetItem[]` array.
+ * Returns `null` if the JSON is invalid or does not contain a snippets array.
+ */
+export function parseImportedSnippetsJson(
+  raw: string,
+  opts: { keepPins?: boolean } = {},
+): SnippetItem[] | null {
+  try {
+    const parsed = JSON.parse(raw);
+    const list = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === 'object' && Array.isArray((parsed as { snippets?: unknown }).snippets)
+        ? (parsed as { snippets: unknown[] }).snippets
+        : null;
+    if (!list) return null;
+    const out: SnippetItem[] = [];
+    for (let i = 0; i < list.length; i++) {
+      const item = normalizeSnippetCandidate(list[i], i, opts.keepPins === true);
+      if (item) out.push(item);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+export function mergeImportedSnippets(
+  existing: SnippetItem[],
+  incoming: SnippetItem[],
+  mode: 'merge' | 'replace' = 'merge',
+): { items: SnippetItem[]; added: number; updated: number; skipped: number } {
+  if (mode === 'replace') {
+    const deduped: SnippetItem[] = [];
+    const seen = new Set<string>();
+    for (const s of incoming) {
+      if (seen.has(s.id)) continue;
+      seen.add(s.id);
+      deduped.push({ ...s });
+    }
+    return { items: deduped, added: deduped.length, updated: 0, skipped: 0 };
+  }
+
+  const next = existing.map((s) => ({ ...s }));
+  const byId = new Map<string, number>();
+  for (let i = 0; i < next.length; i++) byId.set(next[i].id, i);
+
+  let added = 0;
+  let updated = 0;
+  let skipped = 0;
+
+  for (const item of incoming) {
+    const hitIdx = byId.get(item.id);
+    if (hitIdx !== undefined) {
+      const cur = next[hitIdx];
+      if (
+        cur.name === item.name &&
+        (cur.category || '') === (item.category || '') &&
+        cur.content === item.content
+      ) {
+        skipped += 1;
+      } else {
+        next[hitIdx] = {
+          ...item,
+          updatedAt: Math.max(cur.updatedAt || 0, item.updatedAt || Date.now()),
+          // #857 — an imported file must not silently drop this device's pins.
+          ...(cur.pinned
+            ? { pinned: true, ...(cur.pinnedAt !== undefined ? { pinnedAt: cur.pinnedAt } : {}) }
+            : {}),
+        };
+        updated += 1;
+      }
+      continue;
+    }
+    // Avoid duplicates when importing a snippet with a different id but identical name & content.
+    const dup = next.some(
+      (s) =>
+        s.name === item.name &&
+        (s.category || '') === (item.category || '') &&
+        s.content === item.content,
+    );
+    if (dup) {
+      skipped += 1;
+      continue;
+    }
+    next.push({ ...item });
+    byId.set(item.id, next.length - 1);
+    added += 1;
+  }
+
+  return { items: next, added, updated, skipped };
+}
+
+function saveSnippetsLocalOnly(items: SnippetItem[]): void {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(items));
+  } catch {
+    /* quota */
+  }
+}
+
+/** Mirror snippets to `<app_config_dir>/snippets.json` when running in Tauri. */
+export async function mirrorSnippetsToDisk(items: SnippetItem[]): Promise<string | null> {
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
+    return null;
+  }
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<string>('write_snippets_file', {
+      content: serializeSnippetsJson(items, { includePins: true }),
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Synchronize snippets with `<app_config_dir>/snippets.json` on panel mount:
+ * - If `snippets.json` exists on disk, load it (so copying `snippets.json` to a
+ *   new machine works out of the box) and update `localStorage`.
+ * - If `snippets.json` does not exist yet, migrate the current `localStorage`
+ *   snippets to disk automatically.
+ */
+export async function syncSnippetsWithDisk(
+  currentItems?: SnippetItem[],
+): Promise<{ items: SnippetItem[]; filePath: string | null; loadedFromDisk: boolean }> {
+  const fallback = currentItems ?? loadSnippets();
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
+    return { items: fallback, filePath: null, loadedFromDisk: false };
+  }
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const res = await invoke<{ path: string; content: string | null }>('read_snippets_file');
+    if (res.content !== null) {
+      const parsed = parseImportedSnippetsJson(res.content, { keepPins: true });
+      if (parsed) {
+        const items = sortSnippets(parsed);
+        saveSnippetsLocalOnly(items);
+        return { items, filePath: res.path, loadedFromDisk: true };
+      }
+    }
+    // First-time migration from localStorage → snippets.json
+    const writtenPath = await mirrorSnippetsToDisk(fallback);
+    return { items: fallback, filePath: writtenPath ?? res.path, loadedFromDisk: false };
+  } catch {
+    return { items: fallback, filePath: null, loadedFromDisk: false };
+  }
+}
+
 export function loadSnippets(): SnippetItem[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_SNIPPETS.map((s) => ({ ...s }));
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
-      return parsed.filter(
-        (x): x is SnippetItem =>
-          x && typeof x.id === 'string' && typeof x.name === 'string' && typeof x.content === 'string',
+      return sortSnippets(
+        parsed.filter(
+          (x): x is SnippetItem =>
+            x && typeof x.id === 'string' && typeof x.name === 'string' && typeof x.content === 'string',
+        ),
       );
     }
   } catch {
@@ -205,19 +435,69 @@ export function loadSnippets(): SnippetItem[] {
 }
 
 export function saveSnippets(items: SnippetItem[]): void {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(items));
-  } catch {
-    /* quota */
-  }
+  saveSnippetsLocalOnly(items);
+  void mirrorSnippetsToDisk(items);
 }
 
-/** Move the most recently used snippet to index 0 (auto-pin recent). */
-export function pinSnippetToTop(items: SnippetItem[], id: string): SnippetItem[] {
+/**
+ * #857 — pinned snippets first, most recently pinned on top; every other
+ * snippet keeps the order it already had (recently-used promotion is done
+ * separately by `promoteSnippetOnUse`).
+ */
+export function sortSnippets(items: SnippetItem[]): SnippetItem[] {
+  const pinned = items.filter((s) => s.pinned);
+  if (pinned.length === 0) return items.slice();
+  const order = new Map(items.map((s, i) => [s.id, i]));
+  pinned.sort(
+    (a, b) =>
+      (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0) ||
+      (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0),
+  );
+  return [...pinned, ...items.filter((s) => !s.pinned)];
+}
+
+/** #857 — move a snippet into the pinned block, above every earlier pin. */
+export function pinSnippet(items: SnippetItem[], id: string): SnippetItem[] {
   const idx = items.findIndex((s) => s.id === id);
-  if (idx <= 0) return items;
+  if (idx < 0) return items;
+  const maxPinnedAt = items.reduce(
+    (max, s) => (s.pinned && s.pinnedAt !== undefined ? Math.max(max, s.pinnedAt) : max),
+    0,
+  );
+  const next = items.slice();
+  next[idx] = { ...next[idx], pinned: true, pinnedAt: Math.max(Date.now(), maxPinnedAt + 1) };
+  return sortSnippets(next);
+}
+
+/** #857 — drop the pin and re-enter the unpinned list at its top. */
+export function unpinSnippet(items: SnippetItem[], id: string): SnippetItem[] {
+  const idx = items.findIndex((s) => s.id === id);
+  if (idx < 0) return items;
+  const { pinned: _pinned, pinnedAt: _pinnedAt, ...rest } = items[idx];
+  const others = items.slice(0, idx).concat(items.slice(idx + 1));
+  const firstUnpinned = others.findIndex((s) => !s.pinned);
+  const at = firstUnpinned < 0 ? others.length : firstUnpinned;
+  const next = others.slice();
+  next.splice(at, 0, { ...rest, updatedAt: Date.now() });
+  return next;
+}
+
+/**
+ * #857 — using a snippet in the editor promotes it to the top of the
+ * *unpinned* list; pinned snippets never move.
+ */
+export function promoteSnippetOnUse(items: SnippetItem[], id: string): SnippetItem[] {
+  const idx = items.findIndex((s) => s.id === id);
+  if (idx < 0 || items[idx].pinned) return items;
+  const firstUnpinned = items.findIndex((s) => !s.pinned);
+  if (idx === firstUnpinned) {
+    const next = items.slice();
+    next[idx] = { ...next[idx], updatedAt: Date.now() };
+    return next;
+  }
   const next = items.slice();
   const [item] = next.splice(idx, 1);
-  next.unshift({ ...item, updatedAt: Date.now() });
+  const at = next.findIndex((s) => !s.pinned);
+  next.splice(at < 0 ? next.length : at, 0, { ...item, updatedAt: Date.now() });
   return next;
 }

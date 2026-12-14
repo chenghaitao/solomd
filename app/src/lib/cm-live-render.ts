@@ -37,8 +37,9 @@
  */
 
 import { syntaxTree, HighlightStyle, syntaxHighlighting } from '@codemirror/language';
-import type { Range } from '@codemirror/state';
+import { StateEffect, StateField, type EditorState, type Range } from '@codemirror/state';
 import { hljsFallbackExtension } from './cm-hljs-fallback';
+import { inlineMathSpans } from './cm-live-blocks';
 
 // Minimal structural view of a lezer `SyntaxNode`. `@lezer/common` is only a
 // transitive dependency (not in our package.json), so we describe just the
@@ -69,7 +70,16 @@ import {
   maskInlineCode,
   type LiveInlineHtmlKind,
 } from './html-live-render';
-import { copyPlainText, dedentFenced, dedentIndented } from './code-copy';
+import {
+  copyPlainText,
+  dedentFenced,
+  dedentIndented,
+  extractRunnableFenceLanguage,
+  renderRunOutput,
+  runCodeBlock,
+  type CodeRunOptions,
+  type CodeRunResult,
+} from './code-copy';
 import { isStandaloneImageLine } from './md-image-url';
 
 // ---------------------------------------------------------------------------
@@ -138,6 +148,40 @@ function inlineHtmlMark(kind: LiveInlineHtmlKind, bgColor?: string, textColor?: 
 const lineClass = (cls: string) => Decoration.line({ class: cls });
 const quoteLine = lineClass('cm-md-quote-line');
 const fencedLine = lineClass('cm-md-fenced-line');
+const calloutLine = (kind: CalloutKind) =>
+  lineClass(`cm-md-quote-line cm-md-callout-line cm-md-callout--${kind}`);
+
+// #836 — GitHub/Obsidian callouts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`,
+// `> [!WARNING]`, `> [!CAUTION]`) rendered in Live Edit with the same visual
+// language as Preview's `.md-callout--*` and Typora.
+type CalloutKind = 'note' | 'tip' | 'important' | 'warning' | 'caution';
+const CALLOUT_HEADER_RE =
+  /^(\s*(?:>\s*)+)(\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\])(?:[ \t]+.*)?[ \t]*$/i;
+const CALLOUT_META: Record<CalloutKind, { icon: string; label: string }> = {
+  note: { icon: 'ℹ️', label: 'Note' },
+  tip: { icon: '💡', label: 'Tip' },
+  important: { icon: '❗', label: 'Important' },
+  warning: { icon: '⚠️', label: 'Warning' },
+  caution: { icon: '🛑', label: 'Caution' },
+};
+
+class CalloutLabelWidget extends WidgetType {
+  readonly kind: CalloutKind;
+  constructor(kind: CalloutKind) {
+    super();
+    this.kind = kind;
+  }
+  eq(other: CalloutLabelWidget) {
+    return other.kind === this.kind;
+  }
+  toDOM() {
+    const span = document.createElement('span');
+    span.className = `cm-md-callout-label cm-md-callout-label--${this.kind}`;
+    const meta = CALLOUT_META[this.kind];
+    span.textContent = `${meta.icon} ${meta.label}`;
+    return span;
+  }
+}
 // 5.0 §5 — quotes and code blocks are rounded cards. Each line paints its own
 // background, so the first and last line of a block carry the corners (and
 // the card's inner top/bottom padding). Line decorations on the same line
@@ -263,22 +307,213 @@ export function setLiveEditCopyLabel(getter: () => string): void {
   copyLabelGetter = getter;
 }
 
+/** #751 — Opt-in local code runner configuration getter, installed by Editor.vue
+ *  so CodeMirror Live Edit shows the ▶ Run button on supported fenced code blocks
+ *  without importing Pinia stores here. */
+let codeRunConfigGetter: () => CodeRunOptions | null = () => null;
+
+export function setLiveEditCodeRunConfig(getter: () => CodeRunOptions | null): void {
+  codeRunConfigGetter = getter;
+}
+
+let nextCodeRunWidgetId = 1;
+const scrolledCodeRunIds = new Set<number>();
+
+export const startLiveCodeRunOutput = StateEffect.define<{
+  id: number;
+  anchorPos: number;
+  pendingLabel: string;
+  opts: CodeRunOptions;
+}>();
+
+export const resolveLiveCodeRunOutput = StateEffect.define<{
+  id: number;
+  result: CodeRunResult | { error: string };
+  opts: CodeRunOptions;
+}>();
+
+export const clearLiveCodeRunOutput = StateEffect.define<{ id: number }>();
+
+class CodeRunOutputWidget extends WidgetType {
+  readonly id: number;
+  readonly result: CodeRunResult | { error: string } | null;
+  readonly pendingLabel: string;
+  readonly opts: CodeRunOptions;
+
+  constructor(
+    id: number,
+    result: CodeRunResult | { error: string } | null,
+    opts: CodeRunOptions,
+    pendingLabel = '',
+  ) {
+    super();
+    this.id = id;
+    this.result = result;
+    this.opts = opts;
+    this.pendingLabel = pendingLabel;
+  }
+
+  eq(other: CodeRunOutputWidget) {
+    return (
+      other.id === this.id &&
+      other.result === this.result &&
+      other.pendingLabel === this.pendingLabel
+    );
+  }
+
+  toDOM(view: EditorView) {
+    const wrap = document.createElement('div');
+    wrap.className = 'cm-md-code-run-panel';
+    wrap.contentEditable = 'false';
+    wrap.addEventListener('mousedown', (ev) => ev.stopPropagation());
+    wrap.addEventListener('click', (ev) => ev.stopPropagation());
+    const clearThis = () => {
+      try {
+        view.dispatch({
+          effects: clearLiveCodeRunOutput.of({ id: this.id }),
+        });
+      } catch {
+        /* view may be torn down */
+      }
+    };
+    if (this.result === null) {
+      const panel = document.createElement('div');
+      panel.className = 'code-run-output';
+      const header = document.createElement('div');
+      header.className = 'code-run-output__header';
+      const status = document.createElement('span');
+      status.className = 'code-run-output__status';
+      status.textContent = `⏳ ${this.pendingLabel || 'Running…'}`;
+      const clearBtn = document.createElement('button');
+      clearBtn.type = 'button';
+      clearBtn.className = 'code-run-output__btn';
+      clearBtn.textContent = this.opts.clearLabel || '×';
+      clearBtn.addEventListener('click', clearThis);
+      header.append(status, clearBtn);
+      panel.append(header);
+      wrap.append(panel);
+      return wrap;
+    }
+    renderRunOutput(wrap, this.result, this.opts, clearThis);
+    if (!scrolledCodeRunIds.has(this.id)) {
+      scrolledCodeRunIds.add(this.id);
+      if (scrolledCodeRunIds.size > 200) scrolledCodeRunIds.clear();
+      requestAnimationFrame(() => {
+        if (wrap.isConnected) {
+          wrap.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        }
+      });
+    }
+    return wrap;
+  }
+
+  ignoreEvent() {
+    return true;
+  }
+}
+
+function hasPendingCodeRunAt(state: EditorState, anchorPos: number): boolean {
+  const field = state.field(liveCodeRunOutputField, false);
+  if (!field) return false;
+  let running = false;
+  const cursor = field.iter();
+  while (cursor.value) {
+    const w = cursor.value.spec.widget;
+    if (cursor.from === anchorPos && w instanceof CodeRunOutputWidget && w.result === null) {
+      running = true;
+      break;
+    }
+    cursor.next();
+  }
+  return running;
+}
+
+export const liveCodeRunOutputField = StateField.define<DecorationSet>({
+  create() {
+    return Decoration.none;
+  },
+  update(deco, tr) {
+    let next = tr.docChanged ? deco.map(tr.changes) : deco;
+    for (const eff of tr.effects) {
+      if (eff.is(startLiveCodeRunOutput)) {
+        const clamped = Math.max(0, Math.min(eff.value.anchorPos, tr.state.doc.length));
+        const pos = tr.state.doc.lineAt(clamped).to;
+        next = next.update({
+          filter: (from) => from !== pos,
+          add: [
+            Decoration.widget({
+              widget: new CodeRunOutputWidget(
+                eff.value.id,
+                null,
+                eff.value.opts,
+                eff.value.pendingLabel,
+              ),
+              block: true,
+              side: 1,
+            }).range(pos),
+          ],
+        });
+      } else if (eff.is(resolveLiveCodeRunOutput)) {
+        // Locate the mapped position of the running placeholder by unique id so
+        // edits made above the block while the script executed never misplace output.
+        let mappedPos: number | null = null;
+        const cursor = next.iter();
+        while (cursor.value) {
+          const w = cursor.value.spec.widget;
+          if (w instanceof CodeRunOutputWidget && w.id === eff.value.id) {
+            mappedPos = cursor.from;
+            break;
+          }
+          cursor.next();
+        }
+        if (mappedPos === null) continue;
+        const pos = tr.state.doc.lineAt(Math.max(0, Math.min(mappedPos, tr.state.doc.length))).to;
+        next = next.update({
+          filter: (_from, _to, value) => {
+            const w = value.spec.widget;
+            return !(w instanceof CodeRunOutputWidget && w.id === eff.value.id);
+          },
+          add: [
+            Decoration.widget({
+              widget: new CodeRunOutputWidget(eff.value.id, eff.value.result, eff.value.opts),
+              block: true,
+              side: 1,
+            }).range(pos),
+          ],
+        });
+      } else if (eff.is(clearLiveCodeRunOutput)) {
+        next = next.update({
+          filter: (_from, _to, value) => {
+            const w = value.spec.widget;
+            return !(w instanceof CodeRunOutputWidget && w.id === eff.value.id);
+          },
+        });
+      }
+    }
+    return next;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
+
 class CodeCopyWidget extends WidgetType {
   readonly doc: { line(n: number): { text: string } };
   readonly isFenced: boolean;
   readonly startLine: number;
   readonly endLine: number;
+  readonly runnableLang: string | null;
   constructor(
     doc: { line(n: number): { text: string } },
     isFenced: boolean,
     startLine: number,
     endLine: number,
+    runnableLang: string | null = null,
   ) {
     super();
     this.doc = doc;
     this.isFenced = isFenced;
     this.startLine = startLine;
     this.endLine = endLine;
+    this.runnableLang = runnableLang;
   }
 
   eq(other: CodeCopyWidget) {
@@ -286,27 +521,28 @@ class CodeCopyWidget extends WidgetType {
       other.doc === this.doc &&
       other.isFenced === this.isFenced &&
       other.startLine === this.startLine &&
-      other.endLine === this.endLine
+      other.endLine === this.endLine &&
+      other.runnableLang === this.runnableLang
     );
   }
 
-  toDOM() {
+  toDOM(view: EditorView) {
     const label = copyLabelGetter();
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'cm-md-code-copy';
-    btn.textContent = label;
-    btn.title = label;
-    btn.setAttribute('aria-label', label);
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'cm-md-code-copy';
+    copyBtn.textContent = label;
+    copyBtn.title = label;
+    copyBtn.setAttribute('aria-label', label);
     // Inside `.cm-content` (contenteditable) a plain button still steals the
     // selection on mousedown — cancel that so clicking Copy never moves the
     // caret or scrolls the block.
-    btn.contentEditable = 'false';
-    btn.addEventListener('mousedown', (ev) => {
+    copyBtn.contentEditable = 'false';
+    copyBtn.addEventListener('mousedown', (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
     });
-    btn.addEventListener('click', async (ev) => {
+    copyBtn.addEventListener('click', async (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
       try {
@@ -317,16 +553,83 @@ class CodeCopyWidget extends WidgetType {
           this.endLine,
         );
         await copyPlainText(code);
-        btn.textContent = '✓';
+        copyBtn.textContent = '✓';
         window.setTimeout(() => {
-          if (btn.isConnected) btn.textContent = copyLabelGetter();
+          if (copyBtn.isConnected) copyBtn.textContent = copyLabelGetter();
         }, 1200);
       } catch {
         /* clipboard denied — leave the label alone rather than toast from
            inside a CM widget. */
       }
     });
-    return btn;
+
+    const runOpts = this.runnableLang ? codeRunConfigGetter() : null;
+    if (!this.runnableLang || !runOpts?.enabled) {
+      return copyBtn;
+    }
+
+    // #751 — When opt-in local code execution is enabled and the fence language
+    // is supported, show a ▶ Run button right next to Copy in Live Edit mode.
+    const lang = this.runnableLang;
+    const actions = document.createElement('span');
+    actions.className = 'cm-md-code-actions';
+    actions.contentEditable = 'false';
+    actions.addEventListener('mousedown', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+    });
+
+    const runBtn = document.createElement('button');
+    runBtn.type = 'button';
+    runBtn.className = 'cm-md-code-run';
+    runBtn.textContent = `▶ ${runOpts.label}`;
+    runBtn.title = `${runOpts.label} (${lang})`;
+    runBtn.setAttribute('aria-label', runOpts.label);
+    runBtn.contentEditable = 'false';
+    runBtn.addEventListener('mousedown', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+    });
+    runBtn.addEventListener('click', async (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const safeLine = Math.min(this.endLine, view.state.doc.lines);
+      const anchorPos = view.state.doc.line(safeLine).to;
+      if (runBtn.disabled || hasPendingCodeRunAt(view.state, anchorPos)) return;
+      const liveOpts = codeRunConfigGetter() || runOpts;
+      const runId = nextCodeRunWidgetId++;
+      runBtn.disabled = true;
+      runBtn.textContent = liveOpts.runningLabel || '…';
+      try {
+        view.dispatch({
+          effects: startLiveCodeRunOutput.of({
+            id: runId,
+            anchorPos,
+            pendingLabel: liveOpts.runningLabel || 'Running…',
+            opts: liveOpts,
+          }),
+        });
+        const code = codeBlockClipboardText(
+          view.state.doc,
+          this.isFenced,
+          this.startLine,
+          this.endLine,
+        );
+        const result = await runCodeBlock(lang, code, liveOpts);
+        view.dispatch({
+          effects: resolveLiveCodeRunOutput.of({ id: runId, result, opts: liveOpts }),
+        });
+      } finally {
+        if (runBtn.isConnected) {
+          runBtn.disabled = false;
+          const fresh = codeRunConfigGetter() || runOpts;
+          runBtn.textContent = `▶ ${fresh.label}`;
+        }
+      }
+    });
+
+    actions.append(runBtn, copyBtn);
+    return actions;
   }
 
   ignoreEvent() {
@@ -455,25 +758,87 @@ export function buildDecorations(
           mathBlockLines.add(ln);
           continue;
         }
+        const maxMathEnd = Math.min(doc.lines, ln + 150);
         let endLn = ln + 1;
-        while (endLn <= doc.lines) {
+        let closedMath = false;
+        while (endLn <= maxMathEnd) {
           const nt = doc.line(endLn).text.trim();
+          if (/^(?:`{3,}|~{3,}|#{1,6}[ \t])/.test(nt)) {
+            break;
+          }
           if (
             isBracket
               ? nt.startsWith('\\]') || nt.endsWith('\\]')
               : nt.startsWith('$$') || nt.endsWith('$$')
           ) {
+            closedMath = true;
             break;
           }
           endLn += 1;
         }
-        if (endLn <= doc.lines) {
+        if (closedMath && endLn <= doc.lines) {
           for (let k = ln; k <= endLn; k += 1) mathBlockLines.add(k);
           ln = endLn;
         }
       }
     }
   }
+
+  // Lazy per-line cache of inline math (`$...$`, `\(...\)`, `\[...\]`) ranges
+  // in document coordinates so we NEVER emit overlapping `hideDeco` / `Emphasis`
+  // / `Escape` / `sup` / `sub` / HTML decorations on top of `InlineMathWidget`.
+  const inlineMathCache = new Map<number, Array<{ from: number; to: number }>>();
+  const getLineInlineMath = (lineNo: number): Array<{ from: number; to: number }> => {
+    const hit = inlineMathCache.get(lineNo);
+    if (hit) return hit;
+    const lineObj = view.state.doc.line(lineNo);
+    const t = lineObj.text;
+    let list: Array<{ from: number; to: number }> = [];
+    if (t.includes('$') || t.includes('\\(') || t.includes('\\[')) {
+      const spans = inlineMathSpans(t);
+      if (spans.length > 0) {
+        list = spans.map((s) => ({ from: lineObj.from + s.start, to: lineObj.from + s.end }));
+      }
+    }
+    inlineMathCache.set(lineNo, list);
+    return list;
+  };
+  const overlapsInlineMath = (startPos: number, endPos: number, startLine: number, endLine: number): boolean => {
+    if (showMarkers || endPos <= startPos) return false;
+    for (let ln = startLine; ln <= endLine; ln += 1) {
+      // InlineMathWidget is suppressed while caret is on the line (unless Pure WYSIWYG)
+      if (!hideActiveLineMarkers && ln >= fromLine && ln <= toLine) continue;
+      const spans = getLineInlineMath(ln);
+      for (const s of spans) {
+        if (startPos < s.to && endPos > s.from) return true;
+      }
+    }
+    return false;
+  };
+  const INLINE_CONTAINERS = new Set([
+    'Emphasis',
+    'StrongEmphasis',
+    'Strikethrough',
+    'InlineCode',
+    'Link',
+  ]);
+  // #836 — Track `[!NOTE]`/`[!TIP]`/... header marker spans inside callouts so
+  // Lezer's `Link` / `LinkMark` rules never underline `!tip` as a broken link.
+  const calloutMarkerRanges: Array<{ from: number; to: number }> = [];
+  const overlapsCalloutMarker = (startPos: number, endPos: number): boolean => {
+    for (const r of calloutMarkerRanges) {
+      if (startPos < r.to && endPos > r.from) return true;
+    }
+    return false;
+  };
+  const BLOCK_CONTAINERS = new Set([
+    'Document',
+    'Paragraph',
+    'Blockquote',
+    'BulletList',
+    'OrderedList',
+    'ListItem',
+  ]);
 
   for (const { from, to } of view.visibleRanges) {
     const firstVisibleLine = view.state.doc.lineAt(from).number;
@@ -499,9 +864,17 @@ export function buildDecorations(
           Math.min(nTo, view.state.doc.length),
         ).number;
         if (
-          name !== 'Document' &&
-          name !== 'Paragraph' &&
+          !BLOCK_CONTAINERS.has(name) &&
           (mathBlockLines.has(lineAtNode) || mathBlockLines.has(lineEndAtNode))
+        ) {
+          return false;
+        }
+        // Skip inline Markdown nodes / marks that overlap an active `InlineMathWidget`
+        // (e.g. `\{`, `\_`, `$x_1$ and $x_2$` emphasis, `$a * b * c$`), preventing
+        // conflicting `Decoration.replace` sets that corrupt CM6 line layout & caret.
+        if (
+          (INLINE_CONTAINERS.has(name) || HIDDEN_MARK_NODES.has(name) || name === 'Escape' || name === 'URL') &&
+          overlapsInlineMath(nFrom, nTo, lineAtNode, lineEndAtNode)
         ) {
           return false;
         }
@@ -526,12 +899,15 @@ export function buildDecorations(
 
         // ---- Marker hiding (off-line only) ----
         if (HIDDEN_MARK_NODES.has(name)) {
+          if (name === 'LinkMark' && overlapsCalloutMarker(nFrom, nTo)) {
+            return;
+          }
           // #530 / #605 — Keep ` ```mermaid ` visible on the opening fence line next
           // to the `+`/`−` fold toggle button unless Pure WYSIWYG is on.
           const isMermaidHeaderMark =
             !hideActiveLineMarkers &&
             (name === 'CodeMark' || name === 'CodeInfo') &&
-            /^\s*(`{3,}|~{3,})\s*mermaid\s*$/i.test(
+            /^\s*(`{3,}|~{3,})\s*(?:mermaid\s*|excalidraw(?:\b[^\n]*)?)$/i.test(
               view.state.doc.lineAt(nFrom).text,
             );
           if (showMarkers || isMermaidHeaderMark || onStandaloneImage) {
@@ -643,23 +1019,43 @@ export function buildDecorations(
 
         // ---- Links ----
         if (name === 'Link' && nFrom < nTo) {
+          if (overlapsCalloutMarker(nFrom, nTo)) return;
           ranges.push(linkMark.range(nFrom, nTo));
           return;
         }
 
-        // ---- Blockquote line styling ----
+        // ---- Blockquote & GitHub/Obsidian Callout line styling (#836) ----
         if (name === 'Blockquote') {
           const startLine = view.state.doc.lineAt(nFrom).number;
           const endLine = view.state.doc.lineAt(
             Math.min(nTo, view.state.doc.length),
           ).number;
+          const firstLineObj = view.state.doc.line(startLine);
+          const calloutMatch = CALLOUT_HEADER_RE.exec(firstLineObj.text);
+          const calloutKind = calloutMatch
+            ? (calloutMatch[3].toLowerCase() as CalloutKind)
+            : null;
+          if (calloutMatch && calloutKind) {
+            const markerFrom = firstLineObj.from + calloutMatch[1].length;
+            const markerTo = markerFrom + calloutMatch[2].length;
+            calloutMarkerRanges.push({ from: markerFrom, to: markerTo });
+            const caretOnHeader = startLine >= fromLine && startLine <= toLine;
+            if (!showMarkers && !caretOnHeader) {
+              ranges.push(
+                Decoration.replace({
+                  widget: new CalloutLabelWidget(calloutKind),
+                }).range(markerFrom, markerTo),
+              );
+            }
+          }
           const loopStart = Math.max(startLine, firstVisibleLine);
           const loopEnd = Math.min(endLine, lastVisibleLine);
+          const lineDeco = calloutKind ? calloutLine(calloutKind) : quoteLine;
           for (let ln = loopStart; ln <= loopEnd; ln++) {
             const lineObj = view.state.doc.line(ln);
             if (!seenQuoteLines.has(lineObj.from)) {
               seenQuoteLines.add(lineObj.from);
-              ranges.push(quoteLine.range(lineObj.from));
+              ranges.push(lineDeco.range(lineObj.from));
               if (ln === startLine) ranges.push(blockFirstLine.range(lineObj.from));
               if (ln === endLine) ranges.push(blockLastLine.range(lineObj.from));
             }
@@ -685,7 +1081,19 @@ export function buildDecorations(
           ) {
             return;
           }
-          const fenceIndentCols = isFenced ? Math.max(0, nFrom - firstLineObj.from) : 0;
+          let inBlockquote = seenQuoteLines.has(firstLineObj.from) || /^\s*>/.test(firstLineObj.text);
+          if (!inBlockquote) {
+            let anc = (node.node as unknown as MdSyntaxNode).parent;
+            while (anc) {
+              if (anc.name === 'Blockquote') {
+                inBlockquote = true;
+                break;
+              }
+              anc = anc.parent;
+            }
+          }
+          const fenceIndentCols =
+            isFenced && !inBlockquote ? Math.max(0, nFrom - firstLineObj.from) : 0;
           let fencedMarginLeft = '';
           if (fenceIndentCols > 0) {
             let indentEm = Math.min(8, fenceIndentCols * 0.58);
@@ -732,7 +1140,7 @@ export function buildDecorations(
           const hasClosingFence =
             isFenced &&
             endLine > startLine &&
-            /^\s*(`{3,}|~{3,})\s*$/.test(view.state.doc.line(endLine).text);
+            /^\s*(?:>\s*)*(`{3,}|~{3,})\s*$/.test(view.state.doc.line(endLine).text);
           const bodyEnd = hasClosingFence ? endLine - 1 : endLine;
           const loopStart = Math.max(startLine, firstVisibleLine);
           const loopEnd = Math.min(endLine, lastVisibleLine);
@@ -793,6 +1201,11 @@ export function buildDecorations(
               }
             }
             if (hasNonEmptyBody) {
+              const runCfg = codeRunConfigGetter();
+              const runnableLang =
+                isFenced && runCfg?.enabled
+                  ? extractRunnableFenceLanguage(firstLine.text)
+                  : null;
               ranges.push(
                 Decoration.widget({
                   widget: new CodeCopyWidget(
@@ -800,6 +1213,7 @@ export function buildDecorations(
                     isFenced,
                     startLine,
                     endLine,
+                    runnableLang,
                   ),
                   side: -1,
                 }).range(firstLine.from),
@@ -991,7 +1405,22 @@ export function buildDecorations(
       const hasSupSub = rawText.includes('^') || rawText.includes('~');
       if (!hasAngle && !hasMarkEq && !hasSupSub) continue;
       const base = line.from;
-      const scanText = rawText.includes('`') ? maskInlineCode(rawText) : rawText;
+      let scanText = rawText.includes('`') ? maskInlineCode(rawText) : rawText;
+      // Mask out inline math spans (`$...$`, `\(...\)`, `\[...\]`) so `<...>`
+      // (`$a < b$ and $c > d$`), `^...^` (`$x^2$`), `~...~`, and `==` inside LaTeX
+      // never emit conflicting `hideDeco` replacements on top of InlineMathWidget.
+      if (!showMarkers && (rawText.includes('$') || rawText.includes('\\(') || rawText.includes('\\['))) {
+        const mathSpans = getLineInlineMath(lineNo);
+        if (mathSpans.length > 0) {
+          const chars = scanText.split('');
+          for (const ms of mathSpans) {
+            const relFrom = Math.max(0, ms.from - base);
+            const relTo = Math.min(chars.length, ms.to - base);
+            for (let k = relFrom; k < relTo; k += 1) chars[k] = ' ';
+          }
+          scanText = chars.join('');
+        }
+      }
       const tagDeco = showMarkers ? markerMark : hideDeco;
       if (hasAngle) {
         for (const span of findInlineHtmlSpans(scanText)) {
@@ -1298,6 +1727,46 @@ const liveEditTheme = EditorView.theme({
     backgroundColor: 'var(--md-quote-bg, var(--bg-elev))',
     borderLeft: '3px solid var(--md-quote-border, var(--accent))',
   },
+  // #836 — GitHub/Obsidian callouts in Live Edit (same palette as `.md-callout--*`)
+  '.cm-md-callout--note': {
+    borderLeftColor: '#316dca',
+    backgroundColor: 'color-mix(in srgb, #316dca 7%, var(--bg))',
+  },
+  '.cm-md-callout--tip': {
+    borderLeftColor: '#347d39',
+    backgroundColor: 'color-mix(in srgb, #347d39 7%, var(--bg))',
+  },
+  '.cm-md-callout--important': {
+    borderLeftColor: '#8256d0',
+    backgroundColor: 'color-mix(in srgb, #8256d0 7%, var(--bg))',
+  },
+  '.cm-md-callout--warning': {
+    borderLeftColor: '#a8750a',
+    backgroundColor: 'color-mix(in srgb, #a8750a 7%, var(--bg))',
+  },
+  '.cm-md-callout--caution': {
+    borderLeftColor: '#c93c37',
+    backgroundColor: 'color-mix(in srgb, #c93c37 7%, var(--bg))',
+  },
+  '.cm-md-callout-label': {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '4px',
+    fontWeight: '600',
+    fontSize: '0.92em',
+    letterSpacing: '0.01em',
+  },
+  '.cm-md-callout-label--note': { color: '#316dca' },
+  '.cm-md-callout-label--tip': { color: '#347d39' },
+  '.cm-md-callout-label--important': { color: '#8256d0' },
+  '.cm-md-callout-label--warning': { color: '#a8750a' },
+  '.cm-md-callout-label--caution': { color: '#c93c37' },
+  // #836 — Code blocks nested inside blockquotes keep a straight continuous left quote bar
+  '.cm-md-quote-line.cm-md-fenced-line': {
+    paddingLeft: '24px',
+    backgroundColor: 'var(--md-code-bg, var(--bg-elev))',
+    borderRadius: '0',
+  },
   // #285 — Definition list (`Term\n: Definition`) styling in Live Edit mode.
   '.cm-md-dt-line': {
     fontWeight: '600',
@@ -1382,6 +1851,51 @@ const liveEditTheme = EditorView.theme({
     borderColor: 'var(--accent)',
     outline: 'none',
   },
+  // #751 — Action container holding ▶ Run + Copy buttons in Live Edit mode.
+  '.cm-md-code-actions': {
+    position: 'absolute',
+    zIndex: '3',
+    top: '6px',
+    right: '8px',
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '4px',
+    userSelect: 'none',
+  },
+  '.cm-md-code-actions .cm-md-code-copy': {
+    position: 'static',
+    top: 'auto',
+    right: 'auto',
+  },
+  '.cm-md-code-run': {
+    minWidth: '48px',
+    height: '20px',
+    padding: '0 8px',
+    border: '1px solid var(--border)',
+    borderRadius: '5px',
+    background: 'color-mix(in srgb, var(--bg) 88%, transparent)',
+    color: 'var(--accent)',
+    font: '11px/18px var(--font-ui)',
+    fontWeight: '500',
+    cursor: 'pointer',
+    opacity: '0.82',
+    userSelect: 'none',
+    transition: 'opacity 0.15s, color 0.15s, border-color 0.15s, background 0.15s',
+  },
+  '.cm-md-code-run:hover, .cm-md-code-run:focus-visible': {
+    opacity: '1',
+    borderColor: 'var(--accent)',
+    background: 'color-mix(in srgb, var(--accent) 12%, var(--bg))',
+    outline: 'none',
+  },
+  '.cm-md-code-run:disabled': {
+    opacity: '0.5',
+    cursor: 'wait',
+  },
+  '.cm-md-code-run-panel': {
+    margin: '4px 0 8px',
+    userSelect: 'text',
+  },
 
   // #82 / #44 — selection highlight inside code was invisible in live-edit.
   // Inline `.cm-md-code` and `.cm-md-fenced-line` paint an opaque
@@ -1428,6 +1942,7 @@ export function liveEditExtension(
       : opts.hideActiveLineMarkers
         ? liveRenderPluginHideActive
         : liveRenderPlugin,
+    liveCodeRunOutputField,
     liveEditTheme,
     ...blocks,
   ];

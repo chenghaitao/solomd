@@ -451,9 +451,12 @@ function fetchImageBytes(absPath) {
 function normalizePath(p) {
   if (!p) return p;
   let s = p.replace(/\\/g, '/');
+  if (/^\/\/\?\/UNC\//i.test(s)) s = `//${s.slice(8)}`;
+  else if (s.startsWith('//?/')) s = s.slice(4);
   const drive = s.match(/^([a-zA-Z]):\/(.*)$/);
   let prefix = '', body = s;
   if (drive) { prefix = drive[1].toUpperCase() + ':/'; body = drive[2]; }
+  else if (s.startsWith('//')) { prefix = '//'; body = s.slice(2); }
   else if (s.startsWith('/')) { prefix = '/'; body = s.slice(1); }
   const out = [];
   for (const seg of body.split('/')) {

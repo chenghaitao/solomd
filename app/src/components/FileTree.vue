@@ -3,12 +3,14 @@ import { computed, h as hEdit, nextTick, onBeforeUnmount, onMounted, provide, re
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { revealInFileManager } from '../lib/reveal-in-file-manager';
+import { appendLocalLog } from '../lib/app-log';
 import { openPath } from '@tauri-apps/plugin-opener';
+import { confirm as tauriConfirm } from '@tauri-apps/plugin-dialog';
 import { useWorkspaceStore } from '../stores/workspace';
 import { useFiles } from '../composables/useFiles';
 import { useInbox } from '../composables/useInbox';
 import { useInboxView } from '../composables/useInboxView';
-import { useSettingsStore } from '../stores/settings';
+import { useSettingsStore, resolveSyncTargetFolder } from '../stores/settings';
 import { useWorkspaceIndexStore } from '../stores/workspaceIndex';
 import { useToastsStore } from '../stores/toasts';
 import { useGithubSyncStore } from '../stores/githubSync';
@@ -41,6 +43,7 @@ import MoveToDialog from './MoveToDialog.vue';
 import Icon from './Icons.vue';
 import { DsButton, DsModal } from '../ui';
 import { parentDirOf, setTreeSelection } from '../lib/new-file-target';
+import { requestSyncConflictGuard } from '../lib/conflict-warning';
 import {
   dragPath,
   dragPaths,
@@ -61,7 +64,10 @@ import {
   sortNeedsTimes,
   reorderedNames,
   renameInOrder,
+  oneShotSortedNames,
+  ONE_SHOT_SORT_MODES,
   TREE_SORT_MODES,
+  type OneShotSortMode,
   type TreeSortMode,
 } from '../lib/tree-sort';
 
@@ -122,6 +128,11 @@ async function copyNodePath(node: Node) {
   closeCtx();
 }
 
+function openUnusedAssetsCleanup() {
+  closeCtx();
+  window.dispatchEvent(new CustomEvent('solomd:open-unused-assets'));
+}
+
 function openNodeInNewWindow(node: Node) {
   if (node.is_dir) return;
   files.spawnAuxWindow(node.path);
@@ -174,7 +185,7 @@ const multiSelected = ref<Set<string>>(new Set());
 
 watch(selected, (sel) => setTreeSelection(sel), { immediate: true });
 watch(
-  () => tabs.activeTab?.filePath,
+  () => tabs.activeTab?.textpackPath || tabs.activeTab?.filePath,
   (path) => {
     if (path) selected.value = { path, isDir: false };
   },
@@ -555,7 +566,17 @@ async function toggle(node: Node, how: 'click' | 'dblclick' | 'caret' = 'click',
       next.add(node.path);
     }
     multiSelected.value = next;
-    selected.value = { path: node.path, isDir: !!node.is_dir };
+    if (next.has(node.path)) {
+      selected.value = { path: node.path, isDir: !!node.is_dir };
+    } else if (next.size > 0) {
+      const remainingPath = Array.from(next)[next.size - 1];
+      const remainingNode = findNode(remainingPath);
+      if (remainingNode) {
+        selected.value = { path: remainingNode.path, isDir: !!remainingNode.is_dir };
+      }
+    } else {
+      selected.value = { path: node.path, isDir: !!node.is_dir };
+    }
     return;
   }
   if (how === 'click' && ev && ev.shiftKey && selected.value?.path) {
@@ -923,6 +944,9 @@ interface CtxMenu {
   node: Node | null;
 }
 const ctx = ref<CtxMenu | null>(null);
+// #819 — Per-folder one-shot 1-level sort submenu state inside context menu.
+const ctxSortOpen = ref(false);
+const ctxSortFlipLeft = ref(false);
 
 interface InlineEdit {
   /** 'new-file' / 'new-dir' / 'rename' */
@@ -931,6 +955,8 @@ interface InlineEdit {
   parent: string;
   /** For rename only — the original full path. */
   original?: string;
+  /** #786 / #787 — For rename only, whether the target is a directory. */
+  isDir?: boolean;
   /** Editable name (defaults to a sensible placeholder). */
   name: string;
 }
@@ -1027,6 +1053,9 @@ function openCtxAt(x: number, y: number, node: Node | null) {
     const nx = Math.max(8, Math.min(ctx.value.x, window.innerWidth - r.width - 8));
     const ny = Math.max(8, Math.min(ctx.value.y, window.innerHeight - r.height - 8));
     if (nx !== ctx.value.x || ny !== ctx.value.y) ctx.value = { ...ctx.value, x: nx, y: ny };
+    // #796 — Move focus to the menu container on desktop so access-key presses
+    // (e.g. `E` for Expand All Subfolders) never leak into the editor or Chinese IME.
+    if (!isMobile()) el.focus({ preventScroll: true });
   });
 }
 const ctxEl = ref<HTMLElement | null>(null);
@@ -1079,6 +1108,75 @@ function cancelLongPress() {
 }
 function closeCtx() {
   ctx.value = null;
+  ctxSortOpen.value = false;
+}
+
+function openCtxSortSubmenu(e?: Event) {
+  ctxSortOpen.value = true;
+  if (typeof window !== 'undefined' && ctxEl.value) {
+    const rect = ctxEl.value.getBoundingClientRect();
+    ctxSortFlipLeft.value = rect.right + 190 > window.innerWidth - 8;
+  } else if (e) {
+    ctxSortFlipLeft.value = false;
+  }
+}
+
+/**
+ * #819 — One-shot 1-level sort of a folder's direct children into `.solomd/order.json`
+ * without changing the global sort mode or recursively touching subfolders.
+ */
+async function sortFolderDirectChildrenOnce(folderNode: Node | null, mode: OneShotSortMode) {
+  const targetNode = folderNode ?? root.value;
+  closeCtx();
+  if (!targetNode || !targetNode.is_dir) return;
+  const folderPath = targetNode.path;
+  try {
+    let entries: Entry[] = [];
+    if (isSafPath(folderPath) && workspace.safTreeUri) {
+      const safChildren = await safList(workspace.safTreeUri, fromSafPath(folderPath));
+      entries = (safChildren as Entry[]).filter((c) => !isDeletePending(c.path) && !hiddenInTree(c));
+    } else {
+      const raw = await invoke<Entry[]>('list_dir', {
+        path: folderPath,
+        showHidden: settings.explorerShowHidden,
+        withTimes: sortNeedsTimes(mode),
+      });
+      entries = raw.filter(
+        (e) =>
+          !(e.name === TRUNCATED_SENTINEL && !e.is_dir && e.path === '') &&
+          !isDeletePending(e.path) &&
+          !hiddenInTree(e),
+      );
+    }
+    if (entries.length === 0) return;
+    const sortedNames = oneShotSortedNames(entries, mode);
+    const key = orderKey(folderPath);
+    manualOrder.value = { ...manualOrder.value, [key]: sortedNames };
+    if (targetNode.children) {
+      targetNode.children = sortChildren(folderPath, targetNode.children);
+    }
+    await saveManualOrder();
+    window.dispatchEvent(
+      new CustomEvent('solomd:workspace-mutated', { detail: { path: orderPath() ?? folderPath, source: 'tree-sort' } }),
+    );
+    const zh = settings.language?.startsWith('zh');
+    const modeLabel = sortLabel(mode);
+    if (sortMode.value === 'manual') {
+      toasts.success(
+        zh
+          ? `已按「${modeLabel}」完成当前目录子节点排序`
+          : `Sorted folder children by "${modeLabel}"`,
+      );
+    } else {
+      toasts.info(
+        zh
+          ? `已按「${modeLabel}」写入当前目录手动顺序（切换至「手动排序」后生效）`
+          : `Saved one-shot order ("${modeLabel}") for this folder (switch global sort to Manual to apply)`,
+      );
+    }
+  } catch (err) {
+    toasts.error(String(err));
+  }
 }
 
 /** Open a collapsed folder before creating in it, so the new row has
@@ -1141,6 +1239,7 @@ async function startRename(node: Node) {
     kind: 'rename',
     parent,
     original: node.path,
+    isDir: node.is_dir,
     name: node.name,
   };
   await focusInlineEdit('basename');
@@ -1179,9 +1278,16 @@ const canMove = localVault;
  *  is on disk. Clean tabs are reloaded because a move can rewrite the body
  *  (relative links get re-anchored to the new folder). */
 async function repointTab(
-  tab: { id: string; filePath?: string; content?: string; savedContent?: string },
+  tab: { id: string; filePath?: string; textpackPath?: string; content?: string; savedContent?: string },
   next: string,
 ) {
+  // #768 — A `.textpack` tab edits an extracted temp `.md` while pointing at
+  // the real `.textpack` archive. Never call `read_file` on the ZIP binary;
+  // just repoint its archive path & displayed tab name cleanly.
+  if (tab.textpackPath) {
+    tabs.renamePath(tab.id, next);
+    return;
+  }
   const wasClean = tab.savedContent === tab.content;
   if (!wasClean) {
     tabs.renamePath(tab.id, next);
@@ -1200,8 +1306,8 @@ async function repointTab(
 /** Every tab under the moved path follows it — a folder move has to repoint
  *  each open note inside it, not just an exact match. */
 function repointTabs(from: string, to: string, isDir: boolean) {
-  for (const tab of [...tabs.tabs] as { id: string; filePath?: string }[]) {
-    const fp = tab.filePath;
+  for (const tab of [...tabs.tabs] as { id: string; filePath?: string; textpackPath?: string; content?: string; savedContent?: string }[]) {
+    const fp = tab.textpackPath || tab.filePath;
     if (!fp) continue;
     let next: string | null = null;
     if (samePath(fp, from)) {
@@ -1219,9 +1325,14 @@ function repointTabs(from: string, to: string, isDir: boolean) {
 
 function rootRelative(p: string): string {
   const rootPath = workspace.currentFolder ?? '';
-  const sep = sepOf(rootPath);
-  const norm = rootPath.endsWith(sep) ? rootPath : rootPath + sep;
-  return p.startsWith(norm) ? p.slice(norm.length).split('\\').join('/') : '';
+  if (!rootPath) return '';
+  const np = p.replace(/\\/g, '/').replace(/\/+$/, '');
+  const nr = rootPath.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (np === nr) return '';
+  const prefix = nr + '/';
+  if (np.startsWith(prefix)) return np.slice(prefix.length);
+  if (np.toLowerCase().startsWith(prefix.toLowerCase())) return np.slice(prefix.length);
+  return '';
 }
 
 /** The folder's name in the header. On iOS the app's own container folder is
@@ -1289,6 +1400,7 @@ async function moveNode(from: string, destDir: string, isDir: boolean) {
   repointTabs(from, target, isDir);
   void refreshRewrittenTabs(updated, target);
   scheduleRefresh();
+  window.dispatchEvent(new CustomEvent('solomd:workspace-mutated', { detail: { path: target, source: isDir ? 'move-dir' : 'move-file' } }));
   toasts.push(
     t('explorer.moved', { name, dest: rootRelative(destDir) || rootLabel() }),
     'success',
@@ -1346,6 +1458,7 @@ async function moveNodesBatch(paths: string[], destDir: string) {
     void refreshRewrittenTabs(Array.from(allUpdated), movedEntries[0].to);
   }
   scheduleRefresh();
+  window.dispatchEvent(new CustomEvent('solomd:workspace-mutated', { detail: { path: movedEntries[0].to, source: 'move-batch' } }));
   const destLabel = rootRelative(destDir) || rootLabel();
   const msg = settings.language === 'zh'
     ? `已移动 ${movedEntries.length} 项到「${destLabel}」${failedCount > 0 ? `（${failedCount} 项跳过）` : ''}`
@@ -1433,13 +1546,18 @@ async function onMovePicked(relDir: string) {
 // invisible until you actually try to drop something. #86 and #131 both
 // learned this the hard way.
 
-const DRAG_THRESHOLD = 4; // px of movement before a press counts as a drag
+// #788 — Use an 8px Euclidean drag threshold (and 80ms press or 14px fast drag)
+// plus active primary-button verification so external macOS Magic Trackpad
+// tap-to-click micro-jitter never turns a tap into an accidental file move.
+const DRAG_THRESHOLD = 8; // px (Euclidean) before a press counts as a drag
+const DRAG_HOLD_MS = 80; // ms before short-distance motion counts as a drag
+const DRAG_FAST_THRESHOLD = 14; // px for immediate fast drag
 const AUTO_EXPAND_MS = 600;
 const SCROLL_EDGE = 28; // px from the tree's edge that starts auto-scrolling
 
 const treeBody = ref<HTMLElement | null>(null);
 
-let pointerStart: { x: number; y: number; node: Node } | null = null;
+let pointerStart: { x: number; y: number; t: number; node: Node } | null = null;
 let dragActive = false;
 let expandTimer: ReturnType<typeof setTimeout> | null = null;
 let expandArmedFor = '';
@@ -1570,7 +1688,7 @@ watch(
 // the tab changing triggers it, so the tree is not yanked back while the user
 // scrolls it.
 watch(
-  [() => tabs.activeTab?.filePath, () => root.value?.path, () => root.value?.loading],
+  [() => tabs.activeTab?.textpackPath || tabs.activeTab?.filePath, () => root.value?.path, () => root.value?.loading],
   ([path, , loading]) => {
     if (!settings.explorerFollowActive || !path || loading || !root.value) return;
     if (segmentsUnderRoot(path) === null && !rowElementFor(path)) return;
@@ -1579,7 +1697,7 @@ watch(
       // which also dropped the highlight when the tab was opened before the
       // tree had listed. The followed file is inside this tree, so it is the
       // selection again.
-      if (ok && samePath(tabs.activeTab?.filePath, path)) selected.value = { path, isDir: false };
+      if (ok && samePath(tabs.activeTab?.textpackPath || tabs.activeTab?.filePath, path)) selected.value = { path, isDir: false };
     });
   },
   { immediate: true },
@@ -1704,7 +1822,7 @@ function onNodePress(e: PointerEvent, node: Node) {
     return;
   }
   if (e.button !== 0 || e.pointerType !== 'mouse' || !canMove.value) return;
-  pointerStart = { x: e.clientX, y: e.clientY, node };
+  pointerStart = { x: e.clientX, y: e.clientY, t: Date.now(), node };
   window.addEventListener('pointermove', onDragMove);
   window.addEventListener('pointerup', onDragUp);
   window.addEventListener('pointercancel', onDragCancel);
@@ -1802,9 +1920,18 @@ function onDragKey(e: KeyboardEvent) {
 
 function onDragMove(e: PointerEvent) {
   if (!pointerStart) return;
+  // #788 — If the primary button is no longer pressed (e.g. external Magic
+  // Trackpad tap-to-click lifted before a trailing pointermove arrived),
+  // abort immediately instead of starting a phantom drag.
+  if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
+    teardownDrag();
+    return;
+  }
   if (!dragActive) {
-    const moved = Math.abs(e.clientX - pointerStart.x) + Math.abs(e.clientY - pointerStart.y);
+    const moved = Math.hypot(e.clientX - pointerStart.x, e.clientY - pointerStart.y);
+    const elapsed = Date.now() - pointerStart.t;
     if (moved < DRAG_THRESHOLD) return;
+    if (elapsed < DRAG_HOLD_MS && moved < DRAG_FAST_THRESHOLD) return;
     dragActive = true;
     const isBatch = multiSelected.value.size > 1 && multiSelected.value.has(pointerStart.node.path);
     const activePaths = isBatch
@@ -1892,6 +2019,133 @@ function onDragUp() {
   else if (from && dest) void moveNode(from, dest, isDir);
 }
 
+interface RemotePathFreshnessResult {
+  has_remote_updates: boolean;
+  remote_removed_or_renamed: boolean;
+  remote_renamed_to?: string | null;
+  updated_files: string[];
+  added_files: string[];
+  message: string;
+}
+
+/**
+ * #786 / #787 — Before renaming a file or directory in a cloud-synced workspace,
+ * check the cloud `manifest.json` to ensure no other device has newer updates or
+ * an already-applied rename on this path. Returns `true` if safe to proceed,
+ * `false` if blocked (keeping original filename/dir name intact and offering Pull).
+ */
+async function checkRemoteBeforeRename(originalPath: string, isDir: boolean): Promise<boolean> {
+  const folder = resolveSyncTargetFolder(
+    originalPath,
+    workspace.currentFolder,
+    settings.syncVaults,
+    settings.syncOnlyRegisteredVaults,
+  );
+  if (!folder || isSafPath(folder) || isSafPath(originalPath)) return true;
+
+  const effectiveApiToken =
+    settings.cloudApiProvider === 'r2'
+      ? settings.cloudR2Endpoint.trim() &&
+        settings.cloudR2Bucket.trim() &&
+        settings.cloudR2AccessKeyId.trim() &&
+        settings.cloudR2SecretAccessKey.trim()
+        ? JSON.stringify({
+            endpoint: settings.cloudR2Endpoint.trim(),
+            bucket: settings.cloudR2Bucket.trim(),
+            access_key_id: settings.cloudR2AccessKeyId.trim(),
+            secret_access_key: settings.cloudR2SecretAccessKey.trim(),
+          })
+        : ''
+      : settings.cloudApiToken.trim();
+
+  const checks: Array<Promise<RemotePathFreshnessResult | null>> = [];
+  if (effectiveApiToken && settings.cloudApiSyncMode !== 'bundle') {
+    checks.push(
+      invoke<RemotePathFreshnessResult>('sync_check_remote_updates_for_path', {
+        workspace: folder,
+        targetPath: originalPath,
+        isDir,
+        backend: 'cloud_api',
+        provider: settings.cloudApiProvider,
+        accessToken: effectiveApiToken,
+        remotePath: settings.cloudApiRemotePath || '/SoloMD',
+        autoWorkspaceSubdir: settings.cloudApiAutoSubdir,
+      }).catch(() => null),
+    );
+  }
+  if (settings.webdavEnabled && settings.webdavUrl.trim()) {
+    checks.push(
+      invoke<RemotePathFreshnessResult>('sync_check_remote_updates_for_path', {
+        workspace: folder,
+        targetPath: originalPath,
+        isDir,
+        backend: 'webdav',
+        url: settings.webdavUrl,
+        username: settings.webdavUsername,
+        password: settings.webdavPassword,
+        remotePath: settings.webdavRemotePath || '/SoloMD',
+        autoWorkspaceSubdir: settings.webdavAutoSubdir,
+      }).catch(() => null),
+    );
+  }
+  if (settings.cloudVaultDir.trim()) {
+    checks.push(
+      invoke<RemotePathFreshnessResult>('sync_check_remote_updates_for_path', {
+        workspace: folder,
+        targetPath: originalPath,
+        isDir,
+        backend: 'cloud_vault',
+        vaultDir: settings.cloudVaultDir,
+        autoWorkspaceSubdir: settings.cloudVaultAutoSubdir,
+      }).catch(() => null),
+    );
+  }
+  if (checks.length === 0) return true;
+
+  const results = await Promise.all(checks);
+  const blocked = results.find(
+    (r) => r && (r.has_remote_updates || r.remote_removed_or_renamed),
+  );
+  if (!blocked) return true;
+
+  const isZh = settings.language === 'zh';
+  const detail =
+    blocked.message ||
+    (isDir
+      ? isZh
+        ? '云端本目录下已有其他设备的文件更新，无法直接改名！请先执行同步下载后再重命名。'
+        : 'Another device updated files inside this folder on the cloud. Pull first before renaming.'
+      : isZh
+        ? '云端原文件已有其他设备的更新或已被更名，无法直接改名！请先执行同步下载后再重命名。'
+        : 'Another device updated or renamed this file on the cloud. Pull first before renaming.');
+  const question = isZh
+    ? '是否立即从云端同步下载最新内容？'
+    : 'Pull latest changes from cloud now?';
+  const guarded = await requestSyncConflictGuard({
+    title: isZh ? '多端同步改名保护' : 'Sync Rename Conflict Guard',
+    rawMessage: detail,
+    question,
+    okLabel: isZh ? '立即同步下载' : 'Pull Now',
+    cancelLabel: isZh ? '取消改名' : 'Cancel Rename',
+    isZh,
+    targetPath: originalPath,
+  });
+  const promptMsg = `${detail}\n\n${question}`;
+  const shouldPull =
+    guarded !== null
+      ? guarded
+      : await tauriConfirm(promptMsg, {
+          title: isZh ? '多端同步改名保护' : 'Sync Rename Conflict Guard',
+          kind: 'warning',
+          okLabel: isZh ? '立即同步下载' : 'Pull Now',
+          cancelLabel: isZh ? '取消改名' : 'Cancel Rename',
+        }).catch(() => window.confirm(promptMsg));
+  if (shouldPull) {
+    window.dispatchEvent(new CustomEvent('solomd:trigger-sync-pull', { detail: { reason: '改名冲突提示后手工触发同步下载' } }));
+  }
+  return false;
+}
+
 let committingEdit = false;
 async function commitEdit() {
   if (committingEdit) return;
@@ -1939,6 +2193,16 @@ async function commitEdit() {
       if (target === e.original) {
         return;
       }
+      const kindZh = e.isDir ? '文件夹' : '文件';
+      const fromDisp = rootRelative(e.original) || e.original;
+      const toDisp = rootRelative(target) || target;
+      appendLocalLog(`${kindZh}改名准备：${fromDisp} ➜ ${toDisp}`);
+      // #786 / #787 — Verify cloud has no unpulled edits/renames on this file or folder first
+      const safeToRename = await checkRemoteBeforeRename(e.original, Boolean(e.isDir));
+      if (!safeToRename) {
+        appendLocalLog(`${kindZh}改名已取消（远端存在冲突）：${fromDisp} ➜ ${toDisp}`);
+        return;
+      }
       await pendingDeletes.flushUnder(target);
       const updated = await invoke<string[]>('fs_rename', {
         from: e.original,
@@ -1946,11 +2210,14 @@ async function commitEdit() {
         workspaceRoot: workspace.currentFolder ?? undefined,
         updateLinks: settings.autoUpdateLinksOnRename,
       });
-      // #342 + #628 — a renamed child keeps its hand-placed position and any
-      // descendant folder order keys move with it.
+      // #342 + #628 + #818 — a renamed child keeps its hand-placed position and any
+      // descendant folder order keys move with it. When renaming a folder in manual
+      // mode that didn't yet have an explicit entry in order.json, snapshot its
+      // current child order so peer devices receive the exact same order on sync.
       const key = orderKey(e.parent);
       const oldFolderKey = orderKey(e.original);
       const newFolderKey = orderKey(target);
+      const renamedNodeBefore = e.isDir ? findNode(e.original) : null;
       let orderChanged = false;
       const nextOrder: Record<string, string[]> = {};
       for (const [k, v] of Object.entries(manualOrder.value)) {
@@ -1966,9 +2233,19 @@ async function commitEdit() {
           nextOrder[nextKey] = v;
         }
       }
+      if (
+        e.isDir &&
+        newFolderKey &&
+        !nextOrder[newFolderKey] &&
+        renamedNodeBefore?.children?.length &&
+        sortMode.value === 'manual'
+      ) {
+        nextOrder[newFolderKey] = renamedNodeBefore.children.map((c) => c.name);
+        orderChanged = true;
+      }
       if (orderChanged) {
         manualOrder.value = nextOrder;
-        void saveManualOrder();
+        await saveManualOrder();
       }
       if (selected.value) {
         selected.value = {
@@ -1982,6 +2259,7 @@ async function commitEdit() {
       repointTabs(e.original, target, true);
       await refreshTreePreservingExpansion({ from: e.original, to: target });
       void refreshRewrittenTabs(updated, target);
+      window.dispatchEvent(new CustomEvent('solomd:workspace-mutated', { detail: { path: target, source: e.isDir ? 'rename-dir' : 'rename-file' } }));
     }
   } catch (err) {
     toasts.error(String(err));
@@ -2213,7 +2491,7 @@ function onTreeKey(e: KeyboardEvent) {
   const target = e.target as HTMLElement | null;
   // The inline rename box, the filter popover's inputs… type normally there.
   if (target?.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]')) return;
-  if (editing.value || deleteTarget.value) return;
+  if (editing.value || deleteModalOpen.value) return;
   // Enter on a file: open it (if the click hasn't already) and hand the
   // keyboard to the editor — the keyboard way out of the tree.
   if (e.key === 'Enter' && !e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
@@ -2222,7 +2500,7 @@ function onTreeKey(e: KeyboardEvent) {
       e.preventDefault();
       e.stopPropagation();
       void (async () => {
-        if (tabs.activeTab?.filePath !== sel.path) await files.openPath(sel.path, { fromTree: true });
+        if ((tabs.activeTab?.textpackPath || tabs.activeTab?.filePath) !== sel.path) await files.openPath(sel.path, { fromTree: true });
         focusEditor();
       })();
     }
@@ -2242,6 +2520,16 @@ function onTreeKey(e: KeyboardEvent) {
   const isRename = e.key === 'F2' && !e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey;
   const isDelete = !isRename && isDeleteChord(e);
   if (!isRename && !isDelete) return;
+  if (isDelete && multiSelected.value.size > 0) {
+    const resolved = resolvePrunedMultiSelected();
+    if (resolved.length > 0) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeCtx();
+      deleteTargets.value = resolved;
+      return;
+    }
+  }
   const sel = selected.value;
   const node = sel ? findNode(sel.path) : null;
   if (!node) return;
@@ -2343,59 +2631,163 @@ function onRenameKey(e: KeyboardEvent) {
 // and the backdrop), with the file/folder wording and the trash-vs-permanent
 // note coming from the locale files.
 // ---------------------------------------------------------------------------
-const deleteTarget = ref<Node | null>(null);
+// #806 — Support deleting either a single node or all multi-selected files/folders at once.
+const deleteTargets = ref<Node[]>([]);
+const deleteTarget = computed<Node | null>(() => (deleteTargets.value.length === 1 ? deleteTargets.value[0] : null));
+const deleteModalOpen = computed(() => deleteTargets.value.length > 0);
+const deleteBatchSummary = computed(() => {
+  const list = deleteTargets.value;
+  const files = list.filter((n) => !n.is_dir).length;
+  const dirs = list.filter((n) => n.is_dir).length;
+  return { total: list.length, files, dirs, preview: list.slice(0, 6) };
+});
+
+function resolvePrunedMultiSelected(): Node[] {
+  if (multiSelected.value.size === 0) return [];
+  const pruned = pruneNestedPaths(Array.from(multiSelected.value));
+  return pruned
+    .filter((p) => !root.value || !samePath(p, root.value.path))
+    .map((p) => findNode(p))
+    .filter((n): n is Node => !!n);
+}
+
+const multiSelectedDeleteCount = computed(() => resolvePrunedMultiSelected().length);
 
 function deleteNode(node: Node) {
   closeCtx();
-  deleteTarget.value = node;
+  if (multiSelected.value.size > 1 && multiSelected.value.has(node.path)) {
+    const resolved = resolvePrunedMultiSelected();
+    if (resolved.length > 0) {
+      deleteTargets.value = resolved;
+      return;
+    }
+  }
+  if (root.value && samePath(node.path, root.value.path)) return;
+  deleteTargets.value = [node];
 }
 
 async function confirmDelete() {
-  const node = deleteTarget.value;
-  deleteTarget.value = null;
-  if (!node) return;
+  const targets = deleteTargets.value;
+  deleteTargets.value = [];
+  if (targets.length === 0) return;
 
-  // The delete is held for a few seconds so the toast can offer Undo. The
-  // file is untouched until then; the tree hides it in the meantime.
-  const path = node.path;
-  const name = node.name;
-  const isDir = !!node.is_dir;
-  if (editing.value && (samePath(editing.value.parent, path) || (isDir && segmentsBelow(path, editing.value.parent) !== null))) {
-    editing.value = null;
-  }
-  await pendingDeletes.schedule({
-    path,
-    name,
-    isDir,
-    delayMs: UNDO_WINDOW_MS,
-    commit: async () => {
-      try {
-        if (isSafPath(path) && workspace.safTreeUri) {
-          const { safDelete } = await import('../lib/saf-fs');
-          await safDelete(workspace.safTreeUri, fromSafPath(path));
-        } else {
-          await invoke('fs_delete', { path });
-        }
-        // Close open tabs whose backing file was deleted so auto-save / blur
-        // can never silently recreate a deleted daily note or blank document.
-        const toClose = tabs.tabs.filter((tb) =>
-          tb.filePath &&
-          (samePath(tb.filePath, path) || (isDir && segmentsBelow(path, tb.filePath) !== null)),
-        );
-        for (const tb of toClose) {
-          tabs.closeTab(tb.id);
-        }
-      } catch (e) {
-        toasts.error(t('toast.deleteFailed', { error: String(e) }));
+  multiSelected.value = new Set();
+
+  const deleteSinglePath = async (node: Node): Promise<boolean> => {
+    const path = node.path;
+    const isDir = !!node.is_dir;
+    try {
+      if (isSafPath(path) && workspace.safTreeUri) {
+        const { safDelete } = await import('../lib/saf-fs');
+        await safDelete(workspace.safTreeUri, fromSafPath(path));
+      } else {
+        await invoke('fs_delete', { path });
       }
-      scheduleRefresh();
-    },
-  });
-  scheduleRefresh();
-  toasts.push(t('explorer.deleted', { name }), 'success', UNDO_WINDOW_MS, () => {
-    if (!pendingDeletes.undo(path)) return;
+      // Close open tabs whose backing file was deleted so auto-save / blur
+      // can never silently recreate a deleted daily note or blank document.
+      const toClose = tabs.tabs.filter((tb) => {
+        const backing = tb.textpackPath || tb.filePath;
+        return (
+          backing &&
+          (samePath(backing, path) || (isDir && segmentsBelow(path, backing) !== null))
+        );
+      });
+      for (const tb of toClose) {
+        tabs.closeTab(tb.id);
+      }
+      return true;
+    } catch (e) {
+      toasts.error(t('toast.deleteFailed', { error: String(e) }));
+      return false;
+    }
+  };
+
+  for (const node of targets) {
+    if (
+      editing.value &&
+      (samePath(editing.value.parent, node.path) ||
+        (node.is_dir && segmentsBelow(node.path, editing.value.parent) !== null))
+    ) {
+      editing.value = null;
+    }
+  }
+
+  if (targets.length === 1) {
+    const node = targets[0];
+    const path = node.path;
+    const name = node.name;
+    const isDir = !!node.is_dir;
+    await pendingDeletes.schedule({
+      path,
+      name,
+      isDir,
+      delayMs: UNDO_WINDOW_MS,
+      commit: async () => {
+        const ok = await deleteSinglePath(node);
+        if (ok) {
+          window.dispatchEvent(new CustomEvent('solomd:workspace-mutated', { detail: { path, source: node.is_dir ? 'delete-dir' : 'delete-file' } }));
+        }
+        scheduleRefresh();
+      },
+    });
     scheduleRefresh();
-    toasts.info(t('explorer.deleteUndone', { name }));
+    toasts.push(t('explorer.deleted', { name }), 'success', UNDO_WINDOW_MS, () => {
+      if (!pendingDeletes.undo(path)) return;
+      scheduleRefresh();
+      toasts.info(t('explorer.deleteUndone', { name }));
+    }, { actionLabel: t('explorer.undo') });
+    return;
+  }
+
+  // #806 — Batch delete: schedule every selected item under a unified undo window
+  // and emit a single `solomd:workspace-mutated` once the batch commits (or on partial undo).
+  let remaining = targets.length;
+  const committedPaths: string[] = [];
+  let mutatedDispatched = false;
+  const emitBatchMutatedOnce = () => {
+    if (mutatedDispatched || committedPaths.length === 0) return;
+    mutatedDispatched = true;
+    window.dispatchEvent(
+      new CustomEvent('solomd:workspace-mutated', { detail: { path: committedPaths[0], source: 'delete-batch' } }),
+    );
+  };
+  for (const node of targets) {
+    await pendingDeletes.schedule({
+      path: node.path,
+      name: node.name,
+      isDir: !!node.is_dir,
+      delayMs: UNDO_WINDOW_MS,
+      commit: async () => {
+        const ok = await deleteSinglePath(node);
+        if (ok) committedPaths.push(node.path);
+        remaining -= 1;
+        if (remaining <= 0) {
+          emitBatchMutatedOnce();
+          scheduleRefresh();
+        }
+      },
+    });
+  }
+  scheduleRefresh();
+  const count = targets.length;
+  const deletedMsg =
+    settings.language === 'zh' ? `已删除 ${count} 个项目` : `Deleted ${count} items`;
+  toasts.push(deletedMsg, 'success', UNDO_WINDOW_MS, () => {
+    let restored = 0;
+    for (const node of targets) {
+      if (pendingDeletes.undo(node.path)) {
+        restored += 1;
+        remaining -= 1;
+      }
+    }
+    if (committedPaths.length > 0) {
+      emitBatchMutatedOnce();
+    }
+    if (restored === 0) return;
+    scheduleRefresh();
+    const undoneMsg =
+      settings.language === 'zh' ? `已撤销删除 ${restored} 个项目` : `Restored ${restored} items`;
+    toasts.info(undoneMsg);
   }, { actionLabel: t('explorer.undo') });
 }
 
@@ -2486,6 +2878,59 @@ function onGlobalCloseMenus(e: Event) {
     sortOpen.value = false;
   }
 }
+/**
+ * #796 — Resolve a single-letter mnemonic key while the FileTree context menu is open.
+ * Uses `e.key` when ASCII and falls back to `e.code` (`KeyE` -> `E`) so Windows Chinese IME
+ * active state never blocks pressing `E` / `C` / `N` / `R` / `D` in the open context menu.
+ */
+function resolveCtxAccessKey(e: KeyboardEvent): string | null {
+  if (e.ctrlKey || e.metaKey || e.altKey) return null;
+  if (e.key === ' ') return 'SPACE';
+  if (e.key === 'F2') return 'R';
+  if (e.key === 'Delete') return 'D';
+  if (/^[a-zA-Z]$/.test(e.key)) return e.key.toUpperCase();
+  if (/^Key([A-Z])$/.test(e.code)) return e.code.slice(3);
+  return null;
+}
+
+function onWindowKeyCapture(e: KeyboardEvent) {
+  // #813 — While the FileTree delete confirmation modal is open, Space or Enter
+  // confirms deletion immediately (supporting rapid keyboard-driven file cleanup),
+  // while Esc cancels and explicit focus on Cancel / Close (×) still cancels.
+  if (deleteModalOpen.value) {
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.repeat) return;
+    if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+    const isConfirmKey =
+      e.key === 'Enter' ||
+      e.key === ' ' ||
+      e.code === 'Space' ||
+      e.code === 'NumpadEnter';
+    if (!isConfirmKey) return;
+    const active = document.activeElement as HTMLElement | null;
+    if (active?.closest('[data-delete-cancel], .ds-modal__close')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    void confirmDelete();
+    return;
+  }
+  if (!ctx.value || isMobile()) return;
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopPropagation();
+    closeCtx();
+    return;
+  }
+  const key = resolveCtxAccessKey(e);
+  if (!key) return;
+  const btn = ctxEl.value?.querySelector<HTMLButtonElement>(
+    `button.ftree__ctx-item[data-accesskey="${key}"]`,
+  );
+  if (!btn || btn.disabled) return;
+  e.preventDefault();
+  e.stopPropagation();
+  btn.click();
+}
+
 function onWindowKey(e: KeyboardEvent) {
   if (
     !e.defaultPrevented &&
@@ -2517,6 +2962,7 @@ onMounted(() => {
   window.addEventListener('mousedown', onWindowPointerDown, true);
   window.addEventListener('contextmenu', onWindowPointerDown, true);
   window.addEventListener('solomd:close-menus', onGlobalCloseMenus);
+  window.addEventListener('keydown', onWindowKeyCapture, true);
   window.addEventListener('keydown', onWindowKey);
   window.addEventListener('solomd:android-storage-resume', onAndroidStorageResume);
   document.addEventListener('visibilitychange', onAndroidStorageResume);
@@ -2534,6 +2980,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('mousedown', onWindowPointerDown, true);
   window.removeEventListener('contextmenu', onWindowPointerDown, true);
   window.removeEventListener('solomd:close-menus', onGlobalCloseMenus);
+  window.removeEventListener('keydown', onWindowKeyCapture, true);
   window.removeEventListener('keydown', onWindowKey);
   window.removeEventListener('solomd:android-storage-resume', onAndroidStorageResume);
   document.removeEventListener('visibilitychange', onAndroidStorageResume);
@@ -2891,28 +3338,61 @@ onBeforeUnmount(() => {
       ref="ctxEl"
       class="ftree__menu ftree__ctx"
       role="menu"
+      tabindex="-1"
       :style="{ left: ctx.x + 'px', top: ctx.y + 'px' }"
       @click.stop
     >
       <template v-if="!ctx.node || ctx.node.is_dir">
-        <button class="ftree__ctx-item" @click="startNewFile(ctx.node ? ctx.node.path : newEntryParent())">
-          {{ t('explorer.newFile') || 'New File' }}
+        <button class="ftree__ctx-item" data-accesskey="N" @click="startNewFile(ctx.node ? ctx.node.path : newEntryParent())">
+          <span>{{ t('explorer.newFile') || 'New File' }}<span v-if="!isMobile()" class="ftree__ctx-acc">(<u>N</u>)</span></span>
         </button>
-        <button class="ftree__ctx-item" @click="openBatchCreate(ctx.node ? ctx.node.path : newEntryParent())">
-          {{ t('explorer.batchNewFiles') || 'Batch New Files...' }}
+        <button class="ftree__ctx-item" data-accesskey="B" @click="openBatchCreate(ctx.node ? ctx.node.path : newEntryParent())">
+          <span>{{ t('explorer.batchNewFiles') || 'Batch New Files...' }}<span v-if="!isMobile()" class="ftree__ctx-acc">(<u>B</u>)</span></span>
         </button>
-        <button class="ftree__ctx-item" @click="startNewFolder(ctx.node ? ctx.node.path : newEntryParent())">
-          {{ t('explorer.newFolder') || 'New Folder' }}
+        <button class="ftree__ctx-item" data-accesskey="F" @click="startNewFolder(ctx.node ? ctx.node.path : newEntryParent())">
+          <span>{{ t('explorer.newFolder') || 'New Folder' }}<span v-if="!isMobile()" class="ftree__ctx-acc">(<u>F</u>)</span></span>
         </button>
       </template>
       <template v-if="(!ctx.node && root) || (ctx.node && ctx.node.is_dir)">
         <div class="ftree__ctx-sep"></div>
-        <button class="ftree__ctx-item" @click="expandSubtree(ctx.node)">
-          {{ t('explorer.expandSubtree') || 'Expand all subfolders' }}
+        <button class="ftree__ctx-item" data-accesskey="E" @click="expandSubtree(ctx.node)">
+          <span>{{ t('explorer.expandSubtree') || '展开全部子目录' }}<span v-if="!isMobile()" class="ftree__ctx-acc">(<u>E</u>)</span></span>
         </button>
-        <button class="ftree__ctx-item" @click="collapseSubtree(ctx.node)">
-          {{ t('explorer.collapseSubtree') || 'Collapse all subfolders' }}
+        <button class="ftree__ctx-item" data-accesskey="C" @click="collapseSubtree(ctx.node)">
+          <span>{{ t('explorer.collapseSubtree') || '折叠全部子目录' }}<span v-if="!isMobile()" class="ftree__ctx-acc">(<u>C</u>)</span></span>
         </button>
+        <div
+          class="ftree__ctx-subwrap"
+          @mouseenter="openCtxSortSubmenu($event)"
+          @mouseleave="ctxSortOpen = false"
+        >
+          <button
+            class="ftree__ctx-item ftree__ctx-item--kbd"
+            data-accesskey="S"
+            type="button"
+            :aria-expanded="ctxSortOpen"
+            @click.stop="ctxSortOpen ? (ctxSortOpen = false) : openCtxSortSubmenu($event)"
+          >
+            <span>{{ settings.language?.startsWith('zh') ? '排序' : (t('explorer.sortBy') || 'Sort') }}<span v-if="!isMobile()" class="ftree__ctx-acc">(<u>S</u>)</span></span>
+            <span class="ftree__ctx-arrow">▸</span>
+          </button>
+          <div
+            v-if="ctxSortOpen"
+            class="ftree__menu ftree__ctx-submenu"
+            :class="{ 'ftree__ctx-submenu--left': ctxSortFlipLeft }"
+            role="menu"
+          >
+            <button
+              v-for="m in ONE_SHOT_SORT_MODES"
+              :key="m"
+              type="button"
+              class="ftree__ctx-item"
+              @click="sortFolderDirectChildrenOnce(ctx.node, m)"
+            >
+              <span>{{ sortLabel(m) }}</span>
+            </button>
+          </div>
+        </div>
       </template>
       <!-- Only between the "new file / folder" section (folders) and the rest:
            on a file the menu would otherwise open with an empty divider. -->
@@ -2920,6 +3400,7 @@ onBeforeUnmount(() => {
       <button
         v-if="ctx.node && !ctx.node.is_dir"
         class="ftree__ctx-item ftree__ctx-item--kbd"
+        data-accesskey="SPACE"
         aria-keyshortcuts="Space"
         @click="openQuickPreview(ctx.node)"
       >
@@ -2936,51 +3417,64 @@ onBeforeUnmount(() => {
       <button
         v-if="ctx.node"
         class="ftree__ctx-item ftree__ctx-item--kbd"
+        data-accesskey="R"
         aria-keyshortcuts="F2"
         @click="startRename(ctx.node)"
       >
-        <span>{{ t('explorer.rename') || 'Rename' }}</span>
+        <span>{{ t('explorer.rename') || 'Rename' }}<span v-if="!isMobile()" class="ftree__ctx-acc">(<u>R</u>)</span></span>
         <kbd v-if="!isMobile()" class="ftree__ctx-kbd">{{ renameKbd }}</kbd>
       </button>
       <button
         v-if="ctx.node && canMove && ctx.node.path !== root?.path"
         class="ftree__ctx-item"
+        data-accesskey="M"
         @click="startMoveTo(ctx.node)"
       >
-        {{ t('explorer.moveTo') || 'Move to…' }}
+        <span>{{ t('explorer.moveTo') || 'Move to…' }}<span v-if="!isMobile()" class="ftree__ctx-acc">(<u>M</u>)</span></span>
       </button>
       <button
         v-if="ctx.node"
         class="ftree__ctx-item ftree__ctx-item--kbd ftree__ctx-item--danger"
+        data-accesskey="D"
         :aria-keyshortcuts="macKeys ? 'Meta+Backspace' : 'Delete'"
         @click="deleteNode(ctx.node)"
       >
-        <span>{{ t('explorer.delete') || 'Delete' }}</span>
+        <span>
+          {{ t('explorer.delete') || 'Delete' }}<template v-if="multiSelectedDeleteCount > 1 && multiSelected.has(ctx.node.path)"> ({{ multiSelectedDeleteCount }})</template><span v-if="!isMobile()" class="ftree__ctx-acc">(<u>D</u>)</span>
+        </span>
         <kbd v-if="!isMobile()" class="ftree__ctx-kbd">{{ deleteKbd }}</kbd>
       </button>
       <div v-if="ctx.node" class="ftree__ctx-sep"></div>
-      <button v-if="ctx.node" class="ftree__ctx-item" @click="copyNodePath(ctx.node)">
-        {{ t('explorer.copyPath') || 'Copy Path' }}
+      <button v-if="ctx.node" class="ftree__ctx-item" data-accesskey="P" @click="copyNodePath(ctx.node)">
+        <span>{{ t('explorer.copyPath') || 'Copy Path' }}<span v-if="!isMobile()" class="ftree__ctx-acc">(<u>P</u>)</span></span>
       </button>
-      <button v-if="ctx.node" class="ftree__ctx-item" @click="copyNodeRelativePath(ctx.node)">
-        {{ t('explorer.copyRelPath') || 'Copy Relative Path' }}
+      <button v-if="ctx.node" class="ftree__ctx-item" data-accesskey="L" @click="copyNodeRelativePath(ctx.node)">
+        <span>{{ t('explorer.copyRelPath') || 'Copy Relative Path' }}<span v-if="!isMobile()" class="ftree__ctx-acc">(<u>L</u>)</span></span>
       </button>
-      <button v-if="ctx.node && !ctx.node.is_dir" class="ftree__ctx-item" @click="copyGitUrl(ctx.node)">
-        {{ t('explorer.copyGitUrl') || 'Copy Git URL' }}
+      <button v-if="ctx.node && !ctx.node.is_dir" class="ftree__ctx-item" data-accesskey="G" @click="copyGitUrl(ctx.node)">
+        <span>{{ t('explorer.copyGitUrl') || 'Copy Git URL' }}<span v-if="!isMobile()" class="ftree__ctx-acc">(<u>G</u>)</span></span>
       </button>
       <!-- #148 follow-up — hidden on mobile: revealItemInDir silently no-ops
            there (no user-reachable file manager can browse the app sandbox
            on Android, and iOS has no Finder), so the item just looked broken. -->
       <template v-if="!isMobile()">
         <div class="ftree__ctx-sep"></div>
-        <button v-if="ctx.node && !ctx.node.is_dir" class="ftree__ctx-item" @click="openNodeInNewWindow(ctx.node)">
-          {{ t('tabMenu.openInNewWindow') }}
+        <button v-if="ctx.node && !ctx.node.is_dir" class="ftree__ctx-item" data-accesskey="W" @click="openNodeInNewWindow(ctx.node)">
+          <span>{{ t('tabMenu.openInNewWindow') }}<span class="ftree__ctx-acc">(<u>W</u>)</span></span>
         </button>
-        <button v-if="ctx.node && !ctx.node.is_dir" class="ftree__ctx-item" @click="openNodeWithDefaultApp(ctx.node)">
-          {{ settings.language === 'zh' ? '使用默认应用打开' : 'Open with Default App' }}
+        <button v-if="ctx.node && !ctx.node.is_dir" class="ftree__ctx-item" data-accesskey="A" @click="openNodeWithDefaultApp(ctx.node)">
+          <span>{{ settings.language === 'zh' ? '使用默认应用打开' : 'Open with Default App' }}<span class="ftree__ctx-acc">(<u>A</u>)</span></span>
         </button>
-        <button class="ftree__ctx-item" @click="revealNode(ctx.node ?? root!)">
-          {{ t(revealLabelKey('explorer.reveal')) }}
+        <button
+          v-if="localVault && (!ctx.node || ctx.node.is_dir)"
+          class="ftree__ctx-item"
+          data-accesskey="U"
+          @click="openUnusedAssetsCleanup"
+        >
+          <span>{{ t('unusedAssets.title') }}…<span class="ftree__ctx-acc">(<u>U</u>)</span></span>
+        </button>
+        <button class="ftree__ctx-item" data-accesskey="O" @click="revealNode(ctx.node ?? root!)">
+          <span>{{ t(revealLabelKey('explorer.reveal')) }}<span class="ftree__ctx-acc">(<u>O</u>)</span></span>
         </button>
       </template>
     </div>
@@ -3000,18 +3494,51 @@ onBeforeUnmount(() => {
          some platforms, and a mis-aimed right-click → Delete should not be one
          keystroke away from losing a folder. -->
     <DsModal
-      :model-value="!!deleteTarget"
+      :model-value="deleteModalOpen"
       :title="t('explorer.deleteTitle')"
       width="420px"
-      @update:model-value="deleteTarget = null"
+      @update:model-value="deleteTargets = []"
     >
-      <p class="ftree__confirm-msg">
+      <p v-if="deleteTarget" class="ftree__confirm-msg">
         {{
-          deleteTarget?.is_dir
-            ? t('explorer.deleteFolderMsg', { name: deleteTarget?.name ?? '' })
-            : t('explorer.deleteFileMsg', { name: deleteTarget?.name ?? '' })
+          deleteTarget.is_dir
+            ? t('explorer.deleteFolderMsg', { name: deleteTarget.name })
+            : t('explorer.deleteFileMsg', { name: deleteTarget.name })
         }}
       </p>
+      <div v-else class="ftree__confirm-batch">
+        <p class="ftree__confirm-msg">
+          {{
+            settings.language === 'zh'
+              ? `确定要删除选中的 ${deleteBatchSummary.total} 个项目吗？（${
+                  deleteBatchSummary.files > 0 && deleteBatchSummary.dirs > 0
+                    ? `${deleteBatchSummary.files} 个文件、${deleteBatchSummary.dirs} 个文件夹`
+                    : deleteBatchSummary.dirs > 0
+                      ? `${deleteBatchSummary.dirs} 个文件夹`
+                      : `${deleteBatchSummary.files} 个文件`
+                }）`
+              : `Delete ${deleteBatchSummary.total} selected items? (${
+                  deleteBatchSummary.files > 0 && deleteBatchSummary.dirs > 0
+                    ? `${deleteBatchSummary.files} files, ${deleteBatchSummary.dirs} folders`
+                    : deleteBatchSummary.dirs > 0
+                      ? `${deleteBatchSummary.dirs} folders`
+                      : `${deleteBatchSummary.files} files`
+                })`
+          }}
+        </p>
+        <ul class="ftree__confirm-list">
+          <li v-for="item in deleteBatchSummary.preview" :key="item.path">
+            {{ item.is_dir ? '📁 ' : '📄 ' }}{{ item.name }}
+          </li>
+          <li v-if="deleteBatchSummary.total > deleteBatchSummary.preview.length" class="ftree__confirm-more">
+            {{
+              settings.language === 'zh'
+                ? `… 另有 ${deleteBatchSummary.total - deleteBatchSummary.preview.length} 项`
+                : `… and ${deleteBatchSummary.total - deleteBatchSummary.preview.length} more`
+            }}
+          </li>
+        </ul>
+      </div>
       <!-- #112 — desktop deletes go to the OS trash and are recoverable; a
            phone has no user-visible trash, so the wording stays honest per
            platform. Server-side, the delete is also held briefly so the toast
@@ -3020,8 +3547,8 @@ onBeforeUnmount(() => {
         {{ isMobile() ? t('explorer.deletePermanent') : t('explorer.deleteTrash') }}
       </p>
       <template #footer>
-        <DsButton variant="ghost" @click="deleteTarget = null">{{ t('explorer.cancel') }}</DsButton>
-        <DsButton variant="danger" @click="confirmDelete">{{ t('explorer.delete') }}</DsButton>
+        <DsButton variant="ghost" data-delete-cancel @click="deleteTargets = []">{{ t('explorer.cancel') }}</DsButton>
+        <DsButton variant="danger" data-autofocus @click="confirmDelete">{{ t('explorer.delete') }}</DsButton>
       </template>
     </DsModal>
 
@@ -3668,7 +4195,20 @@ export const FileTreeNode = defineComponent({
 /* Context menu: same style, its own item class kept for the tests and
    the keyboard-chord layout. */
 .ftree__ctx {
-  min-width: 200px;
+  min-width: 210px;
+}
+.ftree__ctx:focus {
+  outline: none;
+}
+.ftree__ctx-acc {
+  margin-left: 5px;
+  font-size: 11.5px;
+  color: var(--text-3);
+  font-weight: 400;
+}
+.ftree__ctx-acc u {
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
 }
 .ftree__ctx-item {
   display: flex;
@@ -3708,6 +4248,25 @@ export const FileTreeNode = defineComponent({
   height: var(--hair-w);
   background: var(--hairline);
   margin: var(--sp-1) 6px;
+}
+.ftree__ctx-subwrap {
+  position: relative;
+}
+.ftree__ctx-arrow {
+  font-size: 11px;
+  color: var(--text-3);
+  margin-left: 12px;
+}
+.ftree__ctx-submenu {
+  position: absolute;
+  top: -4px;
+  left: calc(100% + 2px);
+  min-width: 176px;
+  z-index: 2;
+}
+.ftree__ctx-submenu--left {
+  left: auto;
+  right: calc(100% + 2px);
 }
 
 /* ── States: missing folder, empty, loading ── */
@@ -4113,6 +4672,23 @@ export const FileTreeNode = defineComponent({
   color: var(--text);
   line-height: 1.5;
   word-break: break-word;
+}
+.ftree__confirm-list {
+  margin: var(--sp-2) 0 0;
+  padding: 6px 10px;
+  list-style: none;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  max-height: 140px;
+  overflow-y: auto;
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.6;
+}
+.ftree__confirm-more {
+  color: var(--text-3);
+  font-style: italic;
 }
 .ftree__confirm-note {
   margin: var(--sp-2) 0 0;

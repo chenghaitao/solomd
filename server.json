@@ -3,7 +3,7 @@
   "name": "io.github.zhitongblog/solomd",
   "title": "SoloMD",
   "description": "Read and search a folder of Markdown notes: search, backlinks, tags, tasks, outlines, git history.",
-  "version": "5.0.12",
+  "version": "5.6.0",
   "repository": {
     "url": "https://github.com/zhitongblog/solomd",
     "source": "github",
@@ -13,8 +13,8 @@
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/zhitongblog/solomd/releases/download/v5.0.12/solomd-mcp-5.0.12.mcpb",
-      "fileSha256": "526973b67d20f9daddc26d089f1a3aa510250e6eb61269d7ab6d0181e368c34e",
+      "identifier": "https://github.com/zhitongblog/solomd/releases/download/v5.6.0/solomd-mcp-5.6.0.mcpb",
+      "fileSha256": "f3f4bcc1fe899865aba1eeb0fff52256a18e81c3ce37f9d92a0caa3af1389d58",
       "transport": {
         "type": "stdio"
       }

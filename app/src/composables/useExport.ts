@@ -36,14 +36,22 @@ import {
   printableBox,
   withPrintPagination,
 } from '../lib/print-pages';
-import { inlineLocalImages, rewriteLinkUrls, rewriteImageUrls } from '../lib/image-resolve';
+import {
+  inlineLocalImages,
+  resolveImageFallbackPaths,
+  resolveImagePath,
+  rewriteLinkUrls,
+  rewriteImageUrls,
+} from '../lib/image-resolve';
 import { buildGithubMarkdownCss } from '../lib/github-markdown-style';
 import { useTabsStore } from '../stores/tabs';
-import { useSettingsStore } from '../stores/settings';
+import { useSettingsStore, themeFamily } from '../stores/settings';
 import { useToastsStore } from '../stores/toasts';
 // Fork addition: rasterizes ```mermaid fences for the clipboard path below —
 // see lib/diagram-export.ts.
 import { inlineDiagramsInHtml } from '../lib/diagram-export';
+import { useWorkspaceIndexStore } from '../stores/workspaceIndex';
+import { expandNoteEmbedsInMarkdown, type EmbedIndexEntry } from '../lib/note-embed';
 import {
   resolvePdfOptions,
   userTouchedPdfDefaults,
@@ -249,6 +257,21 @@ export function useExport() {
     return settings.plantumlEnabled && settings.plantumlServer ? settings.plantumlServer : null;
   }
 
+  /** #837 — Expand Obsidian note/block embeds (`![[Note]]`, `![[Note#^id]]`) before rendering exports. */
+  async function expandEmbeds(raw: string, filePath?: string): Promise<string> {
+    if (!raw || !raw.includes('![[')) return raw;
+    let entries: readonly EmbedIndexEntry[] = [];
+    try {
+      entries = useWorkspaceIndexStore().entries as readonly EmbedIndexEntry[];
+    } catch {
+      entries = [];
+    }
+    return expandNoteEmbedsInMarkdown(raw, {
+      currentFilePath: filePath,
+      entries,
+    });
+  }
+
   /** #553 — load the configured .docx reference template. A stale / moved
    *  path must not break the export, so failures fall back to the built-in
    *  preset instead of surfacing as an export error. */
@@ -342,8 +365,9 @@ export function useExport() {
     if (!path) return;
     const tid = toasts.info(t('toast.exportingFormat', { format: 'HTML' }), 0);
     try {
+      const expandedContent = await expandEmbeds(ctx.content, ctx.filePath);
       const html = await buildStandaloneHtml({
-        content: ctx.content,
+        content: expandedContent,
         title: ctx.baseName,
         filePath: ctx.filePath,
         plantumlServer: plantumlServer(),
@@ -442,8 +466,9 @@ export function useExport() {
     const path = await pickWritePath(filename, [{ name: 'Word Document', extensions: ['docx'] }]);
     if (!path) return;
     try {
+      const expandedContent = await expandEmbeds(ctx.content, ctx.filePath);
       const blob = await markdownToDocxBlob(
-        ctx.content,
+        expandedContent,
         ctx.baseName,
         ctx.filePath,
         settings.docxPreset,
@@ -476,13 +501,14 @@ export function useExport() {
     if (!path) return;
     const tid = toasts.info(t('toast.generatingPdf'), 0);
     try {
+      const expandedContent = await expandEmbeds(ctx.content, ctx.filePath);
       const pdfOpts = resolvePdfOptions(
         settings.pdfDefaults,
-        ctx.content,
+        expandedContent,
         userTouchedPdfDefaults(settings.pdfDefaults),
       );
       const blob = await markdownToPdfBlob(
-        ctx.content,
+        expandedContent,
         ctx.baseName,
         pdfOpts,
         ctx.filePath,
@@ -583,12 +609,13 @@ export function useExport() {
 
     // Strip YAML front matter before rendering — users don't want the
     // metadata block to show up in the printed output.
+    const expandedContent = await expandEmbeds(ctx.content, ctx.filePath);
     const pdfOpts = resolvePdfOptions(
       settings.pdfDefaults,
-      ctx.content,
+      expandedContent,
       userTouchedPdfDefaults(settings.pdfDefaults),
     );
-    const stripped = ctx.content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
+    const stripped = expandedContent.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
     // #347 — optional table-of-contents page (Settings → PDF, or `pdf: toc: true`).
     const source = pdfOpts.toc ? withPdfToc(stripped) : stripped;
     // v4.3.0 issue #77 — same link/image rewriting as the file-export path,
@@ -618,7 +645,7 @@ export function useExport() {
     // #347 — on Windows, move the page margins into the overlay so Chromium's
     // print headers/footers (date, title, URL) have nowhere to draw.
     const { exportMediaAlignCss } = await import('../lib/html-export');
-    const isDarkPrint = printTheme === 'dark' || (printTheme === 'follow' && settings.theme === 'dark');
+    const isDarkPrint = printTheme === 'dark' || (printTheme === 'follow' && themeFamily(settings.theme) === 'dark');
     const printCss = [
       buildPrintStyle(pdfOpts),
       settings.renderStyle === 'github'
@@ -646,7 +673,7 @@ export function useExport() {
       try {
         await renderPrintMermaid(
           printContent,
-          printTheme === 'dark' || (printTheme === 'follow' && settings.theme === 'dark'),
+          printTheme === 'dark' || (printTheme === 'follow' && themeFamily(settings.theme) === 'dark'),
         );
       } catch (e) {
         // Only reachable if the mermaid chunk itself fails to load (per-diagram
@@ -874,7 +901,8 @@ export function useExport() {
     if (!path) return;
     const tid = toasts.info(t(isSelection ? 'toast.generatingSelectionImage' : 'toast.generatingImage'), 0);
     try {
-      const blob = await markdownToImageBlob(source, ctx.baseName, ctx.filePath, {
+      const expandedSource = await expandEmbeds(source, ctx.filePath);
+      const blob = await markdownToImageBlob(expandedSource, ctx.baseName, ctx.filePath, {
         branding: settings.imageExportBranding,
         codeBlockLineNumbers: settings.codeBlockLineNumbers,
         codeBlockWrap: settings.codeBlockWrap,
@@ -908,7 +936,8 @@ export function useExport() {
     // a Save dialog that wrote nothing.
     let blob: Blob;
     try {
-      blob = await markdownToImageBlob(source, ctx.baseName, ctx.filePath, {
+      const expandedSource = await expandEmbeds(source, ctx.filePath);
+      blob = await markdownToImageBlob(expandedSource, ctx.baseName, ctx.filePath, {
         branding: settings.imageExportBranding,
       });
     } catch (e) {
@@ -989,12 +1018,13 @@ export function useExport() {
     });
     await prev;
     try {
+      const expandedContent = await expandEmbeds(opts.content, opts.filePath);
       const pdfOpts = resolvePdfOptions(
         settings.pdfDefaults,
-        opts.content,
+        expandedContent,
         userTouchedPdfDefaults(settings.pdfDefaults),
       );
-      const stripped = opts.content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
+      const stripped = expandedContent.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
       const wantToc =
         typeof opts.includeTocPage === 'boolean' ? opts.includeTocPage : pdfOpts.toc;
       const prepared = wantToc
@@ -1025,7 +1055,7 @@ export function useExport() {
 
       const printTheme = settings.printTheme || 'light';
       const { exportMediaAlignCss } = await import('../lib/html-export');
-      const isDarkPrint = printTheme === 'dark' || (printTheme === 'follow' && settings.theme === 'dark');
+      const isDarkPrint = printTheme === 'dark' || (printTheme === 'follow' && themeFamily(settings.theme) === 'dark');
       const printCss = [
         buildPrintStyle(pdfOpts),
         settings.renderStyle === 'github'
@@ -1048,7 +1078,7 @@ export function useExport() {
           try {
             await renderPrintMermaid(
               printContent,
-              printTheme === 'dark' || (printTheme === 'follow' && settings.theme === 'dark'),
+              printTheme === 'dark' || (printTheme === 'follow' && themeFamily(settings.theme) === 'dark'),
             );
           } catch (e) {
             console.error('[pdf-print] mermaid render failed', e);
@@ -1127,7 +1157,7 @@ export function useExport() {
     baseName: string;
     filePath?: string;
     outputPath: string;
-    format: 'pdf' | 'pdf-image' | 'html' | 'docx' | 'epub' | 'odt' | 'latex' | 'rtf' | 'png' | 'textpack';
+    format: 'pdf' | 'pdf-image' | 'html' | 'docx' | 'epub' | 'odt' | 'latex' | 'rtf' | 'png' | 'textpack' | 'mdz';
     includeBookmarks?: boolean;
     includeTocPage?: boolean;
     htmlPaginated?: boolean;
@@ -1148,13 +1178,17 @@ export function useExport() {
       htmlContentWidth = settings.exportHtmlContentWidth,
       isMergedBook = false,
     } = input;
+    const resolvedContent =
+      format === 'textpack' || format === 'mdz'
+        ? content
+        : await expandEmbeds(content, filePath);
     if (format === 'epub' || format === 'odt' || format === 'latex' || format === 'rtf') {
       const { preprocessMarkdown } = await import('../lib/markdown');
       const { buildPandocFromArg, prepareMarkdownForPandoc } = await import('../lib/pandoc-markdown');
       const { pandocResourcePaths } = await import('../lib/pandoc-resource-paths');
       const { useWorkspaceStore } = await import('../stores/workspace');
       const workspace = useWorkspaceStore();
-      let cleanedMarkdown = prepareMarkdownForPandoc(preprocessMarkdown(content));
+      let cleanedMarkdown = prepareMarkdownForPandoc(preprocessMarkdown(resolvedContent));
       // #578 — Render Mermaid fences to high-DPI PNG data URIs before Pandoc
       // runs so EPUB / ODT / RTF exports display real diagrams instead of raw code.
       if (format === 'epub' || format === 'odt' || format === 'rtf') {
@@ -1202,25 +1236,36 @@ export function useExport() {
       });
       return;
     }
-    if (format === 'textpack') {
+    if (format === 'textpack' || format === 'mdz') {
       const { rewriteMarkdownForTextBundle, createTextPackArchive } = await import('../lib/textbundle');
       const { rewrittenMarkdown, assets } = rewriteMarkdownForTextBundle(content);
-      const noteDir = filePath
-        ? filePath.slice(0, Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\')))
-        : '';
       const assetPairs: Array<[string, string]> = [];
+      // #768 — Resolve both standard note-relative paths AND Obsidian vault-root-relative
+      // paths (via primary + fallback candidates checked against `fs_files_exist`).
       for (const ref of assets) {
-        let absPath = ref.rawPath;
-        try {
-          absPath = decodeURIComponent(absPath);
-        } catch {
-          // keep raw
+        const primary = resolveImagePath(ref.rawPath, null, filePath);
+        const candidates = [primary, ...resolveImageFallbackPaths(ref.rawPath, null, filePath)];
+        let chosen = primary;
+        if (candidates.length > 1) {
+          try {
+            const existsList = await invoke<boolean[]>('fs_files_exist', { paths: candidates });
+            const hitIdx = existsList.findIndex(Boolean);
+            if (hitIdx >= 0) chosen = candidates[hitIdx];
+          } catch {
+            // Fall back to primary if IPC check is unavailable
+          }
         }
-        if (!absPath.startsWith('/') && !/^[a-zA-Z]:[\\/]/.test(absPath) && noteDir) {
-          const sep = noteDir.includes('\\') ? '\\' : '/';
-          absPath = `${noteDir}${sep}${absPath.replace(/^\.[\\/]/, '').replace(/[\\/]/g, sep)}`;
-        }
-        assetPairs.push([ref.bundleFileName, absPath]);
+        assetPairs.push([ref.bundleFileName, chosen]);
+      }
+      // #798 — Export a fresh conforming `.mdz` archive (manifest.json + index.md + assets/).
+      if (format === 'mdz') {
+        await invoke('export_mdz_archive', {
+          outputPath,
+          markdown: rewrittenMarkdown,
+          assets: assetPairs,
+          title: baseName || null,
+        });
+        return;
       }
       // #735 — Stream `.textpack` creation natively in Rust for filesystem targets so
       // 170MB+ bundles never materialize hundreds of MB of assets in WebView2 JS memory.
@@ -1248,7 +1293,7 @@ export function useExport() {
     }
     if (format === 'html') {
       const html = await buildStandaloneHtml({
-        content,
+        content: resolvedContent,
         title: baseName,
         filePath,
         plantumlServer: plantumlServer(),
@@ -1268,7 +1313,7 @@ export function useExport() {
     }
     if (format === 'docx') {
       const blob = await markdownToDocxBlob(
-        content,
+        resolvedContent,
         baseName,
         filePath,
         settings.docxPreset,
@@ -1285,7 +1330,7 @@ export function useExport() {
     }
     if (format === 'pdf' && !isMobile()) {
       await exportMarkdownToVectorPdfFile({
-        content,
+        content: resolvedContent,
         baseName,
         filePath,
         outputPath,
@@ -1298,11 +1343,11 @@ export function useExport() {
     if (format === 'pdf' || format === 'pdf-image') {
       const pdfOpts = resolvePdfOptions(
         settings.pdfDefaults,
-        content,
+        resolvedContent,
         userTouchedPdfDefaults(settings.pdfDefaults),
       );
       const blob = await markdownToPdfBlob(
-        content,
+        resolvedContent,
         baseName,
         pdfOpts,
         filePath,
@@ -1320,7 +1365,7 @@ export function useExport() {
       return;
     }
     if (format === 'png') {
-      const blob = await markdownToImageBlob(content, baseName, filePath, {
+      const blob = await markdownToImageBlob(resolvedContent, baseName, filePath, {
         branding: settings.imageExportBranding,
         codeBlockLineNumbers: settings.codeBlockLineNumbers,
         codeBlockWrap: settings.codeBlockWrap,
@@ -1331,7 +1376,7 @@ export function useExport() {
 
   function openCustomExportDialog(preset?: {
     scope?: 'current' | 'folder';
-    format?: 'pdf' | 'pdf-image' | 'html' | 'docx' | 'epub' | 'odt' | 'latex' | 'rtf' | 'png' | 'textpack';
+    format?: 'pdf' | 'pdf-image' | 'html' | 'docx' | 'epub' | 'odt' | 'latex' | 'rtf' | 'png' | 'textpack' | 'mdz';
   }) {
     window.dispatchEvent(new CustomEvent('solomd:open-custom-export', { detail: preset }));
   }

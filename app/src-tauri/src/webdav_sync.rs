@@ -20,12 +20,15 @@ static SYNC_LOG_LOCK: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 const SYNC_LOG_RETENTION_DAYS: i64 = 30;
 
-/// #636 — Initialize the global sync AppHandle (and optional portable-mode app_data_dir)
-/// once at app startup so sync logs from GitHub/conflict resolution are never dropped.
+/// #636 / #824 — Initialize the global sync AppHandle (and optional portable-mode app_data_dir)
+/// once at app startup so sync and local operation logs are never dropped, and record startup.
 pub fn init_sync_app_handle(app: &tauri::AppHandle, data_dir_override: Option<PathBuf>) {
-    let _ = SYNC_APP_HANDLE.set(app.clone());
     if let Some(dir) = data_dir_override {
         let _ = SYNC_DATA_DIR_OVERRIDE.set(dir);
+    }
+    let first_init = SYNC_APP_HANDLE.set(app.clone()).is_ok();
+    if first_init {
+        append_local_log(&format!("SoloMD开始启动 (v{})", env!("CARGO_PKG_VERSION")));
     }
 }
 
@@ -81,9 +84,18 @@ fn prune_old_sync_logs(log_dir: &Path, today: chrono::NaiveDate) {
             .strip_prefix("sync-")
             .and_then(|s| s.strip_suffix(".log"))
             .or_else(|| {
-                // #707 — `solomd(<uuid>)_sync_YYYY-MM-DD.log`
+                // #707 — legacy `solomd(<uuid>)_sync_YYYY-MM-DD.log`
                 name.find("_sync_")
                     .and_then(|idx| name[idx + 6..].strip_suffix(".log"))
+            })
+            .or_else(|| {
+                // #824 — unified `solomd(<uuid>)_YYYY-MM-DD.log`
+                if name.starts_with("solomd(") {
+                    name.find(")_")
+                        .and_then(|idx| name[idx + 2..].strip_suffix(".log"))
+                } else {
+                    None
+                }
             });
         if let Some(date_str) = date_str_opt {
             if let Ok(d) = chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
@@ -95,8 +107,24 @@ fn prune_old_sync_logs(log_dir: &Path, today: chrono::NaiveDate) {
     }
 }
 
-/// #636 / #707 — Append one timestamped line (tagged with the local device ID) to
-/// `<app_data_dir>/logs/solomd(<short_uuid>)_sync_YYYY-MM-DD.log`
+/// #824 — Build the daily unified log filename `solomd(<short_uuid>)_YYYY-MM-DD.log`.
+fn format_daily_log_filename(dev_id: &str, date_key: &str) -> String {
+    format!("solomd({dev_id})_{date_key}.log")
+}
+
+/// #824 — Format one log line. When `direction` is empty, emit `[channel]` (e.g.
+/// `[local]`, `[cloud_api]`); otherwise emit `[channel/direction]`.
+fn format_app_log_line(ts: &str, dev_id: &str, channel: &str, direction: &str, message: &str) -> String {
+    let clean = message.replace('\r', " ").replace('\n', " ");
+    if direction.is_empty() {
+        format!("[{ts}] [{dev_id}] [{channel}] {clean}")
+    } else {
+        format!("[{ts}] [{dev_id}] [{channel}/{direction}] {clean}")
+    }
+}
+
+/// #636 / #707 / #824 — Append one timestamped line (tagged with the local device ID) to
+/// `<app_data_dir>/logs/solomd(<short_uuid>)_YYYY-MM-DD.log`
 /// and prune daily log files older than 30 days once per day.
 pub fn append_sync_log(channel: &str, direction: &str, message: &str) {
     let Some(app) = SYNC_APP_HANDLE.get() else {
@@ -117,15 +145,41 @@ pub fn append_sync_log(channel: &str, direction: &str, message: &str) {
         prune_old_sync_logs(&log_dir, now.date_naive());
         *last_pruned = Some(date_key.clone());
     }
-    let log_file = log_dir.join(format!("solomd({dev_id})_sync_{date_key}.log"));
+    let log_file = log_dir.join(format_daily_log_filename(dev_id, &date_key));
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&log_file)
     {
-        let clean = message.replace('\r', " ").replace('\n', " ");
-        let _ = writeln!(f, "[{ts}] [{dev_id}] [{channel}/{direction}] {clean}");
+        let line = format_app_log_line(&ts, dev_id, channel, direction, message);
+        let _ = writeln!(f, "{line}");
     }
+}
+
+/// #824 — Convenience wrapper for local app lifecycle & file-operation logs (`[local]`).
+pub fn append_local_log(message: &str) {
+    append_sync_log("local", "", message);
+}
+
+/// #824 — Frontend bridge for writing local app lifecycle, network, update, and
+/// pre-rename diagnostic events into the unified daily log file.
+#[tauri::command]
+pub fn append_app_log(
+    app: tauri::AppHandle,
+    category: Option<String>,
+    message: String,
+) {
+    set_sync_app_handle(&app);
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let cat = category
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local");
+    append_sync_log(cat, "", trimmed);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,11 +226,68 @@ fn emit_sync_progress(
     }
 }
 
+/// #834 — Record why this sync push/pull was triggered at the start of the daily log.
+fn log_sync_trigger_reason(channel: &str, direction: &str, trigger_reason: Option<&str>) {
+    let reason = trigger_reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if direction == "pull" {
+            "客户端触发同步下载"
+        } else {
+            "客户端触发同步上传"
+        });
+    append_sync_log(channel, direction, &format!("触发原因：{reason}"));
+}
+
+/// #834 + #835 — Ensure every failed sync writes an explicit failure line to the daily
+/// log AND emits a terminal 100% progress event so UI progress indicators (`StatsPill`,
+/// `WebdavSyncSettings`) never remain stuck spinning at e.g. `5%` after an error.
+fn finalize_sync_command_result(
+    channel: &str,
+    direction: &str,
+    res: Result<WebdavSyncResult, String>,
+) -> Result<WebdavSyncResult, String> {
+    if let Err(ref err) = res {
+        let dir_zh = if direction == "pull" { "下载" } else { "上传" };
+        emit_sync_progress(
+            channel,
+            direction,
+            100,
+            100,
+            format!("❌ 同步{dir_zh}失败：{err}"),
+        );
+    }
+    res
+}
+
+/// #835 — Recognize Baidu Netdisk Open API authentication / token expiry errors
+/// (`errno=-6 Invalid Bduss`, `errno=110/111 Access token invalid/expired`, or HTTP 401)
+/// so sync fails fast with an actionable re-login message instead of falsely reporting
+/// "manifest not found", queuing all local files for re-upload, or falling back to slow BFS.
+pub(crate) fn baidu_auth_error_message(errno: i64, errmsg: &str) -> Option<String> {
+    if matches!(errno, -6 | 110 | 111) {
+        let detail = if errmsg.trim().is_empty() {
+            format!("errno={errno}")
+        } else {
+            format!("errno={errno} {}", errmsg.trim())
+        };
+        return Some(format!(
+            "百度网盘授权已过期或失效（{detail}），请在「设置 → 同步 → 网盘直连」中重新授权登录百度网盘"
+        ));
+    }
+    None
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebdavSyncResult {
     pub uploaded: usize,
     pub downloaded: usize,
     pub message: String,
+    /// #777 — Number of other files on the cloud that are newer than (or absent
+    /// from / removed relative to) this local workspace, allowing the frontend
+    /// to trigger an automatic follow-up pull after a successful push.
+    #[serde(default)]
+    pub remote_updates_available: usize,
 }
 
 const VAULT_MANIFEST_NAME: &str = "solomd-vault.json";
@@ -210,6 +321,26 @@ pub struct SyncFileManifestEntry {
     /// overwrite protection against this replica's own recent upload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
+    /// #757 (v5.5) — Per-file monotonic logical revision number. Merging shards
+    /// compares `rev` before wall-clock `updated_at` so a slow-clock PC's newer
+    /// edit always beats an older shard from a fast-clock PC.
+    #[serde(default)]
+    pub rev: u64,
+    /// #757 (v5.5) — Causal parent SHA-256 that this upload descended from,
+    /// allowing shard merge to distinguish fast-forward edits from true concurrent forks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ManifestTombstone {
+    pub deleted_at: i64,
+    pub deleted_sha256: String,
+    /// #757 (v5.5) — Logical revision at deletion time (`base_rev + 1`).
+    #[serde(default)]
+    pub deleted_rev: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -227,6 +358,572 @@ pub struct SyncFolderManifest {
     /// directory deletions stay identical across devices.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dirs: Vec<String>,
+    /// #786 / #787 — Recent `old_local_rel -> new_local_rel` rename mappings recorded
+    /// during push so other devices can reliably distinguish renames from deletions
+    /// and pair concurrent edits without creating dual-live duplicates.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub renames: BTreeMap<String, String>,
+    /// #757 — Explicit per-file deletion tombstones so merging per-device shard
+    /// manifests (`manifest_<client_id>.json`) never resurrects deleted files while
+    /// preserving concurrent edits to different notes across devices.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tombstones: BTreeMap<String, ManifestTombstone>,
+    /// #757 (v5.5) — Explicit directory deletion tombstones (`dir_rel -> deleted_at`)
+    /// so deleting an empty folder on Device A isn't resurrected by Device B's older shard.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dir_tombstones: BTreeMap<String, i64>,
+    /// #757 — Workspace replica ID that authored this manifest shard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_client_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ShardedManifestMergeReport {
+    pub manifest: SyncFolderManifest,
+    pub shard_count: usize,
+    /// #757 (v5.5) — Paths where two different devices produced divergent content at the
+    /// same logical revision without causal ancestry (true concurrent same-file fork).
+    pub concurrent_forks: BTreeMap<String, Vec<SyncFileManifestEntry>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceShardInfo {
+    pub client_id: String,
+    pub shard_filename: String,
+    pub local_base_files: usize,
+    pub has_local_base: bool,
+    pub protocol_version: u8,
+}
+
+const SHARD_MANIFEST_MAX_KEEP: usize = 5;
+const SHARD_MANIFEST_STALE_SECS: i64 = 30 * 86_400;
+
+/// #757 (v5.5) + #839 + #845 — Compute next monotonic per-file logical revision and
+/// causal parent SHA-256. Must also exceed any existing deletion tombstone's `deleted_rev`
+/// (from both the merged remote manifest and `local_base`) so recreating or renaming a
+/// file/folder back to a previously tombstoned path produces a strictly higher revision
+/// that supersedes stale tombstones across all device shards.
+fn next_entry_revision(
+    prev_remote: Option<&SyncFileManifestEntry>,
+    base_entry: Option<&SyncFileManifestEntry>,
+    prev_tomb: Option<&ManifestTombstone>,
+    base_tomb: Option<&ManifestTombstone>,
+) -> (u64, Option<String>) {
+    let max_rev = prev_remote
+        .map(|e| e.rev)
+        .unwrap_or(0)
+        .max(base_entry.map(|e| e.rev).unwrap_or(0))
+        .max(prev_tomb.map(|t| t.deleted_rev).unwrap_or(0))
+        .max(base_tomb.map(|t| t.deleted_rev).unwrap_or(0));
+    let parent_sha = prev_remote
+        .map(|e| e.sha256.clone())
+        .or_else(|| base_entry.map(|e| e.sha256.clone()))
+        .filter(|s| !s.is_empty());
+    (max_rev + 1, parent_sha)
+}
+
+/// #757 — Deterministic per-device shard filename (`manifest_<client_id>.json`).
+pub fn shard_manifest_filename(client_id: &str) -> String {
+    let clean: String = client_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(40)
+        .collect();
+    let suffix = if clean.is_empty() { "default" } else { clean.as_str() };
+    format!("manifest_{suffix}.json")
+}
+
+/// #757 — Relative path inside workspace/remote root for this device's shard manifest.
+pub fn shard_manifest_rel(client_id: &str) -> String {
+    format!("{SYNC_META_DIR}/{}", shard_manifest_filename(client_id))
+}
+
+/// #757 — Identify per-device shard filenames (`manifest_<id>.json`), excluding legacy `manifest.json`.
+pub fn is_shard_manifest_name(name: &str) -> bool {
+    name.starts_with("manifest_") && name.ends_with(".json") && name.len() > "manifest_.json".len()
+}
+
+fn tombstone_suppresses_entry(tomb: &ManifestTombstone, entry: &SyncFileManifestEntry) -> bool {
+    // If another device edited the file to DIFFERENT content (`entry.sha256 != deleted_sha256`)
+    // never silently discard their new edits — preserve the modified version.
+    if !tomb.deleted_sha256.is_empty() && tomb.deleted_sha256 != entry.sha256 {
+        return false;
+    }
+    // #845 — Backwards-healing guard for pre-fix v5.5.4 manifests where the SAME device
+    // renamed/recreated a path back after its own deletion and reset `entry.rev = 1`
+    // while its own monotonic clock proves `entry.updated_at > tomb.deleted_at`.
+    if tomb.client_id.is_some()
+        && tomb.client_id == entry.client_id
+        && entry.updated_at > tomb.deleted_at
+    {
+        return false;
+    }
+    if tomb.deleted_rev > 0 || entry.rev > 0 {
+        tomb.deleted_rev > entry.rev
+            || (tomb.deleted_rev == entry.rev && tomb.deleted_at >= entry.updated_at)
+    } else {
+        tomb.deleted_at >= entry.updated_at
+    }
+}
+
+/// #757 (v5.5) — Merge multiple per-device shard manifests (plus legacy `manifest.json`)
+/// into a single conflict-free `SyncFolderManifest` using monotonic per-file logical
+/// revisions (`rev`), causal parent hashes (`prev_sha256`), and deletion tombstones.
+pub fn merge_sharded_manifests_detailed(manifests: &[SyncFolderManifest]) -> ShardedManifestMergeReport {
+    let mut merged = SyncFolderManifest {
+        version: 2,
+        ..Default::default()
+    };
+    let mut concurrent_forks: BTreeMap<String, Vec<SyncFileManifestEntry>> = BTreeMap::new();
+    if manifests.is_empty() {
+        return ShardedManifestMergeReport {
+            manifest: merged,
+            shard_count: 0,
+            concurrent_forks,
+        };
+    }
+
+    // 1. Collect newest metadata, file tombstones, and directory tombstones across all shards
+    let mut latest_meta_ts: i64 = -1;
+    let mut dir_latest_seen: BTreeMap<String, i64> = BTreeMap::new();
+    for m in manifests {
+        if m.version > merged.version {
+            merged.version = m.version;
+        }
+        if m.updated_at >= latest_meta_ts {
+            latest_meta_ts = m.updated_at;
+            merged.updated_at = m.updated_at;
+            if !m.workspace_name.is_empty() {
+                merged.workspace_name = m.workspace_name.clone();
+            }
+            merged.encrypted = m.encrypted;
+            if m.vault_crypto.is_some() {
+                merged.vault_crypto = m.vault_crypto.clone();
+            }
+        } else if merged.vault_crypto.is_none() && m.vault_crypto.is_some() {
+            merged.vault_crypto = m.vault_crypto.clone();
+        }
+        for d in &m.dirs {
+            let e = dir_latest_seen.entry(d.clone()).or_insert(i64::MIN);
+            if m.updated_at > *e {
+                *e = m.updated_at;
+            }
+        }
+        for (old_rel, new_rel) in &m.renames {
+            merged.renames.insert(old_rel.clone(), new_rel.clone());
+        }
+        for (rel, tomb) in &m.tombstones {
+            let replace = merged
+                .tombstones
+                .get(rel)
+                .map(|cur| {
+                    tomb.deleted_rev > cur.deleted_rev
+                        || (tomb.deleted_rev == cur.deleted_rev && tomb.deleted_at > cur.deleted_at)
+                })
+                .unwrap_or(true);
+            if replace {
+                merged.tombstones.insert(rel.clone(), tomb.clone());
+            }
+        }
+        for (dir_rel, del_ts) in &m.dir_tombstones {
+            let e = merged.dir_tombstones.entry(dir_rel.clone()).or_insert(i64::MIN);
+            if *del_ts > *e {
+                *e = *del_ts;
+            }
+        }
+    }
+
+    // 2. Merge file entries across all shards using clock-skew-proof logical revision (`rev`)
+    for m in manifests {
+        for (rel, entry) in &m.files {
+            if let Some(tomb) = merged.tombstones.get(rel) {
+                if tombstone_suppresses_entry(tomb, entry) {
+                    continue;
+                }
+            }
+            match merged.files.get(rel).cloned() {
+                None => {
+                    merged.files.insert(rel.clone(), entry.clone());
+                }
+                Some(cur) => {
+                    if cur.sha256 == entry.sha256 {
+                        if entry.rev > cur.rev || (entry.rev == cur.rev && entry.updated_at > cur.updated_at) {
+                            merged.files.insert(rel.clone(), entry.clone());
+                        }
+                        continue;
+                    }
+                    // Different content: compare logical revision first (immune to clock skew!)
+                    if entry.rev > cur.rev {
+                        concurrent_forks.remove(rel);
+                        merged.files.insert(rel.clone(), entry.clone());
+                    } else if entry.rev < cur.rev {
+                        // Existing entry is logically newer; keep `cur`.
+                    } else {
+                        // Equal logical revision with different SHA-256: check causal ancestry
+                        if entry.prev_sha256.as_deref() == Some(cur.sha256.as_str()) {
+                            merged.files.insert(rel.clone(), entry.clone());
+                        } else if cur.prev_sha256.as_deref() == Some(entry.sha256.as_str()) {
+                            // `cur` is causal child of `entry`; keep `cur`.
+                        } else {
+                            // True concurrent fork between two different devices at the same `rev`!
+                            if entry.rev > 0 && cur.client_id != entry.client_id {
+                                let fork_list = concurrent_forks.entry(rel.clone()).or_default();
+                                if !fork_list.iter().any(|x| x.sha256 == cur.sha256) {
+                                    fork_list.push(cur.clone());
+                                }
+                                if !fork_list.iter().any(|x| x.sha256 == entry.sha256) {
+                                    fork_list.push(entry.clone());
+                                }
+                            }
+                            let entry_wins = entry.updated_at > cur.updated_at
+                                || (entry.updated_at == cur.updated_at && entry.sha256 > cur.sha256);
+                            if entry_wins {
+                                merged.files.insert(rel.clone(), entry.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Prune file tombstones superseded by a live newer entry; cap at 500 newest tombstones
+    merged.tombstones.retain(|rel, tomb| match merged.files.get(rel) {
+        Some(live) => tombstone_suppresses_entry(tomb, live),
+        None => true,
+    });
+    if merged.tombstones.len() > 500 {
+        let mut by_age: Vec<(String, i64)> = merged
+            .tombstones
+            .iter()
+            .map(|(k, v)| (k.clone(), v.deleted_at))
+            .collect();
+        by_age.sort_by(|a, b| b.1.cmp(&a.1));
+        let keep: HashSet<String> = by_age.into_iter().take(500).map(|(k, _)| k).collect();
+        merged.tombstones.retain(|k, _| keep.contains(k));
+    }
+
+    // 3. Reconcile directories with `dir_tombstones` while always keeping parents of live files
+    let mut live_dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for rel in merged.files.keys() {
+        let mut cur = rel.as_str();
+        while let Some(slash) = cur.rfind('/') {
+            let parent = &cur[..slash];
+            if parent.is_empty() {
+                break;
+            }
+            live_dirs.insert(parent.to_string());
+            cur = parent;
+        }
+    }
+    for (dir_rel, seen_ts) in dir_latest_seen {
+        if live_dirs.contains(&dir_rel) {
+            continue;
+        }
+        let suppressed = merged
+            .dir_tombstones
+            .get(&dir_rel)
+            .map(|del_ts| *del_ts >= seen_ts)
+            .unwrap_or(false);
+        if !suppressed {
+            live_dirs.insert(dir_rel);
+        }
+    }
+    merged.dir_tombstones.retain(|d, _| !live_dirs.contains(d));
+    if merged.dir_tombstones.len() > 200 {
+        let mut by_age: Vec<(String, i64)> = merged
+            .dir_tombstones
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        by_age.sort_by(|a, b| b.1.cmp(&a.1));
+        let keep: HashSet<String> = by_age.into_iter().take(200).map(|(k, _)| k).collect();
+        merged.dir_tombstones.retain(|k, _| keep.contains(k));
+    }
+
+    merged.dirs = live_dirs.into_iter().collect();
+    ShardedManifestMergeReport {
+        manifest: merged,
+        shard_count: manifests.len(),
+        concurrent_forks,
+    }
+}
+
+pub fn merge_sharded_manifests(manifests: &[SyncFolderManifest]) -> SyncFolderManifest {
+    merge_sharded_manifests_detailed(manifests).manifest
+}
+
+#[tauri::command]
+pub fn sync_get_workspace_shard_info(workspace: String) -> Result<WorkspaceShardInfo, String> {
+    let ws = validate_workspace_dir(&workspace, "Open a workspace folder first")?;
+    let client_id = get_or_create_workspace_client_id(&ws);
+    let shard_filename = shard_manifest_filename(&client_id);
+    let base = read_local_base_manifest(&ws);
+    Ok(WorkspaceShardInfo {
+        client_id,
+        shard_filename,
+        local_base_files: base.as_ref().map(|m| m.files.len()).unwrap_or(0),
+        has_local_base: base.is_some(),
+        protocol_version: 2,
+    })
+}
+
+fn pending_local_push_marker_path(workspace: &Path) -> PathBuf {
+    workspace.join(SYNC_META_DIR).join("pending-push.json")
+}
+
+pub fn mark_pending_local_push(workspace: &Path, reason: Option<&str>) {
+    let marker = pending_local_push_marker_path(workspace);
+    if let Some(parent) = marker.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let payload = serde_json::json!({
+        "pending": true,
+        "reason": reason.unwrap_or("本地修改待同步上传"),
+        "updated_at": now_unix_secs(),
+    });
+    if let Ok(bytes) = serde_json::to_vec(&payload) {
+        let _ = std::fs::write(&marker, bytes);
+    }
+}
+
+pub fn clear_pending_local_push(workspace: &Path) {
+    let marker = pending_local_push_marker_path(workspace);
+    if marker.exists() {
+        let _ = std::fs::remove_file(marker);
+    }
+}
+
+pub fn has_pending_local_push(workspace: &Path) -> bool {
+    pending_local_push_marker_path(workspace).is_file()
+}
+
+#[tauri::command]
+pub fn sync_mark_pending_push(workspace: String, reason: Option<String>) -> Result<(), String> {
+    let ws = validate_workspace_dir(&workspace, "Open a workspace folder first")?;
+    mark_pending_local_push(&ws, reason.as_deref());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn sync_has_pending_push(workspace: String) -> Result<bool, String> {
+    let ws = validate_workspace_dir(&workspace, "Open a workspace folder first")?;
+    Ok(has_pending_local_push(&ws))
+}
+
+/// #865 — When an uncommitted local push transaction is pending (`pending-push.json`)
+/// and `target_local` does NOT exist on local disk, skip re-downloading `local_rel`
+/// if `local_base` already tracked `local_rel` with the exact same `sha256` as the
+/// remote manifest (meaning the cloud copy was NOT edited since our last sync, and
+/// the missing local file was locally deleted or renamed awaiting push).
+pub fn should_skip_pull_for_local_delete(
+    workspace: &Path,
+    target_local: &Path,
+    local_rel: &str,
+    remote_sha: Option<&str>,
+    local_base: Option<&SyncFolderManifest>,
+) -> bool {
+    if target_local.exists() || is_sync_tree_meta(Path::new(local_rel)) {
+        return false;
+    }
+    if !has_pending_local_push(workspace) {
+        return false;
+    }
+    let Some(r_sha) = remote_sha.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    local_base
+        .and_then(|b| b.files.get(local_rel))
+        .is_some_and(|base_entry| !base_entry.sha256.is_empty() && base_entry.sha256 == r_sha)
+}
+
+/// #865 — Validate downloaded plaintext SHA-256 against `expected_sha256` from the
+/// remote manifest before writing atomically via a temporary sibling file. Refuses to
+/// overwrite a local copy with a truncated / corrupted remote file and logs the failure.
+pub fn verify_and_write_pulled_file(
+    local_rel: &str,
+    target_local: &Path,
+    raw_plain_bytes: &[u8],
+    final_write_bytes: &[u8],
+    expected_sha256: Option<&str>,
+    channel: &str,
+) -> Result<bool, String> {
+    if let Some(exp) = expected_sha256.filter(|s| !s.is_empty()) {
+        let actual = sha256_hex(raw_plain_bytes);
+        if actual != exp {
+            append_sync_log(
+                channel,
+                "pull",
+                &format!(
+                    "⚠️ 检测到远端残缺或校验不匹配文件，已拒绝覆盖本地副本: {local_rel} (期望 sha256={exp}, 实际 sha256={actual})"
+                ),
+            );
+            return Ok(false);
+        }
+    }
+    if let Some(parent) = target_local.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建本地目录失败 ({local_rel}): {e}"))?;
+        let leaf = target_local
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("pull");
+        let tmp_name = format!(".solomd-tmp-{}-{leaf}", std::process::id());
+        let tmp_path = parent.join(tmp_name);
+        if std::fs::write(&tmp_path, final_write_bytes).is_ok() {
+            if std::fs::rename(&tmp_path, target_local).is_ok() {
+                return Ok(true);
+            }
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    }
+    std::fs::write(target_local, final_write_bytes)
+        .map_err(|e| format!("写入本地文件 {local_rel} 失败: {e}"))?;
+    Ok(true)
+}
+
+/// #757 — Select stale remote shard manifests to garbage-collect when shard count exceeds
+/// `max_shards` (default 5). Only prunes shards older than `max_age_secs` (default 30 days),
+/// ALWAYS keeping at least the single newest shard and NEVER deleting `own_shard_name`.
+pub fn select_stale_shard_manifests(
+    shards: &[(String, i64)],
+    own_shard_name: &str,
+    now_secs: i64,
+    max_shards: usize,
+    max_age_secs: i64,
+) -> Vec<String> {
+    if shards.len() <= max_shards {
+        return Vec::new();
+    }
+    let newest_name = shards
+        .iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+        .map(|(name, _)| name.as_str());
+    let cutoff = now_secs.saturating_sub(max_age_secs);
+    let mut to_remove: Vec<String> = shards
+        .iter()
+        .filter(|(name, mtime)| {
+            name != own_shard_name
+                && Some(name.as_str()) != newest_name
+                && *mtime < cutoff
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    to_remove.sort();
+    to_remove
+}
+
+/// #757 — Read and merge `manifest.json` + all `manifest_*.json` shards in a local cloud vault.
+fn read_merged_local_vault_manifest(target_root: &Path) -> Option<SyncFolderManifest> {
+    let meta_dir = target_root.join(SYNC_META_DIR);
+    let mut loaded: Vec<SyncFolderManifest> = Vec::new();
+    if let Ok(raw) = std::fs::read_to_string(target_root.join(SYNC_MANIFEST_REL)) {
+        if let Ok(m) = serde_json::from_str::<SyncFolderManifest>(&raw) {
+            loaded.push(m);
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(&meta_dir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if is_shard_manifest_name(&name) {
+                if let Ok(raw) = std::fs::read_to_string(entry.path()) {
+                    if let Ok(m) = serde_json::from_str::<SyncFolderManifest>(&raw) {
+                        loaded.push(m);
+                    }
+                }
+            }
+        }
+    }
+    if loaded.is_empty() {
+        None
+    } else if loaded.len() == 1 {
+        loaded.into_iter().next()
+    } else {
+        Some(merge_sharded_manifests(&loaded))
+    }
+}
+
+/// #757 — Write both this device's isolated shard (`manifest_<client_id>.json`) AND the
+/// backward-compatible merged `manifest.json`, then prune stale shards (>5 & >30 days old).
+fn write_sharded_local_vault_manifest(
+    target_root: &Path,
+    manifest: &SyncFolderManifest,
+    client_id: &str,
+) {
+    let meta_dir = target_root.join(SYNC_META_DIR);
+    let _ = std::fs::create_dir_all(&meta_dir);
+    let mut shard_doc = manifest.clone();
+    shard_doc.writer_client_id = Some(client_id.to_string());
+    let own_shard_name = shard_manifest_filename(client_id);
+    if let Ok(json) = serde_json::to_string_pretty(&shard_doc) {
+        let _ = std::fs::write(meta_dir.join(&own_shard_name), &json);
+        let _ = std::fs::write(target_root.join(SYNC_MANIFEST_REL), &json);
+    }
+    // Prune stale shards (>5 total, >30 days old, always keep newest + own)
+    if let Ok(rd) = std::fs::read_dir(&meta_dir) {
+        let mut shards: Vec<(String, i64)> = Vec::new();
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if is_shard_manifest_name(&name) {
+                let mtime = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                shards.push((name, mtime));
+            }
+        }
+        let stale = select_stale_shard_manifests(
+            &shards,
+            &own_shard_name,
+            now_unix_secs(),
+            SHARD_MANIFEST_MAX_KEEP,
+            SHARD_MANIFEST_STALE_SECS,
+        );
+        for name in stale {
+            let _ = std::fs::remove_file(meta_dir.join(name));
+        }
+    }
+}
+
+/// #782 — Result of pre-flight cloud manifest check before running Repair Upload.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteUpdateCheck {
+    pub updated_paths: Vec<String>,
+    pub added_paths: Vec<String>,
+}
+
+impl RemoteUpdateCheck {
+    pub fn is_empty(&self) -> bool {
+        self.updated_paths.is_empty() && self.added_paths.is_empty()
+    }
+    pub fn total(&self) -> usize {
+        self.updated_paths.len() + self.added_paths.len()
+    }
+}
+
+/// #786 / #787 — Structured rename-conflict detail surfaced on push conflicts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameConflictInfo {
+    /// `"file_rename"` | `"dir_rename"` | `"remote_file_updated"` | `"remote_dir_updated"`
+    pub kind: String,
+    pub old_path: String,
+    pub new_path: String,
+    pub affected_file: String,
+}
+
+/// #786 / #787 — Pre-rename cloud freshness check result for a file or directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemotePathFreshnessResult {
+    pub has_remote_updates: bool,
+    pub remote_removed_or_renamed: bool,
+    pub remote_renamed_to: Option<String>,
+    pub updated_files: Vec<String>,
+    pub added_files: Vec<String>,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -561,31 +1258,428 @@ fn write_local_base_manifest(workspace: &Path, manifest: &SyncFolderManifest) {
 ///   prune empty parent folders inside `workspace`.
 /// - If the local file was modified locally (`local_sha != prev_entry.sha256`),
 ///   keep it on disk so user edits are never lost.
-pub fn cleanup_remotely_deleted_local_files(
+/// #786 / #787 — Given an old local path that disappeared from `remote_manifest`
+/// (relative to `local_base`), try to find the new path it was renamed/moved to on
+/// the cloud using (1) explicit `remote_manifest.renames`, (2) content SHA-256
+/// match against newly added remote entries, or (3) sibling directory-rename mapping.
+pub fn find_remote_rename_target(
+    old_rel: &str,
+    base_entry: &SyncFileManifestEntry,
+    remote_manifest: &SyncFolderManifest,
+    local_base: &SyncFolderManifest,
+) -> Option<String> {
+    // 1. Explicit rename recorded in cloud manifest
+    if let Some(target) = remote_manifest.renames.get(old_rel) {
+        if remote_manifest.files.contains_key(target) {
+            return Some(target.clone());
+        }
+    }
+    // 2. Content SHA-256 match against a remote path absent from `local_base`
+    if !base_entry.sha256.is_empty() {
+        let mut candidates: Vec<&String> = remote_manifest
+            .files
+            .iter()
+            .filter(|(rem_rel, rem_entry)| {
+                *rem_rel != old_rel
+                    && !local_base.files.contains_key(*rem_rel)
+                    && rem_entry.sha256 == base_entry.sha256
+            })
+            .map(|(rem_rel, _)| rem_rel)
+            .collect();
+        if candidates.len() == 1 {
+            return Some(candidates[0].clone());
+        }
+        // Prefer same parent directory or same leaf filename if multiple identical files exist
+        if !candidates.is_empty() {
+            let old_leaf = old_rel.rsplit('/').next().unwrap_or(old_rel);
+            let old_parent = old_rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+            candidates.sort();
+            if let Some(same_parent) = candidates
+                .iter()
+                .find(|c| c.rsplit_once('/').map(|(p, _)| p).unwrap_or("") == old_parent)
+            {
+                return Some((*same_parent).clone());
+            }
+            if let Some(same_leaf) = candidates
+                .iter()
+                .find(|c| c.rsplit('/').next().unwrap_or(c.as_str()) == old_leaf)
+            {
+                return Some((*same_leaf).clone());
+            }
+            return Some(candidates[0].clone());
+        }
+    }
+    // 3. Sibling directory-rename inference (`old_dir/sub` -> `new_dir/sub`)
+    if let Some((old_dir, sub_name)) = old_rel.rsplit_once('/') {
+        let dir_prefix = format!("{old_dir}/");
+        for (other_old, other_base) in &local_base.files {
+            if other_old == old_rel || !other_old.starts_with(&dir_prefix) {
+                continue;
+            }
+            if remote_manifest.files.contains_key(other_old) {
+                continue;
+            }
+            let other_target = remote_manifest
+                .renames
+                .get(other_old)
+                .filter(|t| remote_manifest.files.contains_key(*t))
+                .cloned()
+                .or_else(|| {
+                    remote_manifest
+                        .files
+                        .iter()
+                        .find(|(rem_rel, rem_entry)| {
+                            !local_base.files.contains_key(*rem_rel)
+                                && !other_base.sha256.is_empty()
+                                && rem_entry.sha256 == other_base.sha256
+                        })
+                        .map(|(rem_rel, _)| rem_rel.clone())
+                });
+            if let Some(t) = other_target {
+                let other_tail = &other_old[dir_prefix.len()..];
+                if let Some(new_dir) = t.strip_suffix(&format!("/{other_tail}")) {
+                    let candidate = format!("{new_dir}/{sub_name}");
+                    if remote_manifest.files.contains_key(&candidate) {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+    // 4. #817 / #818 — Unique same-leaf cross-directory move fallback:
+    // if `old_rel` disappeared from remote and a single newly-added remote file
+    // (absent from `local_base`) shares the exact same leaf filename in a
+    // different folder, treat it as the move target even when content was also
+    // modified after moving or `renames` was pruned.
+    let old_leaf = old_rel.rsplit('/').next().unwrap_or(old_rel);
+    if !old_leaf.is_empty() && !is_sync_tree_meta(Path::new(old_rel)) {
+        let leaf_matches: Vec<&String> = remote_manifest
+            .files
+            .keys()
+            .filter(|rem_rel| {
+                *rem_rel != old_rel
+                    && !local_base.files.contains_key(*rem_rel)
+                    && rem_rel.rsplit('/').next().unwrap_or(rem_rel.as_str()) == old_leaf
+            })
+            .collect();
+        if leaf_matches.len() == 1 {
+            return Some(leaf_matches[0].clone());
+        }
+    }
+    None
+}
+
+/// #787 — If `old_rel` and `new_rel` share the same trailing filename (or relative
+/// subpath) under different parent directories, extract `(old_dir, new_dir)`.
+fn infer_dir_rename_pair(old_rel: &str, new_rel: &str) -> Option<(String, String)> {
+    let (old_dir, old_leaf) = old_rel.rsplit_once('/')?;
+    let (new_dir, new_leaf) = new_rel.rsplit_once('/')?;
+    if old_leaf != new_leaf || old_dir == new_dir {
+        return None;
+    }
+    // Walk up common trailing path segments so `a/b/c.md -> x/b/c.md` reports `a -> x`
+    let mut old_segs: Vec<&str> = old_dir.split('/').collect();
+    let mut new_segs: Vec<&str> = new_dir.split('/').collect();
+    while old_segs.len() > 1
+        && new_segs.len() > 1
+        && old_segs.last() == new_segs.last()
+    {
+        old_segs.pop();
+        new_segs.pop();
+    }
+    Some((old_segs.join("/"), new_segs.join("/")))
+}
+
+/// #786 / #787 — Record `old_rel -> new_rel` rename entries on push whenever a file
+/// tracked in `local_base` disappeared locally and a newly-added local file shares
+/// its `sha256` (or moved from a deleted folder into a new folder with matching leaf).
+fn record_push_renames(
+    local_base: Option<&SyncFolderManifest>,
+    new_files_map: &BTreeMap<String, SyncFileManifestEntry>,
+    existing_renames: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut out: BTreeMap<String, String> = existing_renames
+        .iter()
+        .filter(|(old_k, new_v)| {
+            !new_files_map.contains_key(*old_k) && new_files_map.contains_key(*new_v)
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    if let Some(base) = local_base {
+        let mut added_by_sha: HashMap<&str, Vec<&String>> = HashMap::new();
+        let mut all_added: Vec<&String> = Vec::new();
+        for (rel, entry) in new_files_map {
+            if !base.files.contains_key(rel) {
+                all_added.push(rel);
+                if !entry.sha256.is_empty() {
+                    added_by_sha.entry(entry.sha256.as_str()).or_default().push(rel);
+                }
+            }
+        }
+        // #817 / #818 — Disambiguate multiple moved/renamed files that share identical
+        // content (same SHA-256) by preferring exact same leaf filename, then same
+        // parent directory, and never mapping two different old paths to the same target.
+        let mut used_targets: HashSet<&String> = HashSet::new();
+        let mut unmatched_old: Vec<&String> = Vec::new();
+        for (old_rel, base_entry) in &base.files {
+            if new_files_map.contains_key(old_rel) {
+                continue;
+            }
+            let old_leaf = old_rel.rsplit('/').next().unwrap_or(old_rel.as_str());
+            let old_parent = old_rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+            let mut matched_target: Option<&String> = None;
+            if !base_entry.sha256.is_empty() {
+                if let Some(cands) = added_by_sha.get(base_entry.sha256.as_str()) {
+                    let mut avail: Vec<&String> = cands
+                        .iter()
+                        .copied()
+                        .filter(|c| !used_targets.contains(c))
+                        .collect();
+                    avail.sort();
+                    matched_target = avail
+                        .iter()
+                        .copied()
+                        .find(|c| c.rsplit('/').next().unwrap_or(c.as_str()) == old_leaf)
+                        .or_else(|| {
+                            avail
+                                .iter()
+                                .copied()
+                                .find(|c| c.rsplit_once('/').map(|(p, _)| p).unwrap_or("") == old_parent)
+                        })
+                        .or_else(|| avail.first().copied());
+                }
+            }
+            if let Some(target) = matched_target {
+                used_targets.insert(target);
+                out.insert(old_rel.clone(), target.clone());
+            } else {
+                unmatched_old.push(old_rel);
+            }
+        }
+        // Second pass (#817): if a file was moved across folders AND edited before push,
+        // match unique removed+added entries sharing the exact same leaf filename.
+        if !unmatched_old.is_empty() {
+            let mut old_by_leaf: HashMap<&str, Vec<&String>> = HashMap::new();
+            for old_rel in &unmatched_old {
+                let leaf = old_rel.rsplit('/').next().unwrap_or(old_rel.as_str());
+                if !leaf.is_empty() && !is_sync_tree_meta(Path::new(old_rel.as_str())) {
+                    old_by_leaf.entry(leaf).or_default().push(*old_rel);
+                }
+            }
+            let mut add_by_leaf: HashMap<&str, Vec<&String>> = HashMap::new();
+            for add_rel in &all_added {
+                if used_targets.contains(add_rel) {
+                    continue;
+                }
+                let leaf = add_rel.rsplit('/').next().unwrap_or(add_rel.as_str());
+                if !leaf.is_empty() && !is_sync_tree_meta(Path::new(add_rel.as_str())) {
+                    add_by_leaf.entry(leaf).or_default().push(*add_rel);
+                }
+            }
+            for (leaf, olds) in old_by_leaf {
+                if olds.len() == 1 {
+                    if let Some(adds) = add_by_leaf.get(leaf) {
+                        if adds.len() == 1 {
+                            out.insert(olds[0].clone(), adds[0].clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Keep manifest compact (cap at 200 most recent rename hints)
+    while out.len() > 200 {
+        if let Some(first_key) = out.keys().next().cloned() {
+            out.remove(&first_key);
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// #827 — True when a remote file encountered during directory listing is NOT
+/// present in `manifest.files`, yet is explicitly covered by a file tombstone
+/// or a deleted ancestor directory tombstone in `manifest`. Skipping these
+/// stale/orphan cloud objects prevents pull from resurrecting already-deleted
+/// files onto local disk without recording them in `local_base`.
+pub fn is_tombstoned_orphan_in_manifest(manifest: &SyncFolderManifest, local_rel: &str) -> bool {
+    let clean_rel = local_rel.replace('\\', "/");
+    let clean_rel = clean_rel.trim_matches('/');
+    if clean_rel.is_empty() || manifest.files.contains_key(clean_rel) {
+        return false;
+    }
+    if manifest.tombstones.contains_key(clean_rel) {
+        return true;
+    }
+    if !manifest.dir_tombstones.is_empty() {
+        let mut ancestors = std::collections::BTreeSet::new();
+        push_ancestor_dirs(clean_rel, &mut ancestors);
+        for anc in ancestors {
+            if manifest.dir_tombstones.contains_key(&anc) {
+                let is_active_dir = manifest
+                    .dirs
+                    .iter()
+                    .any(|d| d.replace('\\', "/").trim_matches('/') == anc)
+                    || manifest
+                        .files
+                        .keys()
+                        .any(|k| k.starts_with(&format!("{anc}/")));
+                if !is_active_dir {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// #786 / #787 / #827 — Reconcile local files that disappeared from `remote_manifest` during pull:
+/// - Unmodified locally (`local_sha == prev_entry.sha256`, or matching a
+///   `remote_manifest.tombstones` entry's `deleted_sha256`): snapshot + remove + prune empty dirs.
+/// - Modified locally AND renamed on remote (`find_remote_rename_target == Some(new_rel)`):
+///   snapshot + write a conflict copy linked to `new_rel` so `SyncConflictModal` opens for
+///   side-by-side merge, then remove the stale `old_rel` and empty parent dir -> ZERO dual-live
+///   ("多活") files or folders!
+/// - Modified locally AND genuinely deleted on remote (no rename target): preserve local file.
+/// Returns `(removed_count, rename_conflicts_count)`.
+pub fn reconcile_remotely_deleted_local_files(
     workspace: &Path,
     remote_manifest: &SyncFolderManifest,
     local_base: Option<&SyncFolderManifest>,
     max_versions: usize,
     channel: &str,
-) -> usize {
-    let Some(base) = local_base else {
-        return 0;
-    };
+) -> (usize, usize) {
     let mut removed = 0usize;
+    let mut rename_conflicts = 0usize;
     let mut candidate_dirs: Vec<PathBuf> = Vec::new();
-    for (local_rel, prev_entry) in &base.files {
-        if remote_manifest.files.contains_key(local_rel) {
+    let mut handled_rels: HashSet<String> = HashSet::new();
+    if let Some(base) = local_base {
+        for (local_rel, prev_entry) in &base.files {
+            if remote_manifest.files.contains_key(local_rel) {
+                continue;
+            }
+            handled_rels.insert(local_rel.clone());
+            let local_path = workspace.join(local_rel);
+            if !local_path.is_file() {
+                continue;
+            }
+            let Ok(existing_bytes) = std::fs::read(&local_path) else {
+                continue;
+            };
+            let local_sha = sha256_hex(&existing_bytes);
+            if local_sha == prev_entry.sha256 {
+                let _ = save_local_version_snapshot(
+                    workspace,
+                    local_rel,
+                    &existing_bytes,
+                    "远程已移走/删除，拉取清理前自动备份",
+                    max_versions,
+                );
+                if std::fs::remove_file(&local_path).is_ok() {
+                    removed += 1;
+                    append_sync_log(
+                        channel,
+                        "pull",
+                        &format!("远程已移走/删除，已清理本地旧文件: {local_rel}"),
+                    );
+                    if let Some(parent) = local_path.parent() {
+                        candidate_dirs.push(parent.to_path_buf());
+                    }
+                }
+            } else if let Some(new_rel) =
+                find_remote_rename_target(local_rel, prev_entry, remote_manifest, base)
+            {
+                let new_target = workspace.join(&new_rel);
+                if new_target.is_file() {
+                    let _ = save_local_version_snapshot(
+                        workspace,
+                        &new_rel,
+                        &existing_bytes,
+                        &format!("多端更名冲突备份 (本地原路径: {local_rel})"),
+                        max_versions,
+                    );
+                    let old_leaf = Path::new(local_rel)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(local_rel);
+                    let conflict_written = write_conflict_copy_file(
+                        workspace,
+                        &new_rel,
+                        &existing_bytes,
+                        &format!("原-{old_leaf}"),
+                    );
+                    let removed_old = std::fs::remove_file(&local_path).is_ok();
+                    if removed_old {
+                        removed += 1;
+                        if let Some(parent) = local_path.parent() {
+                            candidate_dirs.push(parent.to_path_buf());
+                        }
+                    }
+                    // #817 / #818 — Always count the conflict once the conflict copy is written
+                    // so SyncConflictModal opens reliably even if removing the old file hits a
+                    // transient Windows handle lock.
+                    if conflict_written.is_some() || removed_old {
+                        rename_conflicts += 1;
+                        append_sync_log(
+                            channel,
+                            "pull",
+                            &format!(
+                                "🔄 远程已将「{local_rel}」更名/移动为「{new_rel}」，已将本地修改转为「{new_rel}」的冲突副本并清理旧路径（避免多活）"
+                            ),
+                        );
+                    }
+                } else {
+                    append_sync_log(
+                        channel,
+                        "pull",
+                        &format!("远程已更名为 {new_rel} 但目标文件尚未就绪，暂保留本地修改文件: {local_rel}"),
+                    );
+                }
+            } else {
+                append_sync_log(
+                    channel,
+                    "pull",
+                    &format!("远程已删除但本地存在未同步修改，已保留本地文件: {local_rel}"),
+                );
+            }
+        }
+    }
+
+    // #827 — Also reconcile local residue covered by `remote_manifest.tombstones`
+    // even when those paths were missing from `local_base.files` (e.g. after
+    // multi-device renames, shard merges, or previously resurrected cloud orphans).
+    // Require exact SHA-256 match with `tomb.deleted_sha256` so genuinely new or
+    // locally modified files are never deleted.
+    for (local_rel, tomb) in &remote_manifest.tombstones {
+        if handled_rels.contains(local_rel)
+            || remote_manifest.files.contains_key(local_rel)
+            || tomb.deleted_sha256.is_empty()
+        {
             continue;
         }
-        let local_path = workspace.join(local_rel);
+        // #865 — If `local_base` already recorded this exact (or newer) tombstone,
+        // this device already processed that historical deletion; any file now at
+        // `local_rel` was recreated/renamed back onto this path locally after the
+        // last sync and MUST NOT be wiped out before push runs.
+        if local_base.is_some_and(|b| {
+            b.tombstones.get(local_rel).is_some_and(|bt| {
+                bt.deleted_at >= tomb.deleted_at && bt.deleted_sha256 == tomb.deleted_sha256
+            })
+        }) {
+            continue;
+        }
+        let Ok(local_path) = resolve_safe_workspace_rel(workspace, local_rel) else {
+            continue;
+        };
         if !local_path.is_file() {
             continue;
         }
         let Ok(existing_bytes) = std::fs::read(&local_path) else {
             continue;
         };
-        let local_sha = sha256_hex(&existing_bytes);
-        if local_sha == prev_entry.sha256 {
+        if sha256_hex(&existing_bytes) == tomb.deleted_sha256 {
             let _ = save_local_version_snapshot(
                 workspace,
                 local_rel,
@@ -604,12 +1698,6 @@ pub fn cleanup_remotely_deleted_local_files(
                     candidate_dirs.push(parent.to_path_buf());
                 }
             }
-        } else {
-            append_sync_log(
-                channel,
-                "pull",
-                &format!("远程已删除但本地存在未同步修改，已保留本地文件: {local_rel}"),
-            );
         }
     }
     // Prune now-empty ancestor directories strictly inside `workspace` (deepest first).
@@ -631,7 +1719,26 @@ pub fn cleanup_remotely_deleted_local_files(
             }
         }
     }
-    removed
+    (removed, rename_conflicts)
+}
+
+/// Backward-compatible wrapper returning only `removed_count`.
+#[allow(dead_code)]
+pub fn cleanup_remotely_deleted_local_files(
+    workspace: &Path,
+    remote_manifest: &SyncFolderManifest,
+    local_base: Option<&SyncFolderManifest>,
+    max_versions: usize,
+    channel: &str,
+) -> usize {
+    reconcile_remotely_deleted_local_files(
+        workspace,
+        remote_manifest,
+        local_base,
+        max_versions,
+        channel,
+    )
+    .0
 }
 
 /// #760 — Collect all ancestor directories of a slash-separated relative path,
@@ -653,30 +1760,74 @@ fn push_ancestor_dirs(rel: &str, out: &mut std::collections::BTreeSet<String>) {
     }
 }
 
-/// #760 — Compute merged workspace directory list for push, preserving directories
-/// created on other devices while propagating local directory deletions.
+/// #760 + #833 — Compute 3-way merged workspace directory list for push:
+/// - Preserves directories newly created on other devices (`in remote_dirs && !in local_base`).
+/// - Propagates local directory deletions (`in remote_dirs && !in local_dirs && in local_base`).
+/// - Prevents resurrecting directories already deleted on another device (`in local_dirs &&
+///   !in remote_dirs` when tracked in `local_base` against an existing remote manifest, or
+///   explicitly tombstoned in `remote_dir_tombstones` when `local_base` is absent), UNLESS
+///   `new_files_map` still contains a live file under that directory.
 /// Returns `(merged_dirs, locally_deleted_dirs_deepest_first)`.
 fn merge_synced_dirs_for_push(
     local_dirs: &[String],
     new_files_map: &BTreeMap<String, SyncFileManifestEntry>,
     remote_dirs: &[String],
-    local_base_dirs: Option<&[String]>,
+    remote_dir_tombstones: &BTreeMap<String, i64>,
+    remote_had_manifest: bool,
+    local_base: Option<&SyncFolderManifest>,
 ) -> (Vec<String>, Vec<String>) {
+    let mut remote_dir_set: HashSet<String> = HashSet::new();
+    for rem_dir in remote_dirs {
+        let clean = rem_dir.replace('\\', "/");
+        let clean = clean.trim_matches('/');
+        if !clean.is_empty() {
+            remote_dir_set.insert(clean.to_string());
+        }
+    }
+
+    let mut base_dir_set: HashSet<String> = HashSet::new();
+    if let Some(base) = local_base {
+        for bd in &base.dirs {
+            let clean = bd.replace('\\', "/");
+            let clean = clean.trim_matches('/');
+            if !clean.is_empty() {
+                base_dir_set.insert(clean.to_string());
+            }
+        }
+        let mut base_ancestors = std::collections::BTreeSet::new();
+        for rel in base.files.keys() {
+            push_ancestor_dirs(rel, &mut base_ancestors);
+        }
+        base_dir_set.extend(base_ancestors);
+    }
+
     let mut merged: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for d in local_dirs {
         let clean = d.replace('\\', "/");
         let clean = clean.trim_matches('/');
-        if !clean.is_empty() {
-            merged.insert(clean.to_string());
+        if clean.is_empty() {
+            continue;
         }
+        // #833 — Do NOT resurrect a directory that another device already deleted on the cloud
+        // while this device has not pulled yet. If `new_files_map` still contains a live file
+        // under `clean/`, `push_ancestor_dirs` below will automatically keep `clean` alive.
+        if !remote_dir_set.contains(clean) {
+            let deleted_remotely = if local_base.is_some() {
+                remote_had_manifest && base_dir_set.contains(clean)
+            } else {
+                remote_dir_tombstones.contains_key(clean)
+            };
+            if deleted_remotely {
+                continue;
+            }
+        }
+        merged.insert(clean.to_string());
+        push_ancestor_dirs(clean, &mut merged);
     }
     for rel in new_files_map.keys() {
         push_ancestor_dirs(rel, &mut merged);
     }
 
-    let base_dir_set: HashSet<&str> = local_base_dirs
-        .map(|v| v.iter().map(|s| s.as_str()).collect())
-        .unwrap_or_default();
     let mut locally_deleted: Vec<String> = Vec::new();
     for rem_dir in remote_dirs {
         let clean = rem_dir.replace('\\', "/");
@@ -688,6 +1839,7 @@ fn merge_synced_dirs_for_push(
             locally_deleted.push(clean.to_string());
         } else {
             merged.insert(clean.to_string());
+            push_ancestor_dirs(clean, &mut merged);
         }
     }
 
@@ -732,19 +1884,43 @@ pub fn sync_local_dirs_from_manifest(
         push_ancestor_dirs(rel, &mut remote_active_dirs);
     }
 
+    let pending_local_push = has_pending_local_push(workspace);
+    let mut base_known_dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    if let Some(base) = local_base {
+        for d in &base.dirs {
+            let clean = d.replace('\\', "/");
+            let clean = clean.trim_matches('/');
+            if !clean.is_empty() {
+                base_known_dirs.insert(clean.to_string());
+                push_ancestor_dirs(clean, &mut base_known_dirs);
+            }
+        }
+        for rel in base.files.keys() {
+            push_ancestor_dirs(rel, &mut base_known_dirs);
+        }
+    }
+
     // 1. Ensure all remote 1st-level & recursive subdirectories exist locally
     for dir_rel in &remote_active_dirs {
         let Ok(target) = resolve_safe_workspace_rel(workspace, dir_rel) else {
             continue;
         };
-        if !target.exists() && std::fs::create_dir_all(&target).is_ok() {
-            created += 1;
+        if !target.exists() {
+            // #865 — Do not resurrect a directory that was already known in `local_base`
+            // and just deleted/renamed locally while a push transaction is pending.
+            if pending_local_push && base_known_dirs.contains(dir_rel) {
+                continue;
+            }
+            if std::fs::create_dir_all(&target).is_ok() {
+                created += 1;
+            }
         }
     }
 
-    // 2. Remove now-empty directories that existed in `local_base` and were deleted remotely
+    // 2. Remove now-empty directories that existed in `local_base` or are explicitly
+    //    tombstoned in `remote_manifest.dir_tombstones` and no longer active remotely (#827).
+    let mut candidates: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     if let Some(base) = local_base {
-        let mut candidates: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for d in &base.dirs {
             let clean = d.replace('\\', "/");
             let clean = clean.trim_matches('/');
@@ -761,6 +1937,18 @@ pub fn sync_local_dirs_from_manifest(
                 }
             }
         }
+    }
+    for (d, rem_ts) in &remote_manifest.dir_tombstones {
+        if local_base.is_some_and(|b| b.dir_tombstones.get(d).is_some_and(|bt| *bt >= *rem_ts)) {
+            continue;
+        }
+        let clean = d.replace('\\', "/");
+        let clean = clean.trim_matches('/');
+        if !clean.is_empty() && !remote_active_dirs.contains(clean) {
+            candidates.insert(clean.to_string());
+        }
+    }
+    if !candidates.is_empty() {
         let mut sorted: Vec<String> = candidates.into_iter().collect();
         sorted.sort_by(|a, b| {
             b.matches('/')
@@ -826,6 +2014,20 @@ fn write_local_hash_cache(workspace: &Path, cache: &LocalHashCache) {
     }
     if let Ok(bytes) = serde_json::to_vec(cache) {
         let _ = std::fs::write(path, bytes);
+    }
+}
+
+/// #810 — Drop a single entry from `local-hash-cache.json` after resolving a
+/// conflict so the follow-up push always re-hashes the repaired working copy
+/// even on filesystems with coarse mtime granularity and identical byte size.
+fn invalidate_local_hash_cache_entry(workspace: &Path, rel: &str) {
+    let key = rel.trim().replace('\\', "/");
+    if key.is_empty() {
+        return;
+    }
+    let mut cache = read_local_hash_cache(workspace);
+    if cache.entries.remove(&key).is_some() {
+        write_local_hash_cache(workspace, &cache);
     }
 }
 
@@ -936,22 +2138,18 @@ fn get_or_create_workspace_client_id(workspace: &Path) -> String {
     id
 }
 
-/// #706 + #752 — Decide whether pushing a locally edited file would overwrite a
-/// genuine concurrent modification from another device.
+/// #706 + #752 + #792 — Decide whether pushing a locally created or edited file
+/// would overwrite a genuine concurrent creation/modification from another device.
+/// Completely independent of local wall-clock time (safe under clock skew).
 fn is_concurrent_remote_conflict(
     prev: &SyncFileManifestEntry,
     remote_rel: &str,
     encrypted: bool,
     base_sha: Option<&str>,
+    has_local_base: bool,
     this_client_id: &str,
 ) -> bool {
     if prev.remote_rel != remote_rel || prev.encrypted != encrypted {
-        return false;
-    }
-    let Some(base) = base_sha else {
-        return false;
-    };
-    if base == prev.sha256.as_str() {
         return false;
     }
     // Same workspace replica authored `prev` (e.g. rapid consecutive edits or
@@ -960,7 +2158,270 @@ fn is_concurrent_remote_conflict(
     if prev.client_id.as_deref() == Some(this_client_id) {
         return false;
     }
-    true
+    match base_sha {
+        Some(base) => base != prev.sha256.as_str(),
+        None => {
+            // #792 — Add/Add conflict: both devices independently created the same
+            // path with different content (`prev.sha256 != local_sha` is guaranteed
+            // by the caller). Block overwrite whenever this workspace already had a
+            // sync baseline lacking this file OR the remote manifest explicitly tags
+            // another device (`prev.client_id.is_some()`). Only permit an unguarded
+            // first push on legacy single-device upgrades (`!has_local_base &&
+            // prev.client_id.is_none()`).
+            has_local_base || prev.client_id.is_some()
+        }
+    }
+}
+
+/// #769 — Decide what to do on push when a file exists in the remote manifest
+/// but no longer exists in the local workspace (e.g. deleted locally or moved
+/// via a folder rename on this PC while another PC modified the file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MissingLocalDisposition {
+    /// Never present in our `local_base`: created by another device. Always preserve.
+    KeepRemoteNew,
+    /// Present in our `local_base`, AND modified on the cloud by another device
+    /// since our last sync (delete/rename vs modify conflict). Never delete or drop
+    /// from the remote manifest; preserve it and alert the user to pull & merge.
+    PreserveRemoteModified,
+    /// Present in our `local_base` and unchanged on the cloud (or last updated by
+    /// this same workspace): safe to propagate our local deletion/rename.
+    SafeDelete,
+}
+
+fn classify_missing_local_on_push(
+    local_base: Option<&SyncFolderManifest>,
+    rem_rel_key: &str,
+    rem_entry: &SyncFileManifestEntry,
+    this_client_id: &str,
+) -> MissingLocalDisposition {
+    let Some(base_entry) = local_base.and_then(|b| b.files.get(rem_rel_key)) else {
+        return MissingLocalDisposition::KeepRemoteNew;
+    };
+    let remote_changed = if !rem_entry.sha256.is_empty() && !base_entry.sha256.is_empty() {
+        rem_entry.sha256 != base_entry.sha256
+    } else {
+        rem_entry.updated_at > base_entry.updated_at || rem_entry.size != base_entry.size
+    };
+    if remote_changed && rem_entry.client_id.as_deref() != Some(this_client_id) {
+        return MissingLocalDisposition::PreserveRemoteModified;
+    }
+    MissingLocalDisposition::SafeDelete
+}
+
+/// #769 + #777 — Merge entries that exist in the remote manifest but are absent locally:
+/// preserve newly created remote files (`KeepRemoteNew`) and protect files that
+/// another device modified since our `local_base` (`PreserveRemoteModified`,
+/// recording non-metadata files in `conflict_blocked` so the user is prompted to
+/// pull & merge). Returns the count of newly created remote files (`KeepRemoteNew`)
+/// so the caller can report `remote_updates_available` (#777).
+fn merge_missing_remote_entries_for_push(
+    remote_files: &BTreeMap<String, SyncFileManifestEntry>,
+    new_files_map: &mut BTreeMap<String, SyncFileManifestEntry>,
+    local_base: Option<&SyncFolderManifest>,
+    this_client_id: &str,
+    conflict_blocked: &mut Vec<String>,
+    channel: &str,
+) -> usize {
+    let mut remote_new_count = 0usize;
+    for (rem_rel_key, rem_entry) in remote_files {
+        if new_files_map.contains_key(rem_rel_key) {
+            continue;
+        }
+        match classify_missing_local_on_push(local_base, rem_rel_key, rem_entry, this_client_id) {
+            MissingLocalDisposition::KeepRemoteNew => {
+                new_files_map.insert(rem_rel_key.clone(), rem_entry.clone());
+                remote_new_count += 1;
+            }
+            MissingLocalDisposition::PreserveRemoteModified => {
+                new_files_map.insert(rem_rel_key.clone(), rem_entry.clone());
+                if is_sync_tree_meta(Path::new(rem_rel_key)) {
+                    remote_new_count += 1;
+                } else if !conflict_blocked.contains(rem_rel_key) {
+                    conflict_blocked.push(rem_rel_key.clone());
+                }
+                append_sync_log(
+                    channel,
+                    "push",
+                    &format!(
+                        "🛡️ 远端存在其他设备的新修改，已阻止因本地删除/重命名而移除云端文件: {rem_rel_key}"
+                    ),
+                );
+            }
+            MissingLocalDisposition::SafeDelete => {}
+        }
+    }
+    remote_new_count
+}
+
+/// #775 — Decide what to do on push when a local file is ABSENT from the cloud
+/// manifest (`manifest.files.get(&rel)` is `None`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AbsentFromRemoteDisposition {
+    /// Truly new local file (never in `local_base`, or cloud manifest didn't exist yet).
+    UploadNew,
+    /// Previously synced (`base_sha` matches local file) and deleted/moved on another
+    /// device -> skip uploading so we never resurrect it; let follow-up pull clean up.
+    SkipRemotelyRemoved,
+    /// Previously synced, modified locally (`local_sha != base_sha`), and deleted/moved
+    /// on another device -> block upload and prompt user to pull & reconcile.
+    ConflictRemotelyRemoved,
+}
+
+fn classify_absent_from_remote_on_push(
+    remote_had_manifest: bool,
+    rel: &str,
+    local_sha: &str,
+    base_sha: Option<&str>,
+) -> AbsentFromRemoteDisposition {
+    if !remote_had_manifest {
+        return AbsentFromRemoteDisposition::UploadNew;
+    }
+    let Some(base) = base_sha else {
+        return AbsentFromRemoteDisposition::UploadNew;
+    };
+    if is_sync_tree_meta(Path::new(rel)) {
+        return AbsentFromRemoteDisposition::UploadNew;
+    }
+    if base == local_sha {
+        AbsentFromRemoteDisposition::SkipRemotelyRemoved
+    } else {
+        AbsentFromRemoteDisposition::ConflictRemotelyRemoved
+    }
+}
+
+/// #776 — Collect direct child names per directory from a set of slash-separated
+/// relative file paths and directory paths so `merge_tree_order_json` can prune
+/// entries that no longer exist on disk or in the cloud manifest.
+fn collect_live_children_by_dir(
+    files: impl IntoIterator<Item = String>,
+    dirs: impl IntoIterator<Item = String>,
+) -> BTreeMap<String, HashSet<String>> {
+    let mut by_dir: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+    let mut register = |rel: &str| {
+        let clean = rel.replace('\\', "/");
+        let clean = clean.trim_matches('/');
+        if clean.is_empty() {
+            return;
+        }
+        let first_seg = clean.split('/').next().unwrap_or("");
+        if first_seg == ".solomd" || first_seg == SYNC_META_DIR || should_skip_dir(first_seg) {
+            return;
+        }
+        let mut cur = clean;
+        loop {
+            match cur.rsplit_once('/') {
+                Some((parent, name)) => {
+                    if !name.is_empty() {
+                        by_dir
+                            .entry(parent.to_string())
+                            .or_default()
+                            .insert(name.to_string());
+                    }
+                    cur = parent;
+                }
+                None => {
+                    by_dir
+                        .entry(String::new())
+                        .or_default()
+                        .insert(cur.to_string());
+                    break;
+                }
+            }
+        }
+    };
+    for f in files {
+        register(&f);
+    }
+    for d in dirs {
+        register(&d);
+    }
+    by_dir
+}
+
+/// #776 — Structurally merge two `.solomd/order.json` payloads without conflict:
+/// preserves `primary` (typically cloud/remote) ordering per directory, appends
+/// any newly created entries from `secondary` (local) not already listed, deduplicates,
+/// and optionally filters out stale entries absent from `live_children_by_dir`.
+pub fn merge_tree_order_json(
+    local_bytes: &[u8],
+    remote_bytes: &[u8],
+    live_children_by_dir: Option<&BTreeMap<String, HashSet<String>>>,
+) -> Option<Vec<u8>> {
+    let local_map: BTreeMap<String, Vec<String>> = serde_json::from_slice(local_bytes).ok()?;
+    let remote_map: BTreeMap<String, Vec<String>> = serde_json::from_slice(remote_bytes).ok()?;
+
+    let mut all_dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for k in remote_map.keys() {
+        all_dirs.insert(k.clone());
+    }
+    for k in local_map.keys() {
+        all_dirs.insert(k.clone());
+    }
+
+    let mut merged: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for dir_key in all_dirs {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut items: Vec<String> = Vec::new();
+        let live_set = live_children_by_dir.and_then(|m| m.get(&dir_key));
+        let keep_item = |name: &str| -> bool {
+            match live_set {
+                Some(set) => set.contains(name),
+                None => live_children_by_dir.is_none(),
+            }
+        };
+        if let Some(r_items) = remote_map.get(&dir_key) {
+            for item in r_items {
+                if !item.is_empty() && keep_item(item) && seen.insert(item.clone()) {
+                    items.push(item.clone());
+                }
+            }
+        }
+        if let Some(l_items) = local_map.get(&dir_key) {
+            for item in l_items {
+                if !item.is_empty() && keep_item(item) && seen.insert(item.clone()) {
+                    items.push(item.clone());
+                }
+            }
+        }
+        if !items.is_empty() {
+            merged.insert(dir_key, items);
+        }
+    }
+
+    serde_json::to_vec_pretty(&merged).ok()
+}
+
+/// #776 — On pull, if `.solomd/order.json` already exists locally with different
+/// content, structurally merge local + remote entries against the union of local
+/// disk files/dirs and remote manifest files/dirs so neither device loses newly
+/// created notes from the tree order.
+fn resolve_pull_tree_order_bytes(
+    workspace: &Path,
+    local_rel: &str,
+    local_target: &Path,
+    remote_plain: Vec<u8>,
+    remote_manifest: &SyncFolderManifest,
+) -> Vec<u8> {
+    if local_rel != ".solomd/order.json" || !local_target.is_file() {
+        return remote_plain;
+    }
+    let Ok(existing_bytes) = std::fs::read(local_target) else {
+        return remote_plain;
+    };
+    if existing_bytes == remote_plain {
+        return remote_plain;
+    }
+    let mut local_files_vec = Vec::new();
+    collect_local_files(workspace, workspace, &mut local_files_vec);
+    let mut local_dirs_vec = Vec::new();
+    collect_local_dirs(workspace, workspace, &mut local_dirs_vec);
+    let mut all_files: Vec<String> = local_files_vec.into_iter().map(|(r, _)| r).collect();
+    all_files.extend(remote_manifest.files.keys().cloned());
+    let mut all_dirs = local_dirs_vec;
+    all_dirs.extend(remote_manifest.dirs.iter().cloned());
+    let live = collect_live_children_by_dir(all_files, all_dirs);
+    merge_tree_order_json(&existing_bytes, &remote_plain, Some(&live)).unwrap_or(remote_plain)
 }
 
 /// #700 + #752 — Write `.solomd-sync/manifest.json` after a push WITHOUT poisoning
@@ -991,6 +2452,16 @@ fn write_local_base_manifest_after_push(
         }
         let local_path = workspace.join(local_rel);
         if !local_path.is_file() {
+            // #807 — CRITICAL: If the user deleted `local_rel` on disk WHILE this push was
+            // still in flight, `local_rel` is still present in `remote_manifest.files` AND
+            // was already tracked in `local_base`. Dropping it from `local_base` here would
+            // trick the very next push into thinking `local_rel` is a brand-new file created
+            // on another device (`KeepRemoteNew`), skipping remote deletion and resurrecting
+            // the deleted file on post-push auto-pull! Keep `prev` so the next push classifies
+            // it as `SafeDelete` and propagates the deletion cleanly.
+            if let Some(prev) = local_base.and_then(|b| b.files.get(local_rel)) {
+                files.insert(local_rel.clone(), prev.clone());
+            }
             continue;
         }
         let local_matches_remote = match compute_file_sha256_cached(local_rel, &local_path, &mut hash_cache) {
@@ -1008,28 +2479,522 @@ fn write_local_base_manifest_after_push(
             files.insert(local_rel.clone(), prev.clone());
         }
     }
+    // #808 — CRITICAL: If a file was tracked in `local_base`, is absent from `remote_manifest`
+    // (because another device renamed or deleted it on the cloud), AND still exists on local
+    // disk (it was skipped as `SkipRemotelyRemoved` or blocked as `ConflictRemotelyRemoved`,
+    // NOT deleted locally and propagated as `SafeDelete`), preserve its `local_base` entry
+    // until a subsequent Pull reconciles it! Dropping it here wiped the base record before
+    // Pull ran, causing Pull to miss the rename conflict (leaving dual-live copies with no
+    // SyncConflictModal) and causing the next Push to re-upload the old filename.
+    if let Some(base) = local_base {
+        for (old_rel, prev_entry) in &base.files {
+            if !files.contains_key(old_rel) && workspace.join(old_rel).is_file() {
+                files.insert(old_rel.clone(), prev_entry.clone());
+            }
+        }
+    }
     if cache_dirty {
         write_local_hash_cache(workspace, &hash_cache);
     }
     updated.files = files;
-    // #760 — Keep only directories that actually exist locally so unpulled empty dirs
-    // created on another device aren't mistakenly treated as locally deleted on next push.
-    updated.dirs = remote_manifest
+    // #760 + #807 + #808 — Keep directories that exist locally OR were already tracked in
+    // `local_base` (deleted locally while this push was in flight), AND preserve remotely
+    // removed/renamed directories still on local disk so subsequent Pull can prune them.
+    let mut next_dirs: Vec<String> = remote_manifest
         .dirs
         .iter()
-        .filter(|d| workspace.join(d).is_dir())
+        .filter(|d| {
+            workspace.join(d).is_dir()
+                || local_base.is_some_and(|b| b.dirs.iter().any(|bd| bd == *d))
+        })
         .cloned()
         .collect();
+    if let Some(base) = local_base {
+        for old_dir in &base.dirs {
+            if !next_dirs.iter().any(|d| d == old_dir) && workspace.join(old_dir).is_dir() {
+                next_dirs.push(old_dir.clone());
+            }
+        }
+    }
+    updated.dirs = next_dirs;
     write_local_base_manifest(workspace, &updated);
+    clear_pending_local_push(workspace);
 }
 
-/// #706 — Format a clear error message when concurrent multi-device edits are
-/// detected during push, preventing this device from overwriting another device's
-/// newer cloud version before pulling.
+/// #782 — Pre-flight cloud manifest check before running Repair Upload:
+/// returns any non-metadata files added or modified on the cloud by another device
+/// since `local_base`. If non-empty, repair upload MUST abort and ask the user to
+/// pull first so we never risk mid-upload conflicts or overwriting newer cloud edits.
+pub fn detect_unpulled_remote_updates(
+    remote_manifest: Option<&SyncFolderManifest>,
+    local_base: Option<&SyncFolderManifest>,
+    this_client_id: &str,
+) -> RemoteUpdateCheck {
+    let mut check = RemoteUpdateCheck::default();
+    let Some(remote) = remote_manifest else {
+        return check;
+    };
+    let Some(base) = local_base else {
+        return check;
+    };
+    for (rel, rem_entry) in &remote.files {
+        if is_sync_tree_meta(Path::new(rel)) || is_conflict_copy_rel(rel) {
+            continue;
+        }
+        if rem_entry.client_id.as_deref() == Some(this_client_id) {
+            continue;
+        }
+        match base.files.get(rel) {
+            None => check.added_paths.push(rel.clone()),
+            Some(base_entry) => {
+                let changed = if !rem_entry.sha256.is_empty() && !base_entry.sha256.is_empty() {
+                    rem_entry.sha256 != base_entry.sha256
+                } else {
+                    rem_entry.updated_at > base_entry.updated_at || rem_entry.size != base_entry.size
+                };
+                if changed {
+                    check.updated_paths.push(rel.clone());
+                }
+            }
+        }
+    }
+    check
+}
+
+/// #782 / #831 — Format a clear error message when Repair Upload is aborted by
+/// newer cloud updates, listing every affected file (no `.take(5)` truncation).
+pub fn format_repair_upload_blocked_error(check: &RemoteUpdateCheck) -> String {
+    let mut all: Vec<&str> = Vec::with_capacity(check.total());
+    for p in &check.updated_paths {
+        all.push(p.as_str());
+    }
+    for p in &check.added_paths {
+        all.push(p.as_str());
+    }
+    let suffix = if all.len() > 1 {
+        format!("，共 {} 个文件", all.len())
+    } else {
+        String::new()
+    };
+    format!(
+        "检测到云端存在其他设备的较新更新（{}{suffix}），为避免冲突与覆盖风险，修复性上传已终止。请先执行「从网盘下载」同步最新内容后再执行修复性上传。",
+        all.join("、")
+    )
+}
+
+/// #786 / #787 — Pre-rename cloud freshness check for a single file or directory.
+/// Detects whether another device updated/added files under `rel_path` OR already
+/// renamed/removed `rel_path` on the cloud relative to `local_base`.
+pub fn check_remote_updates_under_path(
+    remote_manifest: &SyncFolderManifest,
+    local_base: &SyncFolderManifest,
+    rel_path: &str,
+    is_dir: bool,
+    this_client_id: &str,
+) -> RemotePathFreshnessResult {
+    let clean = rel_path.replace('\\', "/");
+    let clean = clean.trim_matches('/');
+    let mut res = RemotePathFreshnessResult::default();
+    if clean.is_empty() {
+        return res;
+    }
+
+    if !is_dir {
+        if let Some(rem_entry) = remote_manifest.files.get(clean) {
+            if rem_entry.client_id.as_deref() != Some(this_client_id) {
+                match local_base.files.get(clean) {
+                    Some(base_entry) if rem_entry.sha256 != base_entry.sha256 => {
+                        res.has_remote_updates = true;
+                        res.updated_files.push(clean.to_string());
+                    }
+                    None => {
+                        res.has_remote_updates = true;
+                        res.added_files.push(clean.to_string());
+                    }
+                    _ => {}
+                }
+            }
+        } else if let Some(base_entry) = local_base.files.get(clean) {
+            res.remote_removed_or_renamed = true;
+            res.remote_renamed_to =
+                find_remote_rename_target(clean, base_entry, remote_manifest, local_base);
+        }
+    } else {
+        let prefix = format!("{clean}/");
+        for (rem_rel, rem_entry) in &remote_manifest.files {
+            if !rem_rel.starts_with(&prefix) || is_sync_tree_meta(Path::new(rem_rel)) {
+                continue;
+            }
+            if rem_entry.client_id.as_deref() == Some(this_client_id) {
+                continue;
+            }
+            match local_base.files.get(rem_rel) {
+                None => {
+                    res.has_remote_updates = true;
+                    res.added_files.push(rem_rel.clone());
+                }
+                Some(base_entry) if rem_entry.sha256 != base_entry.sha256 => {
+                    res.has_remote_updates = true;
+                    res.updated_files.push(rem_rel.clone());
+                }
+                _ => {}
+            }
+        }
+        // #821 — Only treat the directory itself as remotely removed/renamed when
+        // the directory no longer has ANY live files or dir entry on the cloud,
+        // ignoring tombstones authored by `this_client_id`. Otherwise a stale
+        // single-file removal under a still-live directory falsely blocks renaming!
+        let remote_dir_still_live = remote_manifest
+            .dirs
+            .iter()
+            .any(|d| d == clean || d.starts_with(&prefix))
+            || remote_manifest
+                .files
+                .keys()
+                .any(|r| r.starts_with(&prefix) && !is_sync_tree_meta(Path::new(r)));
+        if !remote_dir_still_live {
+            for (old_rel, base_entry) in &local_base.files {
+                if !old_rel.starts_with(&prefix)
+                    || is_sync_tree_meta(Path::new(old_rel))
+                    || remote_manifest.files.contains_key(old_rel)
+                {
+                    continue;
+                }
+                if remote_manifest
+                    .tombstones
+                    .get(old_rel)
+                    .and_then(|t| t.client_id.as_deref())
+                    == Some(this_client_id)
+                {
+                    continue;
+                }
+                res.remote_removed_or_renamed = true;
+                if res.remote_renamed_to.is_none() {
+                    if let Some(target) =
+                        find_remote_rename_target(old_rel, base_entry, remote_manifest, local_base)
+                    {
+                        if let Some((_, new_dir)) = infer_dir_rename_pair(old_rel, &target) {
+                            res.remote_renamed_to = Some(new_dir);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if res.has_remote_updates {
+        let mut changed: Vec<&str> = res
+            .updated_files
+            .iter()
+            .chain(res.added_files.iter())
+            .map(|s| s.as_str())
+            .collect();
+        changed.sort();
+        let suffix = if changed.len() > 1 {
+            format!("，共 {} 个文件", changed.len())
+        } else {
+            String::new()
+        };
+        res.message = if is_dir {
+            format!(
+                "云端本目录「{clean}」下已有其他设备的文件更新（{}{suffix}），无法直接改名！请先执行「同步下载」后再重新改名。",
+                changed.join("、")
+            )
+        } else {
+            format!(
+                "云端文件「{clean}」已有其他设备的较新更新，无法直接改名！请先执行「同步下载」后再重新改名。"
+            )
+        };
+    } else if res.remote_removed_or_renamed {
+        if let Some(ref target) = res.remote_renamed_to {
+            res.message = if is_dir {
+                format!(
+                    "云端目录「{clean}」已被其他设备更名为「{target}」，无法直接改名！请先执行「同步下载」同步最新目录结构。"
+                )
+            } else {
+                format!(
+                    "云端文件「{clean}」已被其他设备更名为「{target}」，无法直接改名！请先执行「同步下载」同步最新文件名。"
+                )
+            };
+        } else {
+            res.message = format!(
+                "云端「{clean}」已被其他设备移除或移动，无法直接改名！请先执行「同步下载」同步最新状态。"
+            );
+        }
+    }
+
+    res
+}
+
+/// #786 / #787 — When a device renamed a file or folder offline (or outside the UI)
+/// and now pushes while `protected_remote_rels` have unpulled remote updates on the
+/// cloud, identify which newly-added local paths correspond to the renamed old paths
+/// so we DO NOT upload them (avoiding dual-live files/folders on the cloud!).
+/// Returns `new_local_rel -> old_protected_remote_rel`.
+pub fn find_local_renamed_paths_for_protected_remote(
+    protected_remote_rels: &[String],
+    local_base: Option<&SyncFolderManifest>,
+    local_new_sha_by_rel: &HashMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut blocked_new_to_old: BTreeMap<String, String> = BTreeMap::new();
+    let Some(base) = local_base else {
+        return blocked_new_to_old;
+    };
+    if protected_remote_rels.is_empty() || local_new_sha_by_rel.is_empty() {
+        return blocked_new_to_old;
+    }
+
+    // 1. Direct content-hash match (`local_sha(new_rel) == base_sha(old_rel)`)
+    let mut protected_dirs: HashSet<&str> = HashSet::new();
+    for old_rel in protected_remote_rels {
+        if let Some((old_dir, _)) = old_rel.rsplit_once('/') {
+            protected_dirs.insert(old_dir);
+        }
+        let Some(base_entry) = base.files.get(old_rel) else {
+            continue;
+        };
+        for (new_rel, new_sha) in local_new_sha_by_rel {
+            if !base_entry.sha256.is_empty() && new_sha == &base_entry.sha256 {
+                blocked_new_to_old
+                    .entry(new_rel.clone())
+                    .or_insert_with(|| old_rel.clone());
+            }
+        }
+    }
+
+    // 2. Directory-level match: if ANY file under a protected dir moved to `new_dir`,
+    // block ALL files in `new_dir` that came from `old_dir` (even if also edited locally!)
+    let mut dir_moves: Vec<(String, String)> = Vec::new();
+    for (new_rel, old_rel) in &blocked_new_to_old {
+        if let Some((old_dir, new_dir)) = infer_dir_rename_pair(old_rel, new_rel) {
+            dir_moves.push((old_dir, new_dir));
+        }
+    }
+    // Also detect dir moves from untouched sibling files inside the same protected directory
+    for (old_rel, base_entry) in &base.files {
+        let Some((old_dir, _)) = old_rel.rsplit_once('/') else {
+            continue;
+        };
+        if !protected_dirs.contains(old_dir) || base_entry.sha256.is_empty() {
+            continue;
+        }
+        for (new_rel, new_sha) in local_new_sha_by_rel {
+            if new_sha == &base_entry.sha256 {
+                if let Some((od, nd)) = infer_dir_rename_pair(old_rel, new_rel) {
+                    dir_moves.push((od, nd));
+                }
+            }
+        }
+    }
+    for (old_dir, new_dir) in dir_moves {
+        let new_prefix = format!("{new_dir}/");
+        for new_rel in local_new_sha_by_rel.keys() {
+            if let Some(tail) = new_rel.strip_prefix(&new_prefix) {
+                let candidate_old = format!("{old_dir}/{tail}");
+                if base.files.contains_key(&candidate_old) {
+                    blocked_new_to_old
+                        .entry(new_rel.clone())
+                        .or_insert(candidate_old);
+                }
+            }
+        }
+    }
+
+    blocked_new_to_old
+}
+
+/// #786 / #787 — Classify push conflicts into rich rename-conflict records (file rename,
+/// directory rename, remote file updated under local rename, remote dir updated under local rename).
+pub fn analyze_push_rename_conflicts(
+    conflict_blocked: &[String],
+    remote_manifest: &SyncFolderManifest,
+    local_base: Option<&SyncFolderManifest>,
+    local_renamed_blocked: &BTreeMap<String, String>,
+) -> Vec<RenameConflictInfo> {
+    let mut infos: Vec<RenameConflictInfo> = Vec::new();
+    let mut seen: HashSet<(String, String, String, String)> = HashSet::new();
+
+    // Case A: Remote renamed a file or directory while local edited the old path
+    if let Some(base) = local_base {
+        for rel in conflict_blocked {
+            if remote_manifest.files.contains_key(rel) {
+                continue;
+            }
+            let Some(base_entry) = base.files.get(rel) else {
+                continue;
+            };
+            if let Some(new_rel) =
+                find_remote_rename_target(rel, base_entry, remote_manifest, base)
+            {
+                if let Some((old_dir, new_dir)) = infer_dir_rename_pair(rel, &new_rel) {
+                    // #843 — Deduplicate per `(kind, old_dir, new_dir, affected_file)` so
+                    // when multiple files inside the renamed directory were edited locally,
+                    // EVERY affected file is classified as `dir_rename` instead of letting
+                    // the 2nd..Nth files fall through to a misleading "云端版本较新" row.
+                    let key = (
+                        "dir_rename".to_string(),
+                        old_dir.clone(),
+                        new_dir.clone(),
+                        rel.clone(),
+                    );
+                    if seen.insert(key) {
+                        infos.push(RenameConflictInfo {
+                            kind: "dir_rename".to_string(),
+                            old_path: old_dir,
+                            new_path: new_dir,
+                            affected_file: rel.clone(),
+                        });
+                    }
+                } else {
+                    let key = (
+                        "file_rename".to_string(),
+                        rel.clone(),
+                        new_rel.clone(),
+                        rel.clone(),
+                    );
+                    if seen.insert(key) {
+                        infos.push(RenameConflictInfo {
+                            kind: "file_rename".to_string(),
+                            old_path: rel.clone(),
+                            new_path: new_rel,
+                            affected_file: rel.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Case B: Local renamed a file or directory while remote updated the old path
+    for (new_rel, old_rel) in local_renamed_blocked {
+        if let Some((old_dir, new_dir)) = infer_dir_rename_pair(old_rel, new_rel) {
+            let key = (
+                "remote_dir_updated".to_string(),
+                old_dir.clone(),
+                new_dir.clone(),
+                old_rel.clone(),
+            );
+            if seen.insert(key) {
+                infos.push(RenameConflictInfo {
+                    kind: "remote_dir_updated".to_string(),
+                    old_path: old_dir,
+                    new_path: new_dir,
+                    affected_file: old_rel.clone(),
+                });
+            }
+        } else {
+            let key = (
+                "remote_file_updated".to_string(),
+                old_rel.clone(),
+                new_rel.clone(),
+                old_rel.clone(),
+            );
+            if seen.insert(key) {
+                infos.push(RenameConflictInfo {
+                    kind: "remote_file_updated".to_string(),
+                    old_path: old_rel.clone(),
+                    new_path: new_rel.clone(),
+                    affected_file: old_rel.clone(),
+                });
+            }
+        }
+    }
+
+    // Case C (#792 / #797): Both devices independently created the same filename (add/add conflict)
+    for rel in conflict_blocked {
+        if remote_manifest.files.contains_key(rel)
+            && local_base.is_none_or(|b| !b.files.contains_key(rel))
+        {
+            let key = (
+                "same_name_create".to_string(),
+                rel.clone(),
+                rel.clone(),
+                rel.clone(),
+            );
+            if seen.insert(key) {
+                infos.push(RenameConflictInfo {
+                    kind: "same_name_create".to_string(),
+                    old_path: rel.clone(),
+                    new_path: rel.clone(),
+                    affected_file: rel.clone(),
+                });
+            }
+        }
+    }
+
+    infos
+}
+
+/// #706 + #786 + #787 + #797 — Format a clear error message when concurrent multi-device edits,
+/// same-name file creation conflicts, or file/directory rename conflicts are detected during push.
+fn format_push_conflict_error_detailed(
+    conflict_blocked: &[String],
+    rename_conflicts: &[RenameConflictInfo],
+    uploaded: usize,
+) -> String {
+    let uploaded_note = if uploaded > 0 {
+        format!("（其余 {uploaded} 个无冲突文件已正常上传）")
+    } else {
+        String::new()
+    };
+    if !rename_conflicts.is_empty() {
+        // #831 — Include EVERY rename/same-name conflict and any additional
+        // blocked files (no `.take(4)` truncation) so the scrollable table in
+        // SyncConflictGuardModal displays the complete list.
+        let mut lines: Vec<String> = Vec::new();
+        let mut covered: HashSet<String> = HashSet::new();
+        for rc in rename_conflicts {
+            covered.insert(rc.old_path.clone());
+            covered.insert(rc.new_path.clone());
+            if !rc.affected_file.is_empty() {
+                covered.insert(rc.affected_file.clone());
+            }
+            match rc.kind.as_str() {
+                "file_rename" => lines.push(format!(
+                    "• 冲突类型：文件名修改｜原文件名：{} → 云端新文件名：{}",
+                    rc.old_path, rc.new_path
+                )),
+                "dir_rename" => lines.push(format!(
+                    "• 冲突类型：目录更名｜原目录：{} → 云端新目录：{}（涉及本地修改：{}）",
+                    rc.old_path, rc.new_path, rc.affected_file
+                )),
+                "remote_file_updated" => lines.push(format!(
+                    "• 冲突类型：文件改名与云端更新冲突｜云端原文件「{}」已有更新，已阻止上传本地改名后的「{}」",
+                    rc.old_path, rc.new_path
+                )),
+                "remote_dir_updated" => lines.push(format!(
+                    "• 冲突类型：目录改名与云端更新冲突｜云端本目录「{}」下已有文件更新（{}），已阻止上传本地改名后的目录「{}」",
+                    rc.old_path, rc.affected_file, rc.new_path
+                )),
+                "same_name_create" => lines.push(format!(
+                    "• 冲突类型：同名文件冲突｜云端已存在其他设备新建的「{}」，已阻止覆盖",
+                    rc.old_path
+                )),
+                _ => {}
+            }
+        }
+        for blocked in conflict_blocked {
+            if !covered.contains(blocked) {
+                lines.push(format!(
+                    "• 冲突类型：云端版本较新｜云端「{}」已有其他设备的较新更新，已阻止覆盖",
+                    blocked
+                ));
+            }
+        }
+        return format!(
+            "检测到多端并发修改，已阻止覆盖或产生双份重复文件：\n{}\n请先执行「从网盘下载」合并冲突后再上传{uploaded_note}",
+            lines.join("\n")
+        );
+    }
+    format_push_conflict_error(conflict_blocked, uploaded)
+}
+
+/// #706 / #831 — Format a clear error message when concurrent multi-device edits are
+/// detected during push, listing EVERY conflicting file (no `.take(5)` truncation)
+/// so the conflict guard table shows the full list with vertical scrolling.
 fn format_push_conflict_error(conflict_blocked: &[String], uploaded: usize) -> String {
-    let preview: Vec<&str> = conflict_blocked.iter().take(5).map(|s| s.as_str()).collect();
-    let suffix = if conflict_blocked.len() > 5 {
-        format!(" 等共 {} 个文件", conflict_blocked.len())
+    let suffix = if conflict_blocked.len() > 1 {
+        format!("，共 {} 个文件", conflict_blocked.len())
     } else {
         String::new()
     };
@@ -1040,7 +3005,7 @@ fn format_push_conflict_error(conflict_blocked: &[String], uploaded: usize) -> S
     };
     format!(
         "检测到多端并发修改，已阻止覆盖云端较新版本：{}{suffix}。请先执行「从网盘下载」合并冲突后再上传{uploaded_note}",
-        preview.join("、")
+        conflict_blocked.join("、")
     )
 }
 
@@ -1935,6 +3900,7 @@ pub async fn sync_resolve_conflict(
                 super::watcher::mark_self_write(&base_path.to_string_lossy());
                 std::fs::write(&base_path, &conflict_bytes)
                     .map_err(|e| format!("写入工作副本失败: {e}"))?;
+                invalidate_local_hash_cache_entry(ws, base_rel.trim());
                 std::fs::remove_file(&conflict_path)
                     .map_err(|e| format!("删除冲突副本失败: {e}"))?;
                 append_sync_log(
@@ -1963,6 +3929,7 @@ pub async fn sync_resolve_conflict(
                 super::watcher::mark_self_write(&base_path.to_string_lossy());
                 std::fs::write(&base_path, merged.as_bytes())
                     .map_err(|e| format!("写入合并结果失败: {e}"))?;
+                invalidate_local_hash_cache_entry(ws, base_rel.trim());
                 std::fs::remove_file(&conflict_path)
                     .map_err(|e| format!("删除冲突副本失败: {e}"))?;
                 append_sync_log(
@@ -2413,7 +4380,11 @@ fn should_sync_file(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    if name.starts_with('.') || name == "Thumbs.db" || name == ".DS_Store" {
+    if name.starts_with('.')
+        || name == "Thumbs.db"
+        || name == ".DS_Store"
+        || name.contains(" (冲突副本 ")
+    {
         return false;
     }
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -2482,6 +4453,181 @@ fn collect_local_dirs(root: &Path, dir: &Path, out: &mut Vec<String>) {
             collect_local_dirs(root, &path, out);
         }
     }
+}
+
+/// Case-insensitive natural string comparator ("2" before "10"), matching
+/// `Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })` in `tree-sort.ts`.
+fn natural_cmp_name(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ai = a.chars().peekable();
+    let mut bi = b.chars().peekable();
+    loop {
+        match (ai.peek().copied(), bi.peek().copied()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(ac), Some(bc)) if ac.is_ascii_digit() && bc.is_ascii_digit() => {
+                let mut an = String::new();
+                while let Some(&c) = ai.peek() {
+                    if c.is_ascii_digit() {
+                        an.push(c);
+                        ai.next();
+                    } else {
+                        break;
+                    }
+                }
+                let mut bn = String::new();
+                while let Some(&c) = bi.peek() {
+                    if c.is_ascii_digit() {
+                        bn.push(c);
+                        bi.next();
+                    } else {
+                        break;
+                    }
+                }
+                let at = an.trim_start_matches('0');
+                let bt = bn.trim_start_matches('0');
+                let ord = at.len().cmp(&bt.len()).then_with(|| at.cmp(bt)).then_with(|| an.len().cmp(&bn.len()));
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(ac), Some(bc)) => {
+                ai.next();
+                bi.next();
+                let ord = ac.to_lowercase().cmp(bc.to_lowercase());
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+/// #765 — When the workspace uses `manual` tree ordering (either `.solomd/sort.json`
+/// specifies `"mode": "manual"` or `.solomd/order.json` exists), snapshot the exact
+/// visible order of EVERY folder recursively (root `""`, 1st-level, 2nd-level, and
+/// all nested subdirectories + their files) into `.solomd/order.json` before push.
+///
+/// Why: `FileTree.vue` only wrote `.solomd/order.json` for folders the user manually
+/// dragged, leaving 2nd-level+ subfolders unrecorded so `byManual` fell back to OS
+/// `created` timestamps — which get scrambled when Computer B downloads files in
+/// cloud listing order. Only rewrites `.solomd/order.json` when the snapshot differs.
+pub fn snapshot_workspace_tree_order_for_push(workspace: &Path) -> bool {
+    let solomd_dir = workspace.join(".solomd");
+    let order_path = solomd_dir.join("order.json");
+    let sort_path = solomd_dir.join("sort.json");
+
+    let sort_mode: Option<String> = std::fs::read_to_string(&sort_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("mode").and_then(|m| m.as_str()).map(|s| s.to_string()));
+
+    let order_exists = order_path.is_file();
+    let is_manual = match sort_mode.as_deref() {
+        Some("manual") => true,
+        Some(_) => false,
+        None => order_exists,
+    };
+    if !is_manual {
+        return false;
+    }
+
+    let existing_raw = std::fs::read_to_string(&order_path).ok();
+    let mut existing: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if let Some(ref raw) = existing_raw {
+        if let Ok(parsed) = serde_json::from_str::<BTreeMap<String, Vec<String>>>(raw) {
+            for (k, v) in parsed {
+                let norm = k.replace('\\', "/").trim_matches('/').to_string();
+                existing.insert(norm, v);
+            }
+        }
+    }
+
+    let mut folder_paths: Vec<(String, PathBuf)> = vec![(String::new(), workspace.to_path_buf())];
+    let mut subdirs = Vec::new();
+    collect_local_dirs(workspace, workspace, &mut subdirs);
+    subdirs.sort();
+    for rel in subdirs {
+        folder_paths.push((rel.clone(), workspace.join(&rel)));
+    }
+
+    let mut next_order: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (rel_key, abs_dir) in folder_paths {
+        let Ok(rd) = std::fs::read_dir(&abs_dir) else {
+            continue;
+        };
+        let mut dirs: Vec<(String, Option<i128>)> = Vec::new();
+        let mut files: Vec<(String, Option<i128>)> = Vec::new();
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || name == "Thumbs.db" || name == ".DS_Store" {
+                continue;
+            }
+            let is_dir = path.is_dir();
+            if is_dir && (should_skip_dir(name) || name == "_assets" || name.ends_with(".assets")) {
+                continue;
+            }
+            let created_ns = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.created().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as i128);
+            if is_dir {
+                dirs.push((name.to_string(), created_ns));
+            } else {
+                files.push((name.to_string(), created_ns));
+            }
+        }
+        if dirs.is_empty() && files.is_empty() {
+            continue;
+        }
+        let rank: HashMap<&str, usize> = existing
+            .get(&rel_key)
+            .map(|list| list.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect())
+            .unwrap_or_default();
+        let sort_group = |group: &mut Vec<(String, Option<i128>)>| {
+            group.sort_by(|(na, ta), (nb, tb)| {
+                match (rank.get(na.as_str()), rank.get(nb.as_str())) {
+                    (Some(ra), Some(rb)) => ra.cmp(rb),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => match (ta, tb) {
+                        (Some(a), Some(b)) => a.cmp(b).then_with(|| natural_cmp_name(na, nb)),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => natural_cmp_name(na, nb),
+                    },
+                }
+            });
+        };
+        sort_group(&mut dirs);
+        sort_group(&mut files);
+        let mut combined: Vec<String> = Vec::with_capacity(dirs.len() + files.len());
+        combined.extend(dirs.into_iter().map(|(n, _)| n));
+        combined.extend(files.into_iter().map(|(n, _)| n));
+        next_order.insert(rel_key, combined);
+    }
+
+    let mut wrote = false;
+    if next_order != existing {
+        let _ = std::fs::create_dir_all(&solomd_dir);
+        if let Ok(mut json) = serde_json::to_string_pretty(&next_order) {
+            json.push('\n');
+            if std::fs::write(&order_path, json).is_ok() {
+                wrote = true;
+            }
+        }
+    }
+    if sort_mode.is_none() && !next_order.is_empty() {
+        let _ = std::fs::create_dir_all(&solomd_dir);
+        let _ = std::fs::write(&sort_path, "{\n  \"mode\": \"manual\"\n}\n");
+        wrote = true;
+    }
+    wrote
 }
 
 /// #760 — Check whether a remote relative file path (e.g. `.solomd/order.json.enc`
@@ -2662,6 +4808,257 @@ pub async fn webdav_test_connection(
     Err(format!("WebDAV server returned HTTP {status}"))
 }
 
+/// #757 (v5.5) + #839 + #845 — Record file tombstones for entries removed by `SafeDelete`
+/// during push (present in `remote_files`, absent in `new_files_map`) and clear stale
+/// tombstones for paths that are genuinely live in `new_files_map`.
+fn record_safe_delete_tombstones(
+    remote_files: &BTreeMap<String, SyncFileManifestEntry>,
+    new_files_map: &BTreeMap<String, SyncFileManifestEntry>,
+    tombstones: &mut BTreeMap<String, ManifestTombstone>,
+    this_client_id: &str,
+) {
+    tombstones.retain(|rel, _| !new_files_map.contains_key(rel));
+    let now = now_unix_secs();
+    for (rel, rem_entry) in remote_files {
+        if !new_files_map.contains_key(rel) {
+            let prev_tomb_rev = tombstones.get(rel).map(|t| t.deleted_rev).unwrap_or(0);
+            tombstones.insert(
+                rel.clone(),
+                ManifestTombstone {
+                    deleted_at: now,
+                    deleted_sha256: rem_entry.sha256.clone(),
+                    deleted_rev: rem_entry.rev.max(prev_tomb_rev) + 1,
+                    client_id: Some(this_client_id.to_string()),
+                },
+            );
+        }
+    }
+}
+
+/// #757 (v5.5) + #833 — Record directory tombstones for directories intentionally deleted locally,
+/// clear stale tombstones only for directories that are genuinely live in `merged_dirs`, and
+/// preserve tombstones for directories already deleted on other devices.
+fn reconcile_dir_tombstones_for_push(
+    dir_tombstones: &mut BTreeMap<String, i64>,
+    merged_dirs: &[String],
+    deleted_dirs: &[String],
+) {
+    let live: HashSet<&str> = merged_dirs.iter().map(|s| s.as_str()).collect();
+    dir_tombstones.retain(|d, _| !live.contains(d.as_str()));
+    let now = now_unix_secs();
+    for d in deleted_dirs {
+        dir_tombstones.insert(d.clone(), now);
+    }
+}
+
+/// #757 (v5.5) — Fetch and merge `manifest.json` + all `manifest_<client_id>.json` shards
+/// on WebDAV via `PROPFIND .solomd-sync/ Depth: 1`, and opportunistically delete stale
+/// shards (`>5` total and `>30` days old).
+async fn webdav_fetch_merged_manifest(
+    client: &reqwest::Client,
+    url: &str,
+    target_remote: &str,
+    username: &str,
+    password: &str,
+    own_client_id: &str,
+    direction: &str,
+) -> Option<SyncFolderManifest> {
+    let mut loaded: Vec<SyncFolderManifest> = Vec::new();
+    let mut discovered_names: Vec<String> = Vec::new();
+
+    if let Ok(propfind) = Method::from_bytes(b"PROPFIND") {
+        let meta_url = format!("{}/", build_target_url(url, target_remote, SYNC_META_DIR).trim_end_matches('/'));
+        if let Ok(resp) = client
+            .request(propfind, &meta_url)
+            .header("Depth", "1")
+            .basic_auth(username, Some(password))
+            .send()
+            .await
+        {
+            let st = resp.status().as_u16();
+            if (200..300).contains(&st) || st == 207 {
+                let xml = resp.text().await.unwrap_or_default();
+                for (idx, (href, is_col)) in parse_propfind_xml(&xml).into_iter().enumerate() {
+                    if idx == 0 || is_col {
+                        continue;
+                    }
+                    let decoded = percent_decode(&href);
+                    let leaf = decoded.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+                    if leaf == "manifest.json" || is_shard_manifest_name(leaf) {
+                        if !discovered_names.iter().any(|n| n == leaf) {
+                            discovered_names.push(leaf.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if discovered_names.is_empty() {
+        discovered_names.push("manifest.json".to_string());
+    }
+
+    let mut shard_ages: Vec<(String, i64)> = Vec::new();
+    for fname in &discovered_names {
+        let rel = format!("{SYNC_META_DIR}/{fname}");
+        let file_url = build_target_url(url, target_remote, &rel);
+        if let Ok(r) = client
+            .get(&file_url)
+            .basic_auth(username, Some(password))
+            .send()
+            .await
+        {
+            if r.status().is_success() {
+                let b = r.bytes().await.unwrap_or_default();
+                if let Ok(m) = serde_json::from_slice::<SyncFolderManifest>(&b) {
+                    if is_shard_manifest_name(fname) {
+                        shard_ages.push((fname.clone(), m.updated_at));
+                    }
+                    loaded.push(m);
+                }
+            }
+        }
+    }
+
+    let own_shard = shard_manifest_filename(own_client_id);
+    if shard_ages.len() > SHARD_MANIFEST_MAX_KEEP {
+        let stale = select_stale_shard_manifests(
+            &shard_ages,
+            &own_shard,
+            now_unix_secs(),
+            SHARD_MANIFEST_MAX_KEEP,
+            SHARD_MANIFEST_STALE_SECS,
+        );
+        for fname in &stale {
+            let del_url = build_target_url(url, target_remote, &format!("{SYNC_META_DIR}/{fname}"));
+            let _ = client
+                .delete(&del_url)
+                .basic_auth(username, Some(password))
+                .send()
+                .await;
+        }
+        if !stale.is_empty() {
+            append_sync_log(
+                "webdav",
+                direction,
+                &format!("🧹 已清理 {} 个超过 30 天的过期分片清单", stale.len()),
+            );
+        }
+    }
+
+    if loaded.is_empty() {
+        None
+    } else if loaded.len() == 1 {
+        loaded.into_iter().next()
+    } else {
+        let report = merge_sharded_manifests_detailed(&loaded);
+        append_sync_log(
+            "webdav",
+            direction,
+            &format!(
+                "🔀 已合并 {} 份 WebDAV 同步清单（共 {} 文件，并发分叉 {} 处）",
+                report.shard_count,
+                report.manifest.files.len(),
+                report.concurrent_forks.len(),
+            ),
+        );
+        Some(report.manifest)
+    }
+}
+
+/// #757 (v5.5) — Dual-write this device's isolated shard (`manifest_<client_id>.json`)
+/// plus the backward-compatible merged `manifest.json` on WebDAV.
+async fn webdav_put_sharded_manifest(
+    client: &reqwest::Client,
+    url: &str,
+    target_remote: &str,
+    username: &str,
+    password: &str,
+    manifest: &SyncFolderManifest,
+    client_id: &str,
+) {
+    if let Ok(m_bytes) = serde_json::to_vec_pretty(manifest) {
+        let shard_url = build_target_url(url, target_remote, &shard_manifest_rel(client_id));
+        let _ = client
+            .put(&shard_url)
+            .basic_auth(username, Some(password))
+            .body(m_bytes.clone())
+            .send()
+            .await;
+        let main_url = build_target_url(url, target_remote, SYNC_MANIFEST_REL);
+        let _ = client
+            .put(&main_url)
+            .basic_auth(username, Some(password))
+            .body(m_bytes)
+            .send()
+            .await;
+    }
+}
+
+/// #782 — List all live file relative paths currently present on WebDAV via Depth:1 PROPFIND BFS.
+async fn webdav_list_live_remote_rels(
+    client: &reqwest::Client,
+    url: &str,
+    target_remote: &str,
+    username: &str,
+    password: &str,
+) -> Result<HashSet<String>, String> {
+    let propfind = Method::from_bytes(b"PROPFIND").map_err(|e| e.to_string())?;
+    let mut queue: Vec<String> = vec![String::new()];
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut live: HashSet<String> = HashSet::new();
+    while let Some(rel_dir) = queue.pop() {
+        if !visited.insert(rel_dir.clone()) {
+            continue;
+        }
+        let dir_url = build_target_url(url, target_remote, &rel_dir);
+        let resp = client
+            .request(propfind.clone(), &dir_url)
+            .header("Depth", "1")
+            .basic_auth(username, Some(password))
+            .send()
+            .await
+            .map_err(|e| format!("WebDAV 修复校验 PROPFIND 失败: {e}"))?;
+        let status = resp.status().as_u16();
+        if status == 404 {
+            continue;
+        }
+        if status == 401 || status == 403 {
+            return Err(format!("WebDAV 认证失败 (HTTP {status})"));
+        }
+        if !(200..300).contains(&status) && status != 207 {
+            return Err(format!("WebDAV 修复校验返回 HTTP {status}"));
+        }
+        let xml = resp.text().await.unwrap_or_default();
+        for (idx, (href, is_collection)) in parse_propfind_xml(&xml).into_iter().enumerate() {
+            if idx == 0 {
+                continue;
+            }
+            let decoded = percent_decode(&href);
+            let trimmed_href = decoded.trim_end_matches('/');
+            let Some(leaf) = trimmed_href.rsplit('/').next() else {
+                continue;
+            };
+            if leaf.is_empty() || leaf == VAULT_MANIFEST_NAME || leaf == SYNC_META_DIR {
+                continue;
+            }
+            let child_rel = if rel_dir.is_empty() {
+                leaf.to_string()
+            } else {
+                format!("{rel_dir}/{leaf}")
+            };
+            if is_collection {
+                if !should_skip_dir(leaf) && visited.len() < 300 {
+                    queue.push(child_rel);
+                }
+            } else {
+                live.insert(child_rel);
+            }
+        }
+    }
+    Ok(live)
+}
+
 #[tauri::command]
 pub async fn webdav_push_workspace(
     app: tauri::AppHandle,
@@ -2675,11 +5072,55 @@ pub async fn webdav_push_workspace(
     auto_workspace_subdir: Option<bool>,
     categorize_files: Option<bool>,
     max_versions: Option<usize>,
+    repair_missing: Option<bool>,
+    trigger_reason: Option<String>,
 ) -> Result<WebdavSyncResult, String> {
     set_sync_app_handle(&app);
+    if let Ok(ws) = validate_workspace_dir(&workspace, "") {
+        mark_pending_local_push(&ws, trigger_reason.as_deref());
+    }
+    let ws_copy = workspace.clone();
+    let res = webdav_push_workspace_inner(
+        workspace,
+        url,
+        username,
+        password,
+        remote_path,
+        encrypted,
+        passphrase,
+        auto_workspace_subdir,
+        categorize_files,
+        max_versions,
+        repair_missing,
+        trigger_reason,
+    )
+    .await;
+    if res.is_ok() {
+        if let Ok(ws) = validate_workspace_dir(&ws_copy, "") {
+            clear_pending_local_push(&ws);
+        }
+    }
+    finalize_sync_command_result("webdav", "push", res)
+}
+
+async fn webdav_push_workspace_inner(
+    workspace: String,
+    url: String,
+    username: String,
+    password: String,
+    remote_path: String,
+    encrypted: Option<bool>,
+    passphrase: Option<String>,
+    auto_workspace_subdir: Option<bool>,
+    categorize_files: Option<bool>,
+    max_versions: Option<usize>,
+    repair_missing: Option<bool>,
+    trigger_reason: Option<String>,
+) -> Result<WebdavSyncResult, String> {
     let ws_path = validate_workspace_dir(&workspace, "Open a workspace folder before syncing")?;
     let ws_lock = workspace_sync_mutex(&ws_path);
     let _sync_guard = ws_lock.lock().await;
+    log_sync_trigger_reason("webdav", "push", trigger_reason.as_deref());
     if url.trim().is_empty() {
         return Err("Configure WebDAV server URL in Settings › Sync first".into());
     }
@@ -2689,9 +5130,11 @@ pub async fn webdav_push_workspace(
     let auto_sub = auto_workspace_subdir.unwrap_or(true);
     let cat_files = categorize_files.unwrap_or(false);
     let max_v = max_versions.unwrap_or(DEFAULT_MAX_VERSIONS);
+    let repair_mode = repair_missing.unwrap_or(false);
 
     let target_remote = resolve_remote_workspace_dir("webdav", &remote_path, &ws_path, auto_sub);
 
+    snapshot_workspace_tree_order_for_push(&ws_path);
     let mut files = Vec::new();
     collect_local_files(&ws_path, &ws_path, &mut files);
     let total_files = files.len();
@@ -2753,41 +5196,118 @@ pub async fn webdav_push_workspace(
         None
     };
 
-    // Fetch remote `.solomd-sync/manifest.json` if present for incremental SHA-256 skipping & 3-way conflict check
-    let sync_manifest_url = build_target_url(&url, &target_remote, SYNC_MANIFEST_REL);
-    let mut folder_manifest: SyncFolderManifest = match client
-        .get(&sync_manifest_url)
-        .basic_auth(username.trim(), Some(password.as_str()))
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => {
-            let b = r.bytes().await.unwrap_or_default();
-            serde_json::from_slice(&b).unwrap_or_default()
-        }
-        _ => SyncFolderManifest {
-            version: 1,
-            workspace_name: workspace_folder_name(&ws_path),
-            updated_at: now_unix_secs(),
-            encrypted: use_encryption,
-            vault_crypto: None,
-            files: BTreeMap::new(),
-            dirs: Vec::new(),
-        },
-    };
-
     let local_base = read_local_base_manifest(&ws_path);
     let this_client_id = get_or_create_workspace_client_id(&ws_path);
+
+    // #757 (v5.5) — Fetch & merge `.solomd-sync/manifest.json` + all `manifest_<id>.json` shards
+    let merged_remote = webdav_fetch_merged_manifest(
+        &client,
+        &url,
+        &target_remote,
+        username.trim(),
+        password.as_str(),
+        &this_client_id,
+        "push",
+    )
+    .await;
+    let remote_had_manifest = merged_remote.is_some();
+    let mut folder_manifest: SyncFolderManifest = merged_remote.unwrap_or_else(|| SyncFolderManifest {
+        version: 2,
+        workspace_name: workspace_folder_name(&ws_path),
+        updated_at: now_unix_secs(),
+        encrypted: use_encryption,
+        vault_crypto: None,
+        files: BTreeMap::new(),
+        dirs: Vec::new(),
+        renames: BTreeMap::new(),
+        tombstones: BTreeMap::new(),
+        dir_tombstones: BTreeMap::new(),
+        writer_client_id: None,
+    });
+
+    // #782 — Repair Upload pre-flight check: verify remote manifest has NO unpulled updates
+    // from other devices first, then collect the actual live file inventory on WebDAV.
+    let live_remote_rels: Option<HashSet<String>> = if repair_mode {
+        if remote_had_manifest {
+            let check = detect_unpulled_remote_updates(
+                Some(&folder_manifest),
+                local_base.as_ref(),
+                &this_client_id,
+            );
+            if !check.is_empty() {
+                let err = format_repair_upload_blocked_error(&check);
+                emit_sync_progress("webdav", "push", 100, 100, &err);
+                return Err(err);
+            }
+        }
+        emit_sync_progress(
+            "webdav",
+            "push",
+            5,
+            100,
+            "🔧 修复性上传：正在扫描 WebDAV 云端实际文件清单以识别缺失文件…",
+        );
+        Some(
+            webdav_list_live_remote_rels(
+                &client,
+                &url,
+                &target_remote,
+                username.trim(),
+                password.as_str(),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
+    // #786 / #787 — Pre-detect offline local renames whose old path has unpulled remote updates
+    let mut local_entries: Vec<(String, PathBuf, Vec<u8>, String)> = Vec::with_capacity(files.len());
+    let mut local_rel_set: HashSet<String> = HashSet::with_capacity(files.len());
+    let mut local_new_sha_by_rel: HashMap<String, String> = HashMap::new();
+    for (rel, full_path) in files {
+        let plain_bytes = std::fs::read(&full_path)
+            .map_err(|e| format!("Failed to read {rel}: {e}"))?;
+        let sha = sha256_hex(&plain_bytes);
+        local_rel_set.insert(rel.clone());
+        if !folder_manifest.files.contains_key(&rel) {
+            local_new_sha_by_rel.insert(rel.clone(), sha.clone());
+        }
+        local_entries.push((rel, full_path, plain_bytes, sha));
+    }
+    let protected_remote_rels: Vec<String> = folder_manifest
+        .files
+        .iter()
+        .filter(|(rem_rel_key, rem_entry)| {
+            !local_rel_set.contains(*rem_rel_key)
+                && !is_sync_tree_meta(Path::new(rem_rel_key))
+                && matches!(
+                    classify_missing_local_on_push(
+                        local_base.as_ref(),
+                        rem_rel_key,
+                        rem_entry,
+                        &this_client_id,
+                    ),
+                    MissingLocalDisposition::PreserveRemoteModified
+                )
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    let local_renamed_blocked = find_local_renamed_paths_for_protected_remote(
+        &protected_remote_rels,
+        local_base.as_ref(),
+        &local_new_sha_by_rel,
+    );
+
     let mut uploaded = 0usize;
+    let mut repaired = 0usize;
     let mut skipped = 0usize;
+    let mut remote_updates_available = 0usize;
     let mut conflict_blocked: Vec<String> = Vec::new();
     let mut uploaded_rels: HashSet<String> = HashSet::new();
     let mut new_files_map = BTreeMap::new();
 
-    for (idx, (rel, full_path)) in files.into_iter().enumerate() {
-        let plain_bytes = std::fs::read(&full_path)
-            .map_err(|e| format!("Failed to read {rel}: {e}"))?;
-        let sha = sha256_hex(&plain_bytes);
+    for (idx, (rel, _full_path, plain_bytes, sha)) in local_entries.into_iter().enumerate() {
         let cat_rel = map_categorized_rel_path(&rel, cat_files);
         let remote_rel = if use_encryption {
             format!("{cat_rel}.enc")
@@ -2795,13 +5315,37 @@ pub async fn webdav_push_workspace(
             cat_rel.clone()
         };
 
+        if let Some(old_rel) = local_renamed_blocked.get(&rel) {
+            skipped += 1;
+            if !conflict_blocked.contains(old_rel) {
+                conflict_blocked.push(old_rel.clone());
+            }
+            append_sync_log(
+                "webdav",
+                "push",
+                &format!("🛡️ 云端原文件「{old_rel}」已有更新，已阻止上传本地改名后的「{rel}」"),
+            );
+            continue;
+        }
+
         let base_sha = local_base
             .as_ref()
             .and_then(|m| m.files.get(&rel))
             .map(|e| e.sha256.as_str());
+        let missing_on_cloud_repair = live_remote_rels
+            .as_ref()
+            .map(|live| !live.contains(&remote_rel))
+            .unwrap_or(false);
 
         let mut stale_remote_rel: Option<String> = None;
-        if let Some(prev) = folder_manifest.files.get(&rel) {
+        if missing_on_cloud_repair {
+            repaired += 1;
+            append_sync_log(
+                "webdav",
+                "push",
+                &format!("🔧 修复性上传：检测到云端缺失文件，正在补齐上传: {rel}"),
+            );
+        } else if let Some(prev) = folder_manifest.files.get(&rel) {
             if prev.sha256 == sha && prev.remote_rel == remote_rel && prev.encrypted == use_encryption {
                 new_files_map.insert(rel.clone(), prev.clone());
                 skipped += 1;
@@ -2818,6 +5362,7 @@ pub async fn webdav_push_workspace(
                 // Local file was NOT modified on this device since last sync, while another device updated WebDAV
                 new_files_map.insert(rel.clone(), prev.clone());
                 skipped += 1;
+                remote_updates_available += 1;
                 emit_sync_progress(
                     "webdav",
                     "push",
@@ -2827,10 +5372,15 @@ pub async fn webdav_push_workspace(
                 );
                 continue;
             }
-            if is_concurrent_remote_conflict(prev, &remote_rel, use_encryption, base_sha, &this_client_id) {
+            if is_concurrent_remote_conflict(prev, &remote_rel, use_encryption, base_sha, local_base.is_some(), &this_client_id) {
                 new_files_map.insert(rel.clone(), prev.clone());
                 skipped += 1;
-                conflict_blocked.push(rel.clone());
+                if is_sync_tree_meta(Path::new(&rel)) {
+                    // #776 — Never block push on `.solomd/order.json` / `sort.json`; merge cleanly on follow-up pull.
+                    remote_updates_available += 1;
+                } else {
+                    conflict_blocked.push(rel.clone());
+                }
                 continue;
             }
             if prev.remote_rel != remote_rel {
@@ -2838,7 +5388,26 @@ pub async fn webdav_push_workspace(
             }
             let _ = save_local_version_snapshot(&ws_path, &rel, &plain_bytes, "WebDAV 同步快照", max_v);
         } else {
-            let _ = save_local_version_snapshot(&ws_path, &rel, &plain_bytes, "首次 WebDAV 同步快照", max_v);
+            match classify_absent_from_remote_on_push(remote_had_manifest, &rel, &sha, base_sha) {
+                AbsentFromRemoteDisposition::SkipRemotelyRemoved => {
+                    skipped += 1;
+                    remote_updates_available += 1;
+                    continue;
+                }
+                AbsentFromRemoteDisposition::ConflictRemotelyRemoved => {
+                    skipped += 1;
+                    conflict_blocked.push(rel.clone());
+                    append_sync_log(
+                        "webdav",
+                        "push",
+                        &format!("🛡️ 云端已由其他设备删除或移动，已阻止重新上传本地修改: {rel}"),
+                    );
+                    continue;
+                }
+                AbsentFromRemoteDisposition::UploadNew => {
+                    let _ = save_local_version_snapshot(&ws_path, &rel, &plain_bytes, "首次 WebDAV 同步快照", max_v);
+                }
+            }
         }
 
         emit_sync_progress(
@@ -2893,6 +5462,12 @@ pub async fn webdav_push_workspace(
                 .send()
                 .await;
         }
+        let (next_rev, prev_sha256) = next_entry_revision(
+            folder_manifest.files.get(&rel),
+            local_base.as_ref().and_then(|b| b.files.get(&rel)),
+            folder_manifest.tombstones.get(&rel),
+            local_base.as_ref().and_then(|b| b.tombstones.get(&rel)),
+        );
         new_files_map.insert(
             rel.clone(),
             SyncFileManifestEntry {
@@ -2903,6 +5478,8 @@ pub async fn webdav_push_workspace(
                 updated_at: now_unix_secs(),
                 encrypted: use_encryption,
                 client_id: Some(this_client_id.clone()),
+                rev: next_rev,
+                prev_sha256,
             },
         );
         uploaded_rels.insert(rel.clone());
@@ -2916,33 +5493,57 @@ pub async fn webdav_push_workspace(
         );
     }
 
-    for (rem_rel_key, rem_entry) in &folder_manifest.files {
-        if !new_files_map.contains_key(rem_rel_key) {
-            let was_deleted_locally = local_base
-                .as_ref()
-                .map(|b| b.files.contains_key(rem_rel_key))
-                .unwrap_or(false);
-            if !was_deleted_locally {
-                new_files_map.insert(rem_rel_key.clone(), rem_entry.clone());
-            }
-        }
-    }
+    remote_updates_available += merge_missing_remote_entries_for_push(
+        &folder_manifest.files,
+        &mut new_files_map,
+        local_base.as_ref(),
+        &this_client_id,
+        &mut conflict_blocked,
+        "webdav",
+    );
+    record_safe_delete_tombstones(
+        &folder_manifest.files,
+        &new_files_map,
+        &mut folder_manifest.tombstones,
+        &this_client_id,
+    );
 
     let mut local_dirs = Vec::new();
     collect_local_dirs(&ws_path, &ws_path, &mut local_dirs);
-    let (merged_dirs, _deleted_dirs) = merge_synced_dirs_for_push(
+    let (merged_dirs, deleted_dirs) = merge_synced_dirs_for_push(
         &local_dirs,
         &new_files_map,
         &folder_manifest.dirs,
-        local_base.as_ref().map(|b| b.dirs.as_slice()),
+        &folder_manifest.dir_tombstones,
+        remote_had_manifest,
+        local_base.as_ref(),
+    );
+    reconcile_dir_tombstones_for_push(&mut folder_manifest.dir_tombstones, &merged_dirs, &deleted_dirs);
+    // #839 / #845 — Drop stale file tombstones for any path that is live in `new_files_map`.
+    folder_manifest
+        .tombstones
+        .retain(|rel, _| !new_files_map.contains_key(rel));
+
+    let rename_conflicts = analyze_push_rename_conflicts(
+        &conflict_blocked,
+        &folder_manifest,
+        local_base.as_ref(),
+        &local_renamed_blocked,
+    );
+    let next_renames = record_push_renames(
+        local_base.as_ref(),
+        &new_files_map,
+        &folder_manifest.renames,
     );
 
-    folder_manifest.version = 1;
+    folder_manifest.version = 2;
     folder_manifest.workspace_name = workspace_folder_name(&ws_path);
     folder_manifest.updated_at = now_unix_secs();
     folder_manifest.encrypted = use_encryption;
     folder_manifest.files = new_files_map;
     folder_manifest.dirs = merged_dirs;
+    folder_manifest.renames = next_renames;
+    folder_manifest.writer_client_id = Some(this_client_id.clone());
 
     write_local_base_manifest_after_push(&ws_path, &folder_manifest, local_base.as_ref(), &uploaded_rels);
     if ensure_remote_dir(
@@ -2957,23 +5558,28 @@ pub async fn webdav_push_workspace(
     .await
     .is_ok()
     {
-        if let Ok(m_bytes) = serde_json::to_vec_pretty(&folder_manifest) {
-            let _ = client
-                .put(&sync_manifest_url)
-                .basic_auth(username.trim(), Some(password.as_str()))
-                .body(m_bytes)
-                .send()
-                .await;
-        }
+        webdav_put_sharded_manifest(
+            &client,
+            &url,
+            &target_remote,
+            username.trim(),
+            password.as_str(),
+            &folder_manifest,
+            &this_client_id,
+        )
+        .await;
     }
 
     if !conflict_blocked.is_empty() {
-        let err_msg = format_push_conflict_error(&conflict_blocked, uploaded);
+        let err_msg =
+            format_push_conflict_error_detailed(&conflict_blocked, &rename_conflicts, uploaded);
         emit_sync_progress("webdav", "push", 100, 100, &err_msg);
         return Err(err_msg);
     }
 
-    let msg = if use_encryption {
+    let msg = if repair_mode {
+        format!("WebDAV 修复性上传完成：补齐云端缺失文件 {repaired} 个，共上传 {uploaded} 个文件，跳过已一致 {skipped} 个（{target_remote}）")
+    } else if use_encryption {
         format!("已端到端加密上传 {uploaded} 个文件到 WebDAV ({target_remote}，跳过未改动 {skipped} 个)")
     } else {
         format!("已增量同步 {uploaded} 个文件到 WebDAV ({target_remote}，跳过未改动 {skipped} 个)")
@@ -2984,6 +5590,7 @@ pub async fn webdav_push_workspace(
         uploaded,
         downloaded: 0,
         message: msg,
+        remote_updates_available,
     })
 }
 
@@ -3000,11 +5607,43 @@ pub async fn webdav_pull_workspace(
     auto_workspace_subdir: Option<bool>,
     categorize_files: Option<bool>,
     max_versions: Option<usize>,
+    trigger_reason: Option<String>,
 ) -> Result<WebdavSyncResult, String> {
     set_sync_app_handle(&app);
+    let res = webdav_pull_workspace_inner(
+        workspace,
+        url,
+        username,
+        password,
+        remote_path,
+        encrypted,
+        passphrase,
+        auto_workspace_subdir,
+        categorize_files,
+        max_versions,
+        trigger_reason,
+    )
+    .await;
+    finalize_sync_command_result("webdav", "pull", res)
+}
+
+async fn webdav_pull_workspace_inner(
+    workspace: String,
+    url: String,
+    username: String,
+    password: String,
+    remote_path: String,
+    encrypted: Option<bool>,
+    passphrase: Option<String>,
+    auto_workspace_subdir: Option<bool>,
+    categorize_files: Option<bool>,
+    max_versions: Option<usize>,
+    trigger_reason: Option<String>,
+) -> Result<WebdavSyncResult, String> {
     let ws_path = validate_workspace_dir(&workspace, "Open a workspace folder before syncing")?;
     let ws_lock = workspace_sync_mutex(&ws_path);
     let _sync_guard = ws_lock.lock().await;
+    log_sync_trigger_reason("webdav", "pull", trigger_reason.as_deref());
     if url.trim().is_empty() {
         return Err("Configure WebDAV server URL in Settings › Sync first".into());
     }
@@ -3067,19 +5706,17 @@ pub async fn webdav_pull_workspace(
         }
     };
 
-    let sync_manifest_url = build_target_url(&url, &target_remote, SYNC_MANIFEST_REL);
-    let folder_manifest: Option<SyncFolderManifest> = match client
-        .get(&sync_manifest_url)
-        .basic_auth(username.trim(), Some(password.as_str()))
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => {
-            let b = r.bytes().await.unwrap_or_default();
-            serde_json::from_slice(&b).ok()
-        }
-        _ => None,
-    };
+    let this_client_id = get_or_create_workspace_client_id(&ws_path);
+    let folder_manifest: Option<SyncFolderManifest> = webdav_fetch_merged_manifest(
+        &client,
+        &url,
+        &target_remote,
+        username.trim(),
+        password.as_str(),
+        &this_client_id,
+        "pull",
+    )
+    .await;
 
     let mut remote_to_entry: BTreeMap<String, SyncFileManifestEntry> = BTreeMap::new();
     if let Some(ref fm) = folder_manifest {
@@ -3117,6 +5754,7 @@ pub async fn webdav_pull_workspace(
                 uploaded: 0,
                 downloaded: 0,
                 message: "Remote WebDAV folder is empty".into(),
+                remote_updates_available: 0,
             });
         }
         if status == 401 || status == 403 {
@@ -3160,12 +5798,30 @@ pub async fn webdav_pull_workspace(
                     let stripped = child_rel.strip_suffix(".enc").unwrap_or(&child_rel);
                     unmap_categorized_rel_path(stripped, cat_files)
                 };
+                if manifest_entry.is_none() {
+                    if let Some(ref fm) = folder_manifest {
+                        if is_tombstoned_orphan_in_manifest(fm, &local_rel) {
+                            skipped += 1;
+                            continue;
+                        }
+                    }
+                }
                 let local_target = ws_path.join(&local_rel);
                 if !should_sync_file(&local_target) {
                     continue;
                 }
 
                 if let Some(me) = manifest_entry {
+                    if should_skip_pull_for_local_delete(
+                        &ws_path,
+                        &local_target,
+                        &local_rel,
+                        Some(me.sha256.as_str()),
+                        local_base.as_ref(),
+                    ) {
+                        skipped += 1;
+                        continue;
+                    }
                     if local_target.exists() {
                         if let Ok(existing_bytes) = std::fs::read(&local_target) {
                             if sha256_hex(&existing_bytes) == me.sha256 {
@@ -3263,11 +5919,23 @@ pub async fn webdav_pull_workspace(
                         }
                     }
                 }
-                if let Some(parent) = local_target.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                let write_bytes = if let Some(ref fm) = folder_manifest {
+                    resolve_pull_tree_order_bytes(&ws_path, &local_rel, &local_target, plain_bytes.clone(), fm)
+                } else {
+                    plain_bytes.clone()
+                };
+                let expected_sha = manifest_entry.map(|me| me.sha256.as_str());
+                if !verify_and_write_pulled_file(
+                    &local_rel,
+                    &local_target,
+                    &plain_bytes,
+                    &write_bytes,
+                    expected_sha,
+                    "webdav",
+                )? {
+                    skipped += 1;
+                    continue;
                 }
-                std::fs::write(&local_target, &plain_bytes)
-                    .map_err(|e| format!("Write error for {local_rel}: {e}"))?;
                 downloaded_or_matched.insert(local_rel.clone());
                 downloaded += 1;
                 let total_est = remote_to_entry.len().max(downloaded + skipped);
@@ -3283,13 +5951,14 @@ pub async fn webdav_pull_workspace(
     }
 
     if let Some(ref fm) = folder_manifest {
-        let _ = cleanup_remotely_deleted_local_files(
+        let (_removed_stale, rename_conflicts) = reconcile_remotely_deleted_local_files(
             &ws_path,
             fm,
             local_base.as_ref(),
             max_v,
             "webdav",
         );
+        conflicts += rename_conflicts;
         let _ = sync_local_dirs_from_manifest(&ws_path, fm, local_base.as_ref(), "webdav");
         write_local_base_manifest_after_pull(&ws_path, fm, local_base.as_ref(), &downloaded_or_matched);
     }
@@ -3310,6 +5979,7 @@ pub async fn webdav_pull_workspace(
         uploaded: 0,
         downloaded,
         message: msg,
+        remote_updates_available: 0,
     })
 }
 
@@ -3400,6 +6070,7 @@ pub fn cloud_vault_push_inner(
     )
 }
 
+#[allow(dead_code)]
 pub fn cloud_vault_push_options_inner(
     workspace: &Path,
     vault_dir: &Path,
@@ -3408,6 +6079,28 @@ pub fn cloud_vault_push_options_inner(
     auto_workspace_subdir: bool,
     categorize_files: bool,
     max_versions: usize,
+) -> Result<WebdavSyncResult, String> {
+    cloud_vault_push_full_options_inner(
+        workspace,
+        vault_dir,
+        passphrase,
+        encrypted,
+        auto_workspace_subdir,
+        categorize_files,
+        max_versions,
+        false,
+    )
+}
+
+pub fn cloud_vault_push_full_options_inner(
+    workspace: &Path,
+    vault_dir: &Path,
+    passphrase: &str,
+    encrypted: bool,
+    auto_workspace_subdir: bool,
+    categorize_files: bool,
+    max_versions: usize,
+    repair_missing: bool,
 ) -> Result<WebdavSyncResult, String> {
     if !workspace.is_dir() {
         return Err("请先打开一个笔记文件夹 (Open a workspace folder first)".into());
@@ -3462,24 +6155,39 @@ pub fn cloud_vault_push_options_inner(
     };
 
     let local_base = read_local_base_manifest(workspace);
-    let sync_manifest_path = target_root.join(SYNC_MANIFEST_REL);
-    let mut folder_manifest: SyncFolderManifest = if sync_manifest_path.exists() {
-        std::fs::read_to_string(&sync_manifest_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
-    } else {
-        SyncFolderManifest {
-            version: 1,
-            workspace_name: workspace_folder_name(workspace),
-            updated_at: now_unix_secs(),
-            encrypted,
-            vault_crypto: None,
-            files: BTreeMap::new(),
-            dirs: Vec::new(),
-        }
-    };
+    let merged_remote_manifest = read_merged_local_vault_manifest(&target_root);
+    let remote_had_manifest = merged_remote_manifest.is_some();
+    let mut folder_manifest: SyncFolderManifest = merged_remote_manifest.unwrap_or_else(|| SyncFolderManifest {
+        version: 1,
+        workspace_name: workspace_folder_name(workspace),
+        updated_at: now_unix_secs(),
+        encrypted,
+        vault_crypto: None,
+        files: BTreeMap::new(),
+        dirs: Vec::new(),
+        renames: BTreeMap::new(),
+        tombstones: BTreeMap::new(),
+        dir_tombstones: BTreeMap::new(),
+        writer_client_id: None,
+    });
 
+    let this_client_id = get_or_create_workspace_client_id(workspace);
+    // #782 — Repair Upload pre-flight check: abort immediately if cloud manifest has
+    // newer updates from another device before repairing missing files.
+    if repair_missing && remote_had_manifest {
+        let check = detect_unpulled_remote_updates(
+            Some(&folder_manifest),
+            local_base.as_ref(),
+            &this_client_id,
+        );
+        if !check.is_empty() {
+            let err = format_repair_upload_blocked_error(&check);
+            emit_sync_progress("local_vault", "push", 100, 100, &err);
+            return Err(err);
+        }
+    }
+
+    snapshot_workspace_tree_order_for_push(workspace);
     let mut files = Vec::new();
     collect_local_files(workspace, workspace, &mut files);
     let total_files = files.len();
@@ -3491,17 +6199,18 @@ pub fn cloud_vault_push_options_inner(
         format!("开始同步到网盘目录 ({})，共 {total_files} 个文件…", target_root.display()),
     );
 
-    let this_client_id = get_or_create_workspace_client_id(workspace);
     let mut uploaded = 0usize;
+    let mut repaired = 0usize;
     let mut downloaded = 0usize;
     let mut conflicts = 0usize;
+    let mut remote_updates_available = 0usize;
     let mut uploaded_rels: HashSet<String> = HashSet::new();
     let mut new_files_map = BTreeMap::new();
 
     for (idx, (rel, full_path)) in files.into_iter().enumerate() {
-        let plain_bytes = std::fs::read(&full_path)
+        let mut plain_bytes = std::fs::read(&full_path)
             .map_err(|e| format!("读取 {rel} 失败: {e}"))?;
-        let sha = sha256_hex(&plain_bytes);
+        let mut sha = sha256_hex(&plain_bytes);
         let cat_rel = map_categorized_rel_path(&rel, categorize_files);
         let remote_rel = if encrypted {
             format!("{cat_rel}.enc")
@@ -3514,8 +6223,16 @@ pub fn cloud_vault_push_options_inner(
             .and_then(|m| m.files.get(&rel))
             .map(|e| e.sha256.as_str());
 
+        let missing_on_cloud_repair = repair_missing && !target_root.join(&remote_rel).is_file();
         let mut stale_remote_rel: Option<String> = None;
-        if let Some(prev) = folder_manifest.files.get(&rel) {
+        if missing_on_cloud_repair {
+            repaired += 1;
+            append_sync_log(
+                "local_vault",
+                "push",
+                &format!("🔧 修复性上传：检测到网盘目录缺失文件，正在补齐: {rel}"),
+            );
+        } else if let Some(prev) = folder_manifest.files.get(&rel) {
             if prev.remote_rel != remote_rel {
                 stale_remote_rel = Some(prev.remote_rel.clone());
             }
@@ -3570,20 +6287,29 @@ pub fn cloud_vault_push_options_inner(
                         };
                         if let Some(rem_plain) = rem_plain_opt {
                             if rem_plain != plain_bytes {
-                                let _ = save_local_version_snapshot(
-                                    workspace,
-                                    &rel,
-                                    &rem_plain,
-                                    "多端冲突备份 (云端另一设备版本)",
-                                    max_versions,
-                                );
-                                let _ = write_conflict_copy_file(
-                                    workspace,
-                                    &rel,
-                                    &rem_plain,
-                                    "云端版本",
-                                );
-                                conflicts += 1;
+                                if rel == ".solomd/order.json" {
+                                    // #776 — Auto-merge concurrent `.solomd/order.json` updates without conflict.
+                                    if let Some(merged) = merge_tree_order_json(&plain_bytes, &rem_plain, None) {
+                                        let _ = std::fs::write(&full_path, &merged);
+                                        plain_bytes = merged;
+                                        sha = sha256_hex(&plain_bytes);
+                                    }
+                                } else if !is_sync_tree_meta(Path::new(&rel)) {
+                                    let _ = save_local_version_snapshot(
+                                        workspace,
+                                        &rel,
+                                        &rem_plain,
+                                        "多端冲突备份 (云端另一设备版本)",
+                                        max_versions,
+                                    );
+                                    let _ = write_conflict_copy_file(
+                                        workspace,
+                                        &rel,
+                                        &rem_plain,
+                                        "云端版本",
+                                    );
+                                    conflicts += 1;
+                                }
                             }
                         }
                     }
@@ -3598,13 +6324,30 @@ pub fn cloud_vault_push_options_inner(
                 );
             }
         } else {
-            let _ = save_local_version_snapshot(
-                workspace,
-                &rel,
-                &plain_bytes,
-                "首次同步快照",
-                max_versions,
-            );
+            match classify_absent_from_remote_on_push(remote_had_manifest, &rel, &sha, base_sha) {
+                AbsentFromRemoteDisposition::SkipRemotelyRemoved => {
+                    remote_updates_available += 1;
+                    continue;
+                }
+                AbsentFromRemoteDisposition::ConflictRemotelyRemoved => {
+                    conflicts += 1;
+                    append_sync_log(
+                        "local_vault",
+                        "push",
+                        &format!("🛡️ 云端已由其他设备删除或移动，已阻止重新上传本地修改: {rel}"),
+                    );
+                    continue;
+                }
+                AbsentFromRemoteDisposition::UploadNew => {
+                    let _ = save_local_version_snapshot(
+                        workspace,
+                        &rel,
+                        &plain_bytes,
+                        "首次同步快照",
+                        max_versions,
+                    );
+                }
+            }
         }
 
         let target_file = target_root.join(&remote_rel);
@@ -3634,18 +6377,38 @@ pub fn cloud_vault_push_options_inner(
             }
         }
 
-        new_files_map.insert(
-            rel.clone(),
-            SyncFileManifestEntry {
-                local_rel: rel.clone(),
-                remote_rel,
-                sha256: sha,
-                size: plain_bytes.len() as u64,
-                updated_at: now_unix_secs(),
-                encrypted,
-                client_id: Some(this_client_id.clone()),
-            },
-        );
+        let prev_entry = folder_manifest.files.get(&rel);
+        let unchanged_manifest_entry = !missing_on_cloud_repair
+            && unchanged
+            && prev_entry.is_some_and(|p| {
+                p.sha256 == sha && p.remote_rel == remote_rel && p.encrypted == encrypted
+            });
+        if unchanged_manifest_entry {
+            if let Some(prev) = prev_entry {
+                new_files_map.insert(rel.clone(), prev.clone());
+            }
+        } else {
+            let (next_rev, prev_sha256) = next_entry_revision(
+                prev_entry,
+                local_base.as_ref().and_then(|b| b.files.get(&rel)),
+                folder_manifest.tombstones.get(&rel),
+                local_base.as_ref().and_then(|b| b.tombstones.get(&rel)),
+            );
+            new_files_map.insert(
+                rel.clone(),
+                SyncFileManifestEntry {
+                    local_rel: rel.clone(),
+                    remote_rel,
+                    sha256: sha,
+                    size: plain_bytes.len() as u64,
+                    updated_at: now_unix_secs(),
+                    encrypted,
+                    client_id: Some(this_client_id.clone()),
+                    rev: next_rev,
+                    prev_sha256,
+                },
+            );
+        }
         uploaded_rels.insert(rel.clone());
         uploaded += 1;
         emit_sync_progress(
@@ -3657,41 +6420,98 @@ pub fn cloud_vault_push_options_inner(
         );
     }
 
-    // Preserve any files in remote manifest that were created by another device
+    // Preserve any files in remote manifest that were created OR modified by another device (#769)
     for (rem_rel_key, rem_entry) in &folder_manifest.files {
-        if !new_files_map.contains_key(rem_rel_key) {
-            let was_deleted_locally = local_base
-                .as_ref()
-                .map(|b| b.files.contains_key(rem_rel_key))
-                .unwrap_or(false);
-            if !was_deleted_locally && target_root.join(&rem_entry.remote_rel).exists() {
-                new_files_map.insert(rem_rel_key.clone(), rem_entry.clone());
+        if !new_files_map.contains_key(rem_rel_key)
+            && target_root.join(&rem_entry.remote_rel).exists()
+        {
+            match classify_missing_local_on_push(
+                local_base.as_ref(),
+                rem_rel_key,
+                rem_entry,
+                &this_client_id,
+            ) {
+                MissingLocalDisposition::KeepRemoteNew => {
+                    new_files_map.insert(rem_rel_key.clone(), rem_entry.clone());
+                    remote_updates_available += 1;
+                }
+                MissingLocalDisposition::PreserveRemoteModified => {
+                    new_files_map.insert(rem_rel_key.clone(), rem_entry.clone());
+                    conflicts += 1;
+                    append_sync_log(
+                        "local_vault",
+                        "push",
+                        &format!(
+                            "🛡️ 远端存在其他设备的新修改，已阻止因本地删除/重命名而移除云端文件: {rem_rel_key}"
+                        ),
+                    );
+                }
+                MissingLocalDisposition::SafeDelete => {
+                    // #807 — Physically remove the deleted file from the local cloud vault dir
+                    // so subsequent pulls never resurrect it from stale files on disk.
+                    let stale = target_root.join(&rem_entry.remote_rel);
+                    if stale.is_file() {
+                        let _ = std::fs::remove_file(&stale);
+                    }
+                    let prev_tomb_rev = folder_manifest
+                        .tombstones
+                        .get(rem_rel_key)
+                        .map(|t| t.deleted_rev)
+                        .unwrap_or(0);
+                    folder_manifest.tombstones.insert(
+                        rem_rel_key.clone(),
+                        ManifestTombstone {
+                            deleted_at: now_unix_secs(),
+                            deleted_sha256: rem_entry.sha256.clone(),
+                            deleted_rev: rem_entry.rev.max(prev_tomb_rev) + 1,
+                            client_id: Some(this_client_id.clone()),
+                        },
+                    );
+                }
             }
         }
     }
 
     let mut local_dirs = Vec::new();
     collect_local_dirs(workspace, workspace, &mut local_dirs);
-    let (merged_dirs, _deleted_dirs) = merge_synced_dirs_for_push(
+    let (merged_dirs, deleted_dirs) = merge_synced_dirs_for_push(
         &local_dirs,
         &new_files_map,
         &folder_manifest.dirs,
-        local_base.as_ref().map(|b| b.dirs.as_slice()),
+        &folder_manifest.dir_tombstones,
+        remote_had_manifest,
+        local_base.as_ref(),
     );
+    // Remove deleted empty folders from the local cloud vault dir (deepest first).
+    let mut dirs_to_rm = deleted_dirs.clone();
+    dirs_to_rm.sort_by(|a, b| b.len().cmp(&a.len()));
+    for d in &dirs_to_rm {
+        let p = target_root.join(d);
+        if p.is_dir() {
+            let _ = std::fs::remove_dir(&p);
+        }
+    }
+    reconcile_dir_tombstones_for_push(&mut folder_manifest.dir_tombstones, &merged_dirs, &deleted_dirs);
+    // #839 / #845 — Drop stale file tombstones for any path that is live in `new_files_map`.
+    folder_manifest
+        .tombstones
+        .retain(|rel, _| !new_files_map.contains_key(rel));
 
-    folder_manifest.version = 1;
+    let next_renames = record_push_renames(
+        local_base.as_ref(),
+        &new_files_map,
+        &folder_manifest.renames,
+    );
+    folder_manifest.version = 2;
     folder_manifest.workspace_name = workspace_folder_name(workspace);
     folder_manifest.updated_at = now_unix_secs();
     folder_manifest.encrypted = encrypted;
     folder_manifest.files = new_files_map;
     folder_manifest.dirs = merged_dirs;
+    folder_manifest.renames = next_renames;
+    folder_manifest.writer_client_id = Some(this_client_id.clone());
 
-    if let Some(parent) = sync_manifest_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(&folder_manifest) {
-        let _ = std::fs::write(&sync_manifest_path, json);
-    }
+    write_sharded_local_vault_manifest(&target_root, &folder_manifest, &this_client_id);
     write_local_base_manifest_after_push(workspace, &folder_manifest, local_base.as_ref(), &uploaded_rels);
 
     // Sync & union-merge version history snapshots between local workspace and cloud drive folder
@@ -3706,15 +6526,23 @@ pub fn cloud_vault_push_options_inner(
     } else {
         String::new()
     };
-    let final_msg = format!(
-        "已{mode_desc} {uploaded} 个文件到网盘专用目录 ({}){conflict_note}",
-        target_root.display()
-    );
+    let final_msg = if repair_missing {
+        format!(
+            "网盘目录修复性上传完成：补齐缺失文件 {repaired} 个，共同步 {uploaded} 个文件 ({}){conflict_note}",
+            target_root.display()
+        )
+    } else {
+        format!(
+            "已{mode_desc} {uploaded} 个文件到网盘专用目录 ({}){conflict_note}",
+            target_root.display()
+        )
+    };
     emit_sync_progress("local_vault", "push", 100, 100, &final_msg);
     Ok(WebdavSyncResult {
         uploaded,
         downloaded,
         message: final_msg,
+        remote_updates_available,
     })
 }
 
@@ -3815,14 +6643,7 @@ pub fn cloud_vault_pull_options_inner(
     };
 
     let local_base = read_local_base_manifest(workspace);
-    let sync_manifest_path = target_root.join(SYNC_MANIFEST_REL);
-    let folder_manifest: Option<SyncFolderManifest> = if sync_manifest_path.exists() {
-        std::fs::read_to_string(&sync_manifest_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-    } else {
-        None
-    };
+    let folder_manifest: Option<SyncFolderManifest> = read_merged_local_vault_manifest(&target_root);
 
     // Map remote_rel (without .enc) -> local_rel from manifest if available
     let mut remote_to_local: BTreeMap<String, String> = BTreeMap::new();
@@ -3856,10 +6677,17 @@ pub fn cloud_vault_pull_options_inner(
         .unwrap_or_default();
 
     for (idx, (rem_rel_no_enc, file_path)) in vault_files.into_iter().enumerate() {
-        let local_rel = remote_to_local
-            .get(&rem_rel_no_enc)
-            .cloned()
+        let mapped_local = remote_to_local.get(&rem_rel_no_enc).cloned();
+        let local_rel = mapped_local
+            .clone()
             .unwrap_or_else(|| unmap_categorized_rel_path(&rem_rel_no_enc, categorize_files));
+        if mapped_local.is_none() {
+            if let Some(ref fm) = folder_manifest {
+                if is_tombstoned_orphan_in_manifest(fm, &local_rel) {
+                    continue;
+                }
+            }
+        }
 
         let local_target = workspace.join(&local_rel);
         if !should_sync_file(&local_target) {
@@ -3923,7 +6751,12 @@ pub fn cloud_vault_pull_options_inner(
                             max_versions,
                         );
                     }
-                    std::fs::write(&local_target, &plain_bytes)
+                    let write_bytes = if let Some(ref fm) = folder_manifest {
+                        resolve_pull_tree_order_bytes(workspace, &local_rel, &local_target, plain_bytes.clone(), fm)
+                    } else {
+                        plain_bytes.clone()
+                    };
+                    std::fs::write(&local_target, &write_bytes)
                         .map_err(|e| format!("写入文件 {local_rel} 失败: {e}"))?;
                 }
             }
@@ -3947,6 +6780,8 @@ pub fn cloud_vault_pull_options_inner(
                 updated_at: now_unix_secs(),
                 encrypted: is_actually_encrypted,
                 client_id: None,
+                rev: 0,
+                prev_sha256: None,
             },
         );
         downloaded += 1;
@@ -3964,6 +6799,14 @@ pub fn cloud_vault_pull_options_inner(
         .map(|m| m.dirs.clone())
         .unwrap_or_default();
     if let Some(ref fm) = folder_manifest {
+        let (_removed_stale, rename_conflicts) = reconcile_remotely_deleted_local_files(
+            workspace,
+            fm,
+            local_base.as_ref(),
+            max_versions,
+            "local_vault",
+        );
+        conflicts += rename_conflicts;
         let _ = sync_local_dirs_from_manifest(workspace, fm, local_base.as_ref(), "local_vault");
     }
 
@@ -3975,6 +6818,10 @@ pub fn cloud_vault_pull_options_inner(
         vault_crypto: folder_manifest.and_then(|m| m.vault_crypto),
         files: pulled_files_map,
         dirs: pulled_dirs,
+        renames: BTreeMap::new(),
+        tombstones: BTreeMap::new(),
+        dir_tombstones: BTreeMap::new(),
+        writer_client_id: None,
     };
     write_local_base_manifest(workspace, &updated_base);
 
@@ -3998,6 +6845,7 @@ pub fn cloud_vault_pull_options_inner(
         uploaded: 0,
         downloaded,
         message: final_msg,
+        remote_updates_available: 0,
     })
 }
 
@@ -4014,11 +6862,18 @@ pub async fn cloud_vault_push_workspace(
     auto_workspace_subdir: Option<bool>,
     categorize_files: Option<bool>,
     max_versions: Option<usize>,
+    repair_missing: Option<bool>,
+    trigger_reason: Option<String>,
 ) -> Result<WebdavSyncResult, String> {
     set_sync_app_handle(&app);
-    tauri::async_runtime::spawn_blocking(move || {
+    log_sync_trigger_reason("local_vault", "push", trigger_reason.as_deref());
+    if let Ok(ws) = validate_workspace_dir(&workspace, "") {
+        mark_pending_local_push(&ws, trigger_reason.as_deref());
+    }
+    let ws_copy = workspace.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
         let ws = validate_workspace_dir(&workspace, "请先打开一个笔记文件夹 (Open a workspace folder first)")?;
-        cloud_vault_push_options_inner(
+        cloud_vault_push_full_options_inner(
             &ws,
             Path::new(vault_dir.trim()),
             &passphrase,
@@ -4026,10 +6881,18 @@ pub async fn cloud_vault_push_workspace(
             auto_workspace_subdir.unwrap_or(true),
             categorize_files.unwrap_or(false),
             max_versions.unwrap_or(DEFAULT_MAX_VERSIONS),
+            repair_missing.unwrap_or(false),
         )
     })
     .await
-    .map_err(|e| format!("join: {e}"))?
+    .map_err(|e| format!("join: {e}"))
+    .and_then(|inner| inner);
+    if res.is_ok() {
+        if let Ok(ws) = validate_workspace_dir(&ws_copy, "") {
+            clear_pending_local_push(&ws);
+        }
+    }
+    finalize_sync_command_result("local_vault", "push", res)
 }
 
 /// Sync notes & attachments from a local personal cloud drive directory (`vault_dir`)
@@ -4044,9 +6907,11 @@ pub async fn cloud_vault_pull_workspace(
     auto_workspace_subdir: Option<bool>,
     categorize_files: Option<bool>,
     max_versions: Option<usize>,
+    trigger_reason: Option<String>,
 ) -> Result<WebdavSyncResult, String> {
     set_sync_app_handle(&app);
-    tauri::async_runtime::spawn_blocking(move || {
+    log_sync_trigger_reason("local_vault", "pull", trigger_reason.as_deref());
+    let res = tauri::async_runtime::spawn_blocking(move || {
         let ws = validate_workspace_dir(&workspace, "请先打开一个笔记文件夹 (Open a workspace folder first)")?;
         cloud_vault_pull_options_inner(
             &ws,
@@ -4059,7 +6924,9 @@ pub async fn cloud_vault_pull_workspace(
         )
     })
     .await
-    .map_err(|e| format!("join: {e}"))?
+    .map_err(|e| format!("join: {e}"))
+    .and_then(|inner| inner);
+    finalize_sync_command_result("local_vault", "pull", res)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4084,6 +6951,7 @@ pub fn pack_encrypted_vault_bundle(
     let manifest_bytes =
         serde_json::to_vec(&manifest).map_err(|e| format!("序列化加密元数据失败: {e}"))?;
 
+    snapshot_workspace_tree_order_for_push(workspace);
     let mut files = Vec::new();
     collect_local_files(workspace, workspace, &mut files);
 
@@ -4572,6 +7440,10 @@ async fn baidu_download_bundle(
         .map_err(|e| format!("解析百度网盘文件列表失败: {e}"))?;
     let errno = list_json.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
     if errno != 0 {
+        let errmsg = list_json.get("errmsg").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(auth_err) = baidu_auth_error_message(errno, errmsg) {
+            return Err(auth_err);
+        }
         return Err(format!("百度网盘 API 返回错误码 errno={errno}: {list_json}"));
     }
     let items = list_json
@@ -5160,6 +8032,10 @@ async fn baidu_xpan_upload_file(
     let precreate_ms = t_pre.elapsed().as_millis();
     let pre_errno = pre_json.get("errno").and_then(|v| v.as_i64()).unwrap_or(-1);
     if pre_errno != 0 {
+        let errmsg = pre_json.get("errmsg").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(auth_err) = baidu_auth_error_message(pre_errno, errmsg) {
+            return Err(auth_err);
+        }
         return Err(format!(
             "百度网盘 precreate {full_remote_path} 失败 (errno={pre_errno}): {pre_json}"
         ));
@@ -5538,6 +8414,10 @@ async fn baidu_download_by_fsid_timed(
             .and_then(|v| v.as_str())
         else {
             let errno = meta_json.get("errno").and_then(|v| v.as_i64()).unwrap_or(-1);
+            let errmsg = meta_json.get("errmsg").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(auth_err) = baidu_auth_error_message(errno, errmsg) {
+                return Err(auth_err);
+            }
             last_err = format!("百度网盘未返回有效 dlink (errno={errno})");
             continue;
         };
@@ -5616,28 +8496,100 @@ async fn baidu_list_single_file_meta(
         .and_then(|item| extract_baidu_file_meta(item, &fallback_path))
 }
 
-/// #750 — Fetch Baidu `manifest.json` with per-step timing breakdown and live
-/// metadata (`fs_id + md5 + size + server_mtime`) cache validation so unchanged
-/// pulls/pushes skip both `filemetas` and `dlink` downloads completely.
+/// #757 + #835 — List `manifest.json` plus all per-device `manifest_<client_id>.json` shards
+/// in one call. Returns `Ok((None, vec![]))` ONLY when `.solomd-sync` genuinely does not exist
+/// yet (`errno=-9`) or is empty; returns `Err(...)` on auth expiry (`errno=-6/110/111`, HTTP 401)
+/// or transport/API errors so callers never misinterpret auth failure as an empty cloud vault.
+async fn baidu_list_all_manifest_metas(
+    client: &reqwest::Client,
+    token: &str,
+    dir_path: &str,
+) -> Result<(Option<BaiduRemoteFileMeta>, Vec<(String, BaiduRemoteFileMeta)>), String> {
+    let list_url = format!(
+        "https://pan.baidu.com/rest/2.0/xpan/file?method=list&dir={}&access_token={}",
+        percent_encode_segment(dir_path),
+        percent_encode_segment(token)
+    );
+    let resp = client
+        .get(&list_url)
+        .header("User-Agent", "pan.baidu.com")
+        .send()
+        .await
+        .map_err(|e| sanitize_sync_error_message(&format!("连接百度网盘查询同步清单失败: {e}")))?;
+    update_network_clock_from_response(&resp);
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(baidu_auth_error_message(111, "HTTP 401").unwrap());
+    }
+    let json = resp
+        .json::<serde_json::Value>()
+        .await
+        .map_err(|e| format!("解析百度网盘同步清单目录响应失败 (HTTP {status}): {e}"))?;
+    let errno = json.get("errno").and_then(|v| v.as_i64()).unwrap_or(-1);
+    if errno != 0 {
+        let errmsg = json.get("errmsg").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(auth_err) = baidu_auth_error_message(errno, errmsg) {
+            return Err(auth_err);
+        }
+        // `errno = -9` means the `.solomd-sync` directory does not exist yet (fresh remote).
+        if errno == -9 {
+            return Ok((None, Vec::new()));
+        }
+        return Err(format!(
+            "查询百度网盘同步清单目录失败 (errno={errno}{})",
+            if errmsg.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" {}", errmsg.trim())
+            }
+        ));
+    }
+    let Some(items) = json.get("list").and_then(|v| v.as_array()) else {
+        return Ok((None, Vec::new()));
+    };
+    let mut main_meta = None;
+    let mut shards = Vec::new();
+    for item in items {
+        let Some(fname) = item.get("server_filename").and_then(|n| n.as_str()) else {
+            continue;
+        };
+        let fallback_path = format!("{dir_path}/{fname}");
+        if fname == "manifest.json" {
+            main_meta = extract_baidu_file_meta(item, &fallback_path);
+        } else if is_shard_manifest_name(fname) {
+            if let Some(m) = extract_baidu_file_meta(item, &fallback_path) {
+                shards.push((fname.to_string(), m));
+            }
+        }
+    }
+    Ok((main_meta, shards))
+}
+
+/// #750 + #757 + #835 — Fetch Baidu `manifest.json` + any newer per-device `manifest_<id>.json`
+/// shards and merge them into a unified manifest. Preserves the zero-download metadata
+/// cache fast path when no shard is newer than the cached manifest, while propagating auth /
+/// transport errors instead of pretending the remote vault is empty.
 async fn baidu_fetch_manifest_smart(
     client: &reqwest::Client,
     token: &str,
     workspace: &Path,
     meta_remote_dir: &str,
     prefetched_meta: Option<BaiduRemoteFileMeta>,
-) -> BaiduManifestFetchReport {
+    prefetched_shards: Option<Vec<(String, BaiduRemoteFileMeta)>>,
+) -> Result<BaiduManifestFetchReport, String> {
     let mut list_ms = 0u128;
-    let meta = match prefetched_meta {
-        Some(m) => Some(m),
-        None => {
+    let (meta, shard_metas) = match (prefetched_meta, prefetched_shards) {
+        (Some(m), Some(shards)) => (Some(m), shards),
+        (None, Some(shards)) if !shards.is_empty() => (None, shards),
+        _ => {
             let t_list = std::time::Instant::now();
-            let found = baidu_list_single_file_meta(client, token, meta_remote_dir, "manifest.json").await;
+            let found = baidu_list_all_manifest_metas(client, token, meta_remote_dir).await?;
             list_ms = t_list.elapsed().as_millis();
             found
         }
     };
-    let Some(meta) = meta else {
-        return BaiduManifestFetchReport {
+    if meta.is_none() && shard_metas.is_empty() {
+        return Ok(BaiduManifestFetchReport {
             manifest: None,
             list_ms,
             filemetas_ms: 0,
@@ -5645,51 +8597,167 @@ async fn baidu_fetch_manifest_smart(
             parse_ms: 0,
             bytes_len: 0,
             cache_hit: false,
-        };
-    };
-
-    let t_cache = std::time::Instant::now();
-    if let Some(cached_manifest) = read_baidu_manifest_cache(workspace, &meta) {
-        return BaiduManifestFetchReport {
-            manifest: Some(cached_manifest),
-            list_ms,
-            filemetas_ms: 0,
-            download_ms: 0,
-            parse_ms: t_cache.elapsed().as_millis(),
-            bytes_len: meta.size as usize,
-            cache_hit: true,
-        };
+        });
     }
 
-    match baidu_download_by_fsid_timed(client, token, meta.fs_id).await {
-        Ok((bytes, filemetas_ms, download_ms)) => {
-            let bytes_len = bytes.len();
+    // Fast path: if `manifest.json` hits metadata cache AND no other device's shard is newer
+    // than `manifest.json`, skip downloading completely.
+    let mut loaded_manifests: Vec<SyncFolderManifest> = Vec::new();
+    let mut total_filemetas_ms = 0u128;
+    let mut total_download_ms = 0u128;
+    let mut total_parse_ms = 0u128;
+    let mut total_bytes = 0usize;
+    let mut any_downloaded = false;
+
+    let main_mtime = meta.as_ref().map(|m| m.server_mtime).unwrap_or(0);
+    let own_shard_name = shard_manifest_filename(&get_or_create_workspace_client_id(workspace));
+    // Download shards when there are multiple devices' shards (or main manifest is missing)
+    // and a shard has `server_mtime >= main_mtime` (could hold concurrent edits clobbered from `manifest.json`).
+    let shards_to_merge: Vec<&BaiduRemoteFileMeta> = shard_metas
+        .iter()
+        .filter(|(fname, sm)| {
+            meta.is_none() || (fname != &own_shard_name && sm.server_mtime + 300 >= main_mtime)
+        })
+        .map(|(_, sm)| sm)
+        .collect();
+
+    let mut retried_with_fresh_shards = false;
+    if let Some(ref main_m) = meta {
+        let t_cache = std::time::Instant::now();
+        if let Some(cached_manifest) = read_baidu_manifest_cache(workspace, main_m) {
+            total_parse_ms += t_cache.elapsed().as_millis();
+            total_bytes += main_m.size as usize;
+            loaded_manifests.push(cached_manifest);
+        } else if let Ok((bytes, fm_ms, dl_ms)) = baidu_download_by_fsid_timed(client, token, main_m.fs_id).await {
+            any_downloaded = true;
+            total_filemetas_ms += fm_ms;
+            total_download_ms += dl_ms;
+            total_bytes += bytes.len();
             let t_parse = std::time::Instant::now();
-            let manifest: Option<SyncFolderManifest> = serde_json::from_slice(&bytes).ok();
-            let parse_ms = t_parse.elapsed().as_millis();
-            if let Some(ref m) = manifest {
-                write_baidu_manifest_cache(workspace, meta, m);
+            if let Ok(m) = serde_json::from_slice::<SyncFolderManifest>(&bytes) {
+                total_parse_ms += t_parse.elapsed().as_millis();
+                write_baidu_manifest_cache(workspace, main_m.clone(), &m);
+                loaded_manifests.push(m);
             }
-            BaiduManifestFetchReport {
-                manifest,
-                list_ms,
-                filemetas_ms,
-                download_ms,
-                parse_ms,
-                bytes_len,
-                cache_hit: false,
+        } else {
+            // #807 — Stale `fs_id` race or transient download failure: another device may
+            // have overwritten `manifest.json` between listing and downloading. Re-query the
+            // meta dir once for the fresh `fs_id` & shards instead of falling back to a slow
+            // full directory scan!
+            retried_with_fresh_shards = true;
+            let t_retry_list = std::time::Instant::now();
+            let (fresh_meta, fresh_shards) =
+                baidu_list_all_manifest_metas(client, token, meta_remote_dir).await?;
+            list_ms += t_retry_list.elapsed().as_millis();
+            if let Some(ref fm) = fresh_meta {
+                if let Some(cached_manifest) = read_baidu_manifest_cache(workspace, fm) {
+                    total_bytes += fm.size as usize;
+                    loaded_manifests.push(cached_manifest);
+                } else if let Ok((bytes, fm_ms, dl_ms)) =
+                    baidu_download_by_fsid_timed(client, token, fm.fs_id).await
+                {
+                    any_downloaded = true;
+                    total_filemetas_ms += fm_ms;
+                    total_download_ms += dl_ms;
+                    total_bytes += bytes.len();
+                    let t_parse = std::time::Instant::now();
+                    if let Ok(m) = serde_json::from_slice::<SyncFolderManifest>(&bytes) {
+                        total_parse_ms += t_parse.elapsed().as_millis();
+                        write_baidu_manifest_cache(workspace, fm.clone(), &m);
+                        loaded_manifests.push(m);
+                    }
+                }
+            }
+            let fresh_main_mtime = fresh_meta.as_ref().map(|m| m.server_mtime).unwrap_or(0);
+            for (fname, sm) in &fresh_shards {
+                if fresh_meta.is_none()
+                    || (fname != &own_shard_name && sm.server_mtime + 300 >= fresh_main_mtime)
+                {
+                    if let Ok((bytes, fm_ms, dl_ms)) =
+                        baidu_download_by_fsid_timed(client, token, sm.fs_id).await
+                    {
+                        any_downloaded = true;
+                        total_filemetas_ms += fm_ms;
+                        total_download_ms += dl_ms;
+                        total_bytes += bytes.len();
+                        let t_parse = std::time::Instant::now();
+                        if let Ok(m) = serde_json::from_slice::<SyncFolderManifest>(&bytes) {
+                            total_parse_ms += t_parse.elapsed().as_millis();
+                            loaded_manifests.push(m);
+                        }
+                    }
+                }
             }
         }
-        Err(_) => BaiduManifestFetchReport {
-            manifest: None,
-            list_ms,
-            filemetas_ms: 0,
-            download_ms: 0,
-            parse_ms: 0,
-            bytes_len: 0,
-            cache_hit: false,
-        },
     }
+
+    if !retried_with_fresh_shards {
+        for sm in shards_to_merge {
+            if let Ok((bytes, fm_ms, dl_ms)) = baidu_download_by_fsid_timed(client, token, sm.fs_id).await {
+                any_downloaded = true;
+                total_filemetas_ms += fm_ms;
+                total_download_ms += dl_ms;
+                total_bytes += bytes.len();
+                let t_parse = std::time::Instant::now();
+                if let Ok(m) = serde_json::from_slice::<SyncFolderManifest>(&bytes) {
+                    total_parse_ms += t_parse.elapsed().as_millis();
+                    loaded_manifests.push(m);
+                }
+            }
+        }
+    }
+
+    // #757 — Opportunistically clean up stale remote shards (>5 total, >30 days old)
+    if shard_metas.len() > SHARD_MANIFEST_MAX_KEEP {
+        let shard_ages: Vec<(String, i64)> = shard_metas
+            .iter()
+            .map(|(n, m)| (n.clone(), m.server_mtime))
+            .collect();
+        let stale_names = select_stale_shard_manifests(
+            &shard_ages,
+            &own_shard_name,
+            now_unix_secs(),
+            SHARD_MANIFEST_MAX_KEEP,
+            SHARD_MANIFEST_STALE_SECS,
+        );
+        if !stale_names.is_empty() {
+            let stale_paths: Vec<String> = stale_names
+                .into_iter()
+                .map(|n| format!("{meta_remote_dir}/{n}"))
+                .collect();
+            let _ = baidu_delete_remote_files(client, token, &stale_paths).await;
+        }
+    }
+
+    let final_manifest = if loaded_manifests.is_empty() {
+        None
+    } else if loaded_manifests.len() == 1 {
+        loaded_manifests.into_iter().next()
+    } else {
+        let report = merge_sharded_manifests_detailed(&loaded_manifests);
+        if !report.concurrent_forks.is_empty() {
+            append_sync_log(
+                "cloud_api",
+                "pull",
+                &format!(
+                    "⚡ 百度网盘分片合并检测到 {} 处同文件并发分叉: {}",
+                    report.concurrent_forks.len(),
+                    report.concurrent_forks.keys().cloned().collect::<Vec<_>>().join(", ")
+                ),
+            );
+        }
+        Some(report.manifest)
+    };
+
+    Ok(BaiduManifestFetchReport {
+        manifest: final_manifest,
+        list_ms,
+        filemetas_ms: total_filemetas_ms,
+        download_ms: total_download_ms,
+        parse_ms: total_parse_ms,
+        bytes_len: total_bytes,
+        cache_hit: !any_downloaded && meta.is_some(),
+    })
 }
 
 fn format_baidu_manifest_timing_log(step_prefix: &str, report: &BaiduManifestFetchReport, total_ms: u128) -> String {
@@ -5722,6 +8790,154 @@ fn format_baidu_manifest_timing_log(step_prefix: &str, report: &BaiduManifestFet
     }
 }
 
+/// #782 — List all live remote relative file paths currently present under
+/// `ws_remote_root` on Baidu Netdisk using `multimedia/listall` (with `method=list`
+/// BFS fallback), used by Repair Upload to detect files deleted directly on the cloud.
+async fn baidu_list_live_remote_rels(
+    client: &reqwest::Client,
+    token: &str,
+    ws_remote_root: &str,
+) -> Result<HashSet<String>, String> {
+    let mut live: HashSet<String> = HashSet::new();
+    let mut start: u64 = 0;
+    let mut listall_ok = true;
+    for _page in 0..50 {
+        let listall_url = format!(
+            "https://pan.baidu.com/rest/2.0/xpan/multimedia?method=listall&path={}&recursion=1&limit=1000&start={}&access_token={}",
+            percent_encode_segment(ws_remote_root),
+            start,
+            percent_encode_segment(token)
+        );
+        let resp = match client
+            .get(&listall_url)
+            .header("User-Agent", "pan.baidu.com")
+            .send()
+            .await
+        {
+            Ok(r) => {
+                update_network_clock_from_response(&r);
+                r
+            }
+            Err(_) => {
+                listall_ok = false;
+                break;
+            }
+        };
+        let json: serde_json::Value = match resp.json().await {
+            Ok(v) => v,
+            Err(_) => {
+                listall_ok = false;
+                break;
+            }
+        };
+        let errno = json.get("errno").and_then(|v| v.as_i64()).unwrap_or(-1);
+        if errno == -9 {
+            return Ok(live);
+        }
+        if errno != 0 {
+            let errmsg = json.get("errmsg").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(auth_err) = baidu_auth_error_message(errno, errmsg) {
+                return Err(auth_err);
+            }
+            listall_ok = false;
+            break;
+        }
+        if let Some(items) = json.get("list").and_then(|v| v.as_array()) {
+            for item in items {
+                if item.get("isdir").and_then(|v| v.as_u64()).unwrap_or(0) == 1 {
+                    continue;
+                }
+                let Some(server_path) = item.get("path").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let rel = server_path
+                    .strip_prefix(ws_remote_root)
+                    .unwrap_or(server_path)
+                    .trim_start_matches('/');
+                if !rel.is_empty() && !rel.starts_with(SYNC_META_DIR) {
+                    live.insert(rel.to_string());
+                }
+            }
+        }
+        let has_more = json.get("has_more").and_then(|v| v.as_u64()).unwrap_or(0) == 1;
+        if !has_more {
+            break;
+        }
+        let cursor = json.get("cursor").and_then(|v| v.as_u64()).unwrap_or(0);
+        if cursor <= start {
+            break;
+        }
+        start = cursor;
+    }
+    if listall_ok {
+        return Ok(live);
+    }
+
+    live.clear();
+    let mut queue = vec![ws_remote_root.to_string()];
+    let mut visited: HashSet<String> = HashSet::new();
+    while let Some(cur_dir) = queue.pop() {
+        if !visited.insert(cur_dir.clone()) {
+            continue;
+        }
+        let list_url = format!(
+            "https://pan.baidu.com/rest/2.0/xpan/file?method=list&dir={}&access_token={}",
+            percent_encode_segment(&cur_dir),
+            percent_encode_segment(token)
+        );
+        let resp = client
+            .get(&list_url)
+            .header("User-Agent", "pan.baidu.com")
+            .send()
+            .await
+            .map_err(|e| format!("百度网盘修复校验列举目录失败: {e}"))?;
+        let json: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("解析百度网盘目录列表失败: {e}"))?;
+        let errno = json.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
+        if errno == -9 {
+            continue;
+        }
+        if errno != 0 {
+            let errmsg = json.get("errmsg").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(auth_err) = baidu_auth_error_message(errno, errmsg) {
+                return Err(auth_err);
+            }
+            return Err(format!("百度网盘修复校验列举目录失败 (errno={errno})"));
+        }
+        let Some(items) = json.get("list").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for item in items {
+            let is_dir = item.get("isdir").and_then(|v| v.as_u64()).unwrap_or(0) == 1;
+            let Some(server_path) = item.get("path").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(name) = item.get("server_filename").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if name == SYNC_META_DIR || name == BUNDLE_FILENAME || name == VAULT_MANIFEST_NAME {
+                continue;
+            }
+            if is_dir {
+                if !should_skip_dir(name) && visited.len() < 300 {
+                    queue.push(server_path.to_string());
+                }
+            } else {
+                let rel = server_path
+                    .strip_prefix(ws_remote_root)
+                    .unwrap_or(server_path)
+                    .trim_start_matches('/');
+                if !rel.is_empty() {
+                    live.insert(rel.to_string());
+                }
+            }
+        }
+    }
+    Ok(live)
+}
+
 /// Push workspace to Baidu Netdisk as a dedicated folder (`/apps/SoloMD/<工作区名>/`)
 /// with categorized subdirectories, stat-cached incremental SHA-256 skipping (#758/#761),
 /// batched version archiving & remote deletes, bounded concurrent uploads, full directory
@@ -5736,6 +8952,7 @@ async fn baidu_push_folder(
     auto_workspace_subdir: bool,
     categorize_files: bool,
     max_versions: usize,
+    repair_missing: bool,
 ) -> Result<WebdavSyncResult, String> {
     let push_started = std::time::Instant::now();
     let ws_remote_root =
@@ -5750,7 +8967,7 @@ async fn baidu_push_folder(
         "push",
         &format!("[1/5] 正在连接百度网盘并读取远程同步清单 ({manifest_remote_path})…"),
     );
-    let fetch_report = baidu_fetch_manifest_smart(client, token, workspace, &meta_remote_dir, None).await;
+    let fetch_report = baidu_fetch_manifest_smart(client, token, workspace, &meta_remote_dir, None, None).await?;
     append_sync_log(
         "cloud_api",
         "push",
@@ -5775,10 +8992,47 @@ async fn baidu_push_folder(
         vault_crypto: None,
         files: BTreeMap::new(),
         dirs: Vec::new(),
+        renames: BTreeMap::new(),
+        tombstones: BTreeMap::new(),
+        dir_tombstones: BTreeMap::new(),
+        writer_client_id: None,
     });
 
     let local_base = read_local_base_manifest(workspace);
     let this_client_id = get_or_create_workspace_client_id(workspace);
+
+    // #782 — Repair Upload pre-flight check: verify remote manifest has NO unpulled updates
+    // from other devices first, then collect the actual live file inventory on Baidu Netdisk.
+    let live_remote_rels: Option<HashSet<String>> = if repair_missing {
+        if remote_had_manifest {
+            let check = detect_unpulled_remote_updates(
+                Some(&manifest),
+                local_base.as_ref(),
+                &this_client_id,
+            );
+            if !check.is_empty() {
+                let err = format_repair_upload_blocked_error(&check);
+                emit_sync_progress("cloud_api", "push", 100, 100, &err);
+                return Err(err);
+            }
+        }
+        emit_sync_progress(
+            "cloud_api",
+            "push",
+            5,
+            100,
+            "🔧 修复性上传：正在扫描百度网盘实际文件列表以识别缺失文件…",
+        );
+        let live = baidu_list_live_remote_rels(client, token, &ws_remote_root).await?;
+        append_sync_log(
+            "cloud_api",
+            "push",
+            &format!("🔧 修复性上传：百度网盘当前实际存在 {} 个文件，开始比对补齐…", live.len()),
+        );
+        Some(live)
+    } else {
+        None
+    };
 
     // [2/5] Unlock encryption key + scan local workspace + stat-cached incremental diff
     let t_key = std::time::Instant::now();
@@ -5804,6 +9058,7 @@ async fn baidu_push_folder(
     let key_ms = t_key.elapsed().as_millis();
 
     let t_scan = std::time::Instant::now();
+    snapshot_workspace_tree_order_for_push(workspace);
     let mut local_files = Vec::new();
     collect_local_files(workspace, workspace, &mut local_files);
     let mut local_dirs = Vec::new();
@@ -5830,6 +9085,8 @@ async fn baidu_push_folder(
     let mut archive_specs: Vec<(String, String, String)> = Vec::new();
     let mut stale_remote_paths: Vec<String> = Vec::new();
     let mut skipped = 0usize;
+    let mut repaired = 0usize;
+    let mut remote_updates_available = 0usize;
     let mut conflict_blocked: Vec<String> = Vec::new();
     let mut new_files_map = BTreeMap::new();
 
@@ -5853,6 +9110,30 @@ async fn baidu_push_folder(
             .and_then(|m| m.files.get(&rel))
             .map(|e| e.sha256.as_str());
 
+        let missing_on_cloud_repair = live_remote_rels
+            .as_ref()
+            .map(|live| !live.contains(&remote_rel))
+            .unwrap_or(false);
+
+        if missing_on_cloud_repair {
+            repaired += 1;
+            append_sync_log(
+                "cloud_api",
+                "push",
+                &format!("🔧 修复性上传：检测到百度网盘缺失文件，已加入补齐队列: {rel}"),
+            );
+            pending_uploads.push(PendingBaiduUpload {
+                rel,
+                full_path,
+                remote_rel,
+                sha,
+                size,
+                loaded_bytes,
+                is_first_sync: false,
+            });
+            continue;
+        }
+
         if let Some(prev) = manifest.files.get(&rel) {
             if prev.sha256 == sha && prev.remote_rel == remote_rel && prev.encrypted == encrypted {
                 new_files_map.insert(rel, prev.clone());
@@ -5867,13 +9148,19 @@ async fn baidu_push_folder(
                 // while another device updated it on Baidu Netdisk (`prev.sha256 != sha`).
                 new_files_map.insert(rel, prev.clone());
                 skipped += 1;
+                remote_updates_available += 1;
                 continue;
             }
-            if is_concurrent_remote_conflict(prev, &remote_rel, encrypted, base_sha, &this_client_id) {
-                // #706 + #752 — True concurrent modification by ANOTHER workspace replica.
+            if is_concurrent_remote_conflict(prev, &remote_rel, encrypted, base_sha, local_base.is_some(), &this_client_id) {
+                // #706 + #752 + #776 — True concurrent modification by ANOTHER workspace replica.
+                // Never block push on `.solomd/order.json` / `sort.json`; merge cleanly on follow-up pull.
                 new_files_map.insert(rel.clone(), prev.clone());
                 skipped += 1;
-                conflict_blocked.push(rel);
+                if is_sync_tree_meta(Path::new(&rel)) {
+                    remote_updates_available += 1;
+                } else {
+                    conflict_blocked.push(rel);
+                }
                 continue;
             }
             let old_remote_full = format!("{ws_remote_root}/{}", prev.remote_rel);
@@ -5896,15 +9183,34 @@ async fn baidu_push_folder(
                 is_first_sync: false,
             });
         } else {
-            pending_uploads.push(PendingBaiduUpload {
-                rel,
-                full_path,
-                remote_rel,
-                sha,
-                size,
-                loaded_bytes,
-                is_first_sync: true,
-            });
+            match classify_absent_from_remote_on_push(remote_had_manifest, &rel, &sha, base_sha) {
+                AbsentFromRemoteDisposition::SkipRemotelyRemoved => {
+                    skipped += 1;
+                    remote_updates_available += 1;
+                    continue;
+                }
+                AbsentFromRemoteDisposition::ConflictRemotelyRemoved => {
+                    skipped += 1;
+                    conflict_blocked.push(rel.clone());
+                    append_sync_log(
+                        "cloud_api",
+                        "push",
+                        &format!("🛡️ 云端已由其他设备删除或移动，已阻止重新上传本地修改: {rel}"),
+                    );
+                    continue;
+                }
+                AbsentFromRemoteDisposition::UploadNew => {
+                    pending_uploads.push(PendingBaiduUpload {
+                        rel,
+                        full_path,
+                        remote_rel,
+                        sha,
+                        size,
+                        loaded_bytes,
+                        is_first_sync: true,
+                    });
+                }
+            }
         }
     }
     if hash_cache_dirty {
@@ -5917,27 +9223,96 @@ async fn baidu_push_folder(
     for item in &pending_uploads {
         pending_upload_rels.insert(item.rel.clone());
     }
+    let mut protected_remote_rels: Vec<String> = Vec::new();
+    let mut new_tombstones: Vec<(String, ManifestTombstone)> = Vec::new();
     for (rem_rel_key, rem_entry) in &manifest.files {
         if !new_files_map.contains_key(rem_rel_key) && !pending_upload_rels.contains(rem_rel_key) {
-            let was_deleted_locally = local_base
-                .as_ref()
-                .map(|b| b.files.contains_key(rem_rel_key))
-                .unwrap_or(false);
-            if was_deleted_locally {
-                stale_remote_paths.push(format!("{ws_remote_root}/{}", rem_entry.remote_rel));
-                let mut cur = rem_entry.remote_rel.as_str();
-                while let Some(slash) = cur.rfind('/') {
-                    let parent = &cur[..slash];
-                    if parent.is_empty() {
-                        break;
+            match classify_missing_local_on_push(
+                local_base.as_ref(),
+                rem_rel_key,
+                rem_entry,
+                &this_client_id,
+            ) {
+                MissingLocalDisposition::SafeDelete => {
+                    let prev_tomb_rev = manifest
+                        .tombstones
+                        .get(rem_rel_key)
+                        .map(|t| t.deleted_rev)
+                        .unwrap_or(0);
+                    new_tombstones.push((
+                        rem_rel_key.clone(),
+                        ManifestTombstone {
+                            deleted_at: now_unix_secs(),
+                            deleted_sha256: rem_entry.sha256.clone(),
+                            deleted_rev: rem_entry.rev.max(prev_tomb_rev) + 1,
+                            client_id: Some(this_client_id.clone()),
+                        },
+                    ));
+                    stale_remote_paths.push(format!("{ws_remote_root}/{}", rem_entry.remote_rel));
+                    let mut cur = rem_entry.remote_rel.as_str();
+                    while let Some(slash) = cur.rfind('/') {
+                        let parent = &cur[..slash];
+                        if parent.is_empty() {
+                            break;
+                        }
+                        candidate_stale_dirs.insert(parent.to_string());
+                        cur = parent;
                     }
-                    candidate_stale_dirs.insert(parent.to_string());
-                    cur = parent;
                 }
-            } else {
-                new_files_map.insert(rem_rel_key.clone(), rem_entry.clone());
+                MissingLocalDisposition::KeepRemoteNew => {
+                    new_files_map.insert(rem_rel_key.clone(), rem_entry.clone());
+                    remote_updates_available += 1;
+                }
+                MissingLocalDisposition::PreserveRemoteModified => {
+                    new_files_map.insert(rem_rel_key.clone(), rem_entry.clone());
+                    if is_sync_tree_meta(Path::new(rem_rel_key)) {
+                        remote_updates_available += 1;
+                    } else {
+                        protected_remote_rels.push(rem_rel_key.clone());
+                        if !conflict_blocked.contains(rem_rel_key) {
+                            conflict_blocked.push(rem_rel_key.clone());
+                        }
+                    }
+                    append_sync_log(
+                        "cloud_api",
+                        "push",
+                        &format!(
+                            "🛡️ 远端存在其他设备的新修改，已阻止因本地删除/重命名而移除云端文件: {rem_rel_key}"
+                        ),
+                    );
+                }
             }
         }
+    }
+    // #786 / #787 — If local renamed a file/folder offline whose old path has newer edits on
+    // the cloud, do NOT upload the renamed local path (preventing dual-live copies on Baidu!).
+    let local_new_sha_by_rel: HashMap<String, String> = pending_uploads
+        .iter()
+        .filter(|item| !manifest.files.contains_key(&item.rel))
+        .map(|item| (item.rel.clone(), item.sha.clone()))
+        .collect();
+    let local_renamed_blocked = find_local_renamed_paths_for_protected_remote(
+        &protected_remote_rels,
+        local_base.as_ref(),
+        &local_new_sha_by_rel,
+    );
+    if !local_renamed_blocked.is_empty() {
+        pending_uploads.retain(|item| {
+            if let Some(old_rel) = local_renamed_blocked.get(&item.rel) {
+                skipped += 1;
+                append_sync_log(
+                    "cloud_api",
+                    "push",
+                    &format!(
+                        "🛡️ 云端原文件「{old_rel}」已有更新，已阻止上传本地改名后的「{}」",
+                        item.rel
+                    ),
+                );
+                false
+            } else {
+                true
+            }
+        });
     }
     let diff_ms = t_diff.elapsed().as_millis();
     let to_upload_total = pending_uploads.len();
@@ -6021,6 +9396,8 @@ async fn baidu_push_folder(
                     updated_at: now_unix_secs(),
                     encrypted,
                     client_id: Some(this_client_id_c),
+                    rev: 0,
+                    prev_sha256: None,
                 };
                 Ok::<(String, SyncFileManifestEntry, usize, u128, BaiduUploadTiming), String>((
                     item.rel,
@@ -6033,7 +9410,15 @@ async fn baidu_push_folder(
         }
         let results = futures_util::future::join_all(handles).await;
         for res in results {
-            let (rel, entry, upload_len, enc_ms, timing) = res?;
+            let (rel, mut entry, upload_len, enc_ms, timing) = res?;
+            let (next_rev, prev_sha256) = next_entry_revision(
+                manifest.files.get(&rel),
+                local_base.as_ref().and_then(|b| b.files.get(&rel)),
+                manifest.tombstones.get(&rel),
+                local_base.as_ref().and_then(|b| b.tombstones.get(&rel)),
+            );
+            entry.rev = next_rev;
+            entry.prev_sha256 = prev_sha256;
             new_files_map.insert(rel.clone(), entry);
             uploaded_rels.insert(rel.clone());
             uploaded += 1;
@@ -6052,13 +9437,16 @@ async fn baidu_push_folder(
         }
     }
 
-    // [4/5] Merge directory tree (#760) & batch delete removed remote files/empty dirs
+    // [4/5] Merge directory tree (#760 + #833) & batch delete removed remote files/empty dirs
     let (merged_dirs, locally_deleted_dirs) = merge_synced_dirs_for_push(
         &local_dirs,
         &new_files_map,
         &old_manifest_dirs,
-        local_base.as_ref().map(|b| b.dirs.as_slice()),
+        &manifest.dir_tombstones,
+        remote_had_manifest,
+        local_base.as_ref(),
     );
+    reconcile_dir_tombstones_for_push(&mut manifest.dir_tombstones, &merged_dirs, &locally_deleted_dirs);
     for d in locally_deleted_dirs {
         candidate_stale_dirs.insert(d);
     }
@@ -6109,34 +9497,84 @@ async fn baidu_push_folder(
         append_sync_log("cloud_api", "push", "[4/5] 无需清理远程旧文件或空目录");
     }
 
+    let rename_conflicts = analyze_push_rename_conflicts(
+        &conflict_blocked,
+        &manifest,
+        local_base.as_ref(),
+        &local_renamed_blocked,
+    );
+    let next_renames = record_push_renames(
+        local_base.as_ref(),
+        &new_files_map,
+        &manifest.renames,
+    );
+    let renames_changed = manifest.renames != next_renames;
+
     // [5/5] Upload compact manifest.json only when changed, and update caches
     let dirs_changed = old_manifest_dirs != merged_dirs;
-    manifest.version = 1;
+    manifest.version = 2;
     manifest.workspace_name = workspace_folder_name(workspace);
     manifest.updated_at = now_unix_secs();
     manifest.encrypted = encrypted;
     manifest.files = new_files_map;
     manifest.dirs = merged_dirs;
+    manifest.renames = next_renames;
+    for (rel, tomb) in new_tombstones {
+        manifest.tombstones.insert(rel, tomb);
+    }
+    // #839 / #845 — Drop stale file tombstones for paths that are live in `manifest.files`.
+    manifest
+        .tombstones
+        .retain(|rel, _| !manifest.files.contains_key(rel));
+    manifest.writer_client_id = Some(this_client_id.clone());
+
+    // #817 / #818 — CRITICAL: When a push uploaded 0 files, deleted 0 remote files,
+    // AND is aborting on multi-device conflicts, NEVER overwrite cloud `manifest.json`
+    // / `manifest_<id>.json` or `local_base`! Doing so from a stale conflicting client
+    // resurrected remotely-renamed/deleted folders in `manifest.dirs`, clobbered cloud
+    // `renames`, and prevented the immediate follow-up Pull from creating conflict copies.
+    if !conflict_blocked.is_empty() && uploaded == 0 && remote_deleted_count == 0 {
+        let err_msg =
+            format_push_conflict_error_detailed(&conflict_blocked, &rename_conflicts, uploaded);
+        append_sync_log(
+            "cloud_api",
+            "push",
+            &format!("🛡️ 推送因多端并发冲突中止（未上传任何文件，保留云端清单与本地基线不变）: {err_msg}"),
+        );
+        return Err(err_msg);
+    }
 
     let manifest_changed = !remote_had_manifest
         || uploaded > 0
         || remote_deleted_count > 0
         || dirs_changed
+        || renames_changed
         || old_manifest_encrypted != encrypted;
 
     if manifest_changed {
         if let Ok(manifest_bytes) = serde_json::to_vec(&manifest) {
             let kb = (manifest_bytes.len() + 512) / 1024;
             let t_up_m = std::time::Instant::now();
+            let own_shard_remote_path = format!("{ws_remote_root}/{}", shard_manifest_rel(&this_client_id));
             append_sync_log(
                 "cloud_api",
                 "push",
                 &format!(
-                    "[5/5] 正在上传同步清单 manifest.json（{kb}KB，{} 文件 / {} 目录）…",
+                    "[5/5] 正在上传分片清单 {} 与同步清单 manifest.json（{kb}KB，{} 文件 / {} 目录）…",
+                    shard_manifest_filename(&this_client_id),
                     manifest.files.len(),
                     manifest.dirs.len()
                 ),
             );
+            // #757 — Upload this device's isolated shard first so concurrent pushes
+            // from other devices never lose our changes even if `manifest.json` races.
+            let _ = baidu_upload_single_file_timed(
+                client,
+                token,
+                &own_shard_remote_path,
+                manifest_bytes.clone(),
+            )
+            .await;
             let m_timing = baidu_upload_single_file_timed(
                 client,
                 token,
@@ -6180,18 +9618,27 @@ async fn baidu_push_folder(
     );
 
     if !conflict_blocked.is_empty() {
-        let err_msg = format_push_conflict_error(&conflict_blocked, uploaded);
+        let err_msg =
+            format_push_conflict_error_detailed(&conflict_blocked, &rename_conflicts, uploaded);
         emit_sync_progress("cloud_api", "push", 100, 100, &err_msg);
         return Err(err_msg);
     }
 
     let mode_label = if encrypted { "加密分类目录" } else { "分类目录" };
+    let msg = if repair_missing {
+        format!(
+            "百度网盘修复性上传完成：补齐云端缺失文件 {repaired} 个，本次共上传 {uploaded} 个文件，跳过已一致 {skipped} 个（网盘路径：{ws_remote_root}）"
+        )
+    } else {
+        format!(
+            "百度网盘{mode_label}同步完成：新增/更新 {uploaded} 个文件，跳过未改动 {skipped} 个文件（网盘路径：{ws_remote_root}）"
+        )
+    };
     Ok(WebdavSyncResult {
         uploaded,
         downloaded: 0,
-        message: format!(
-            "百度网盘{mode_label}同步完成：新增/更新 {uploaded} 个文件，跳过未改动 {skipped} 个文件（网盘路径：{ws_remote_root}）"
-        ),
+        message: msg,
+        remote_updates_available,
     })
 }
 
@@ -6227,6 +9674,7 @@ async fn baidu_pull_folder(
     );
     let mut fast_files: Option<Vec<(String, String, u64)>> = None;
     let mut manifest_meta_from_listall: Option<BaiduRemoteFileMeta> = None;
+    let mut shard_metas_from_listall: Vec<(String, BaiduRemoteFileMeta)> = Vec::new();
     let mut listall_fail_reason: Option<String> = None;
     let mut listall_pages: usize = 0;
     {
@@ -6258,6 +9706,9 @@ async fn baidu_pull_folder(
                 }
             };
             let status = resp.status();
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                return Err(baidu_auth_error_message(111, "HTTP 401").unwrap());
+            }
             let json: serde_json::Value = match resp.json().await {
                 Ok(v) => v,
                 Err(e) => {
@@ -6272,6 +9723,9 @@ async fn baidu_pull_folder(
                     .get("errmsg")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                if let Some(auth_err) = baidu_auth_error_message(errno, errmsg) {
+                    return Err(auth_err);
+                }
                 listall_fail_reason = Some(format!("errno={errno} {errmsg}").trim().to_string());
                 ok = false;
                 break;
@@ -6294,9 +9748,17 @@ async fn baidu_pull_folder(
                         .strip_prefix(&ws_remote_root)
                         .unwrap_or(server_path)
                         .trim_start_matches('/');
-                    // #750 — Capture `.solomd-sync/manifest.json` metadata directly from `listall`
+                    // #750 + #817/#818 — Capture `.solomd-sync/manifest.json` AND every
+                    // per-device shard `manifest_<id>.json` directly from `listall` so
+                    // pull never drops peer device shards when `listall` succeeds!
                     if rel == SYNC_MANIFEST_REL || server_path == manifest_remote_path {
                         manifest_meta_from_listall = extract_baidu_file_meta(item, &manifest_remote_path);
+                        continue;
+                    }
+                    if rel.starts_with(&format!("{SYNC_META_DIR}/")) && is_shard_manifest_name(name) {
+                        if let Some(sm) = extract_baidu_file_meta(item, server_path) {
+                            shard_metas_from_listall.push((name.to_string(), sm));
+                        }
                         continue;
                     }
                     // #760 — Allow `.solomd/order.json` and `.solomd/sort.json` (plus `.enc`) so
@@ -6342,14 +9804,20 @@ async fn baidu_pull_folder(
         "pull",
         &format!("[2/4] 正在读取百度网盘同步清单 ({manifest_remote_path})…"),
     );
+    let prefetched_shards = if fast_files.is_some() {
+        Some(shard_metas_from_listall)
+    } else {
+        None
+    };
     let manifest_report = baidu_fetch_manifest_smart(
         client,
         token,
         workspace,
         &meta_remote_dir,
         manifest_meta_from_listall,
+        prefetched_shards,
     )
-    .await;
+    .await?;
     append_sync_log(
         "cloud_api",
         "pull",
@@ -6399,11 +9867,18 @@ async fn baidu_pull_folder(
             ),
         );
         let t_bfs = std::time::Instant::now();
+        const BFS_FALLBACK_TIMEOUT_SECS: u64 = 90;
         let mut queue = vec![ws_remote_root.clone()];
         let mut visited = HashSet::new();
         const BFS_CONCURRENCY: usize = 4;
 
         while !queue.is_empty() {
+            if t_bfs.elapsed().as_secs() >= BFS_FALLBACK_TIMEOUT_SECS {
+                return Err(format!(
+                    "百度网盘目录遍历超时（超过 {BFS_FALLBACK_TIMEOUT_SECS} 秒，已扫描 {} 个目录），请检查网络或重新授权后重试",
+                    visited.len()
+                ));
+            }
             let mut batch: Vec<String> = Vec::with_capacity(BFS_CONCURRENCY);
             while batch.len() < BFS_CONCURRENCY {
                 let Some(cur_dir) = queue.pop() else {
@@ -6446,8 +9921,12 @@ async fn baidu_pull_folder(
                 let (cur_dir, list_json) = res?;
                 let errno = list_json.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
                 if errno != 0 {
-                    // If the dedicated workspace folder doesn't exist yet, try legacy bundle fallback
-                    if cur_dir == ws_remote_root {
+                    let errmsg = list_json.get("errmsg").and_then(|v| v.as_str()).unwrap_or("");
+                    if let Some(auth_err) = baidu_auth_error_message(errno, errmsg) {
+                        return Err(auth_err);
+                    }
+                    // If the dedicated workspace folder doesn't exist yet (`errno=-9`), try legacy bundle fallback
+                    if cur_dir == ws_remote_root && errno == -9 {
                         if let Ok(bundle) = baidu_download_bundle(client, token, remote_dir).await {
                             let ws_buf = workspace.to_path_buf();
                             let pass_str = passphrase.to_string();
@@ -6460,6 +9939,7 @@ async fn baidu_pull_folder(
                                 uploaded: 0,
                                 downloaded: count,
                                 message: format!("已从百度网盘旧版加密包还原 {count} 个文件"),
+                                remote_updates_available: 0,
                             });
                         }
                     }
@@ -6527,6 +10007,10 @@ async fn baidu_pull_folder(
     let mut downloaded = 0usize;
     let mut skipped = 0usize;
     let mut conflicts = 0usize;
+    // #860 — Per-file download failures must not abort the whole pull: the
+    // conflict copies produced by other files are what the UI's conflict
+    // modal needs to surface.
+    let mut failed_downloads: Vec<(String, String)> = Vec::new();
 
     for (server_path, fs_id) in remote_files {
         let rel_from_ws = server_path
@@ -6541,6 +10025,16 @@ async fn baidu_pull_folder(
                 let stripped = rel_from_ws.strip_suffix(".enc").unwrap_or(rel_from_ws);
                 unmap_categorized_rel_path(stripped, categorize_files)
             };
+            // #827 — Never re-download stale cloud objects that are already
+            // deleted/tombstoned in the authoritative remote manifest.
+            if manifest_entry.is_none() {
+                if let Some(ref fm) = manifest_opt {
+                    if is_tombstoned_orphan_in_manifest(fm, &local_rel) {
+                        skipped += 1;
+                        continue;
+                    }
+                }
+            }
 
             let local_target = workspace.join(&local_rel);
             if !should_sync_file(&local_target) {
@@ -6549,6 +10043,16 @@ async fn baidu_pull_folder(
 
             // Incremental check: skip download if local file already matches remote manifest SHA-256
             if let Some(me) = manifest_entry {
+                if should_skip_pull_for_local_delete(
+                    workspace,
+                    &local_target,
+                    &local_rel,
+                    Some(me.sha256.as_str()),
+                    local_base.as_ref(),
+                ) {
+                    skipped += 1;
+                    continue;
+                }
                 if local_target.exists() {
                     if let Ok(existing_bytes) = std::fs::read(&local_target) {
                         if sha256_hex(&existing_bytes) == me.sha256 {
@@ -6564,7 +10068,52 @@ async fn baidu_pull_folder(
                 // #618 — Gentle pacing avoids d.pcs.baidu.com burst connection resets.
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
             }
-            let raw_bytes = baidu_download_by_fsid(client, token, fs_id).await?;
+            let raw_bytes = match baidu_download_by_fsid(client, token, fs_id).await {
+                Ok(bytes) => bytes,
+                Err(first_err) => {
+                    // #860 — A stale fs_id (file replaced on another device
+                    // between listing and download) makes `filemetas` return
+                    // errno=0 with an empty list. Re-resolve the fs_id from
+                    // the parent directory listing and retry once.
+                    let refreshed = match server_path.rsplit_once('/') {
+                        Some((parent, name)) => baidu_list_single_file_meta(client, token, parent, name)
+                            .await
+                            .filter(|meta| meta.fs_id != fs_id)
+                            .map(|meta| meta.fs_id),
+                        None => None,
+                    };
+                    let retried = match refreshed {
+                        Some(new_fs_id) => {
+                            append_sync_log(
+                                "cloud_api",
+                                "pull",
+                                &format!(
+                                    "文件 {rel_from_ws} 的 fs_id 已过期，刷新为 {new_fs_id} 后重试下载"
+                                ),
+                            );
+                            baidu_download_by_fsid(client, token, new_fs_id).await
+                        }
+                        None => Err(first_err.clone()),
+                    };
+                    match retried {
+                        Ok(bytes) => bytes,
+                        Err(retry_err) => {
+                            let reason = if retry_err == first_err {
+                                first_err
+                            } else {
+                                format!("{first_err}；刷新 fs_id 后重试仍失败: {retry_err}")
+                            };
+                            append_sync_log(
+                                "cloud_api",
+                                "pull",
+                                &format!("下载失败 {local_rel}：{reason}"),
+                            );
+                            failed_downloads.push((local_rel.clone(), reason));
+                            continue;
+                        }
+                    }
+                }
+            };
             let plain_bytes = if rel_from_ws.ends_with(".enc") {
                 let Some(ref key) = enc_key else {
                     return Err(format!("文件 {rel_from_ws} 已加密，请输入正确的加密口令"));
@@ -6624,12 +10173,23 @@ async fn baidu_pull_folder(
                 }
             }
 
-            if let Some(parent) = local_target.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("创建本地目录失败: {e}"))?;
+            let write_bytes = if let Some(ref fm) = manifest_opt {
+                resolve_pull_tree_order_bytes(workspace, &local_rel, &local_target, plain_bytes.clone(), fm)
+            } else {
+                plain_bytes.clone()
+            };
+            let expected_sha = manifest_entry.map(|me| me.sha256.as_str());
+            if !verify_and_write_pulled_file(
+                &local_rel,
+                &local_target,
+                &plain_bytes,
+                &write_bytes,
+                expected_sha,
+                "cloud_api",
+            )? {
+                failed_downloads.push((local_rel.clone(), "远端文件校验不匹配（可能未上传完整）".into()));
+                continue;
             }
-            std::fs::write(&local_target, &plain_bytes)
-                .map_err(|e| format!("写入本地文件 {local_rel} 失败: {e}"))?;
             downloaded_or_matched.insert(local_rel.clone());
             downloaded += 1;
             let total_est = remote_to_entry.len().max(downloaded + skipped);
@@ -6646,13 +10206,15 @@ async fn baidu_pull_folder(
     let mut created_dirs = 0usize;
     let mut removed_dirs = 0usize;
     if let Some(ref m) = manifest_opt {
-        removed_stale = cleanup_remotely_deleted_local_files(
+        let (rem_stale, rename_conflicts) = reconcile_remotely_deleted_local_files(
             workspace,
             m,
             local_base.as_ref(),
             max_versions,
             "cloud_api",
         );
+        removed_stale = rem_stale;
+        conflicts += rename_conflicts;
         let (c_dirs, r_dirs) = sync_local_dirs_from_manifest(
             workspace,
             m,
@@ -6684,13 +10246,93 @@ async fn baidu_pull_folder(
     } else {
         String::new()
     };
+    let failed_note = if failed_downloads.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "，{} 个文件下载失败（详见同步日志）",
+            failed_downloads.len()
+        )
+    };
     Ok(WebdavSyncResult {
         uploaded: 0,
         downloaded,
         message: format!(
-            "已从百度网盘专用目录 ({ws_remote_root}) 同步更新 {downloaded} 个文件（跳过未改动 {skipped} 个文件{removed_note}{conflict_note}）"
+            "已从百度网盘专用目录 ({ws_remote_root}) 同步更新 {downloaded} 个文件（跳过未改动 {skipped} 个文件{removed_note}{conflict_note}{failed_note}）"
         ),
+        remote_updates_available: 0,
     })
+}
+
+/// #757 (v5.5) — Fetch & merge OneDrive `.solomd-sync/manifest.json` + all `manifest_<id>.json`
+/// shards and opportunistically delete stale shards (>5 total & >30 days old).
+async fn onedrive_fetch_merged_manifest(
+    client: &reqwest::Client,
+    token: &str,
+    ws_remote_root: &str,
+    own_client_id: &str,
+) -> Option<SyncFolderManifest> {
+    let meta_rel = format!("{}/{}", ws_remote_root.trim_start_matches('/'), SYNC_META_DIR);
+    let list_url = format!(
+        "https://graph.microsoft.com/v1.0/me/drive/root:/{}:/children?$select=name",
+        encode_rel_segments(&meta_rel)
+    );
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(r) = client.get(&list_url).bearer_auth(token).send().await {
+        if r.status().is_success() {
+            if let Ok(json) = r.json::<serde_json::Value>().await {
+                if let Some(arr) = json.get("value").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(n) = item.get("name").and_then(|v| v.as_str()) {
+                            if n == "manifest.json" || is_shard_manifest_name(n) {
+                                names.push(n.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if names.is_empty() {
+        names.push("manifest.json".to_string());
+    }
+    let mut loaded: Vec<SyncFolderManifest> = Vec::new();
+    let mut shard_ages: Vec<(String, i64)> = Vec::new();
+    for fname in &names {
+        let rel = format!("{meta_rel}/{fname}");
+        let url = format!(
+            "https://graph.microsoft.com/v1.0/me/drive/root:/{}:/content",
+            encode_rel_segments(&rel)
+        );
+        if let Ok(r) = client.get(&url).bearer_auth(token).send().await {
+            if r.status().is_success() {
+                if let Ok(m) = serde_json::from_slice::<SyncFolderManifest>(&r.bytes().await.unwrap_or_default()) {
+                    if is_shard_manifest_name(fname) {
+                        shard_ages.push((fname.clone(), m.updated_at));
+                    }
+                    loaded.push(m);
+                }
+            }
+        }
+    }
+    let own_shard = shard_manifest_filename(own_client_id);
+    if shard_ages.len() > SHARD_MANIFEST_MAX_KEEP {
+        for fname in select_stale_shard_manifests(&shard_ages, &own_shard, now_unix_secs(), SHARD_MANIFEST_MAX_KEEP, SHARD_MANIFEST_STALE_SECS) {
+            let del_rel = format!("{meta_rel}/{fname}");
+            let del_url = format!(
+                "https://graph.microsoft.com/v1.0/me/drive/root:/{}",
+                encode_rel_segments(&del_rel)
+            );
+            let _ = client.delete(&del_url).bearer_auth(token).send().await;
+        }
+    }
+    if loaded.is_empty() {
+        None
+    } else if loaded.len() == 1 {
+        loaded.into_iter().next()
+    } else {
+        Some(merge_sharded_manifests_detailed(&loaded).manifest)
+    }
 }
 
 async fn onedrive_push_folder(
@@ -6703,6 +10345,7 @@ async fn onedrive_push_folder(
     auto_workspace_subdir: bool,
     categorize_files: bool,
     max_versions: usize,
+    repair_missing: bool,
 ) -> Result<WebdavSyncResult, String> {
     let ws_remote_root =
         resolve_remote_workspace_dir("onedrive", remote_dir, workspace, auto_workspace_subdir);
@@ -6711,22 +10354,24 @@ async fn onedrive_push_folder(
         "https://graph.microsoft.com/v1.0/me/drive/root:/{}:/content",
         encode_rel_segments(&manifest_rel)
     );
+    let local_base = read_local_base_manifest(workspace);
+    let this_client_id = get_or_create_workspace_client_id(workspace);
 
-    let mut manifest: SyncFolderManifest = match client.get(&manifest_url).bearer_auth(token).send().await {
-        Ok(r) if r.status().is_success() => {
-            let b = r.bytes().await.unwrap_or_default();
-            serde_json::from_slice(&b).unwrap_or_default()
-        }
-        _ => SyncFolderManifest {
-            version: 1,
-            workspace_name: workspace_folder_name(workspace),
-            updated_at: now_unix_secs(),
-            encrypted,
-            vault_crypto: None,
-            files: BTreeMap::new(),
-            dirs: Vec::new(),
-        },
-    };
+    let merged_remote = onedrive_fetch_merged_manifest(client, token, &ws_remote_root, &this_client_id).await;
+    let remote_had_manifest = merged_remote.is_some();
+    let mut manifest: SyncFolderManifest = merged_remote.unwrap_or_else(|| SyncFolderManifest {
+        version: 2,
+        workspace_name: workspace_folder_name(workspace),
+        updated_at: now_unix_secs(),
+        encrypted,
+        vault_crypto: None,
+        files: BTreeMap::new(),
+        dirs: Vec::new(),
+        renames: BTreeMap::new(),
+        tombstones: BTreeMap::new(),
+        dir_tombstones: BTreeMap::new(),
+        writer_client_id: None,
+    });
 
     let enc_key: Option<[u8; 32]> = if encrypted {
         if let Some(ref vc) = manifest.vault_crypto {
@@ -6740,13 +10385,22 @@ async fn onedrive_push_folder(
         None
     };
 
-    let local_base = read_local_base_manifest(workspace);
-    let this_client_id = get_or_create_workspace_client_id(workspace);
+    if repair_missing && remote_had_manifest {
+        let check = detect_unpulled_remote_updates(Some(&manifest), local_base.as_ref(), &this_client_id);
+        if !check.is_empty() {
+            let err = format_repair_upload_blocked_error(&check);
+            emit_sync_progress("cloud_api", "push", 100, 100, &err);
+            return Err(err);
+        }
+    }
+    snapshot_workspace_tree_order_for_push(workspace);
     let mut local_files = Vec::new();
     collect_local_files(workspace, workspace, &mut local_files);
     let total_files = local_files.len();
     let mut uploaded = 0usize;
+    let mut repaired = 0usize;
     let mut skipped = 0usize;
+    let mut remote_updates_available = 0usize;
     let mut conflict_blocked: Vec<String> = Vec::new();
     let mut uploaded_rels: HashSet<String> = HashSet::new();
     let mut new_files_map = BTreeMap::new();
@@ -6762,8 +10416,25 @@ async fn onedrive_push_folder(
             .and_then(|m| m.files.get(&rel))
             .map(|e| e.sha256.as_str());
 
+        let missing_on_cloud_repair = if repair_missing {
+            let full_remote = format!("{}/{}", ws_remote_root.trim_start_matches('/'), remote_rel);
+            let check_url = format!(
+                "https://graph.microsoft.com/v1.0/me/drive/root:/{}:?$select=id",
+                encode_rel_segments(&full_remote)
+            );
+            match client.get(&check_url).bearer_auth(token).send().await {
+                Ok(r) => !r.status().is_success(),
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+
         let mut stale_remote_rel: Option<String> = None;
-        if let Some(prev) = manifest.files.get(&rel) {
+        if missing_on_cloud_repair {
+            repaired += 1;
+            append_sync_log("cloud_api", "push", &format!("🔧 修复性上传：检测到 OneDrive 缺失文件，正在补齐: {rel}"));
+        } else if let Some(prev) = manifest.files.get(&rel) {
             if prev.sha256 == sha && prev.remote_rel == remote_rel && prev.encrypted == encrypted {
                 new_files_map.insert(rel.clone(), prev.clone());
                 skipped += 1;
@@ -6775,18 +10446,38 @@ async fn onedrive_push_folder(
             {
                 new_files_map.insert(rel.clone(), prev.clone());
                 skipped += 1;
+                remote_updates_available += 1;
                 continue;
             }
-            if is_concurrent_remote_conflict(prev, &remote_rel, encrypted, base_sha, &this_client_id) {
+            if is_concurrent_remote_conflict(prev, &remote_rel, encrypted, base_sha, local_base.is_some(), &this_client_id) {
                 new_files_map.insert(rel.clone(), prev.clone());
                 skipped += 1;
-                conflict_blocked.push(rel.clone());
+                if is_sync_tree_meta(Path::new(&rel)) {
+                    remote_updates_available += 1;
+                } else {
+                    conflict_blocked.push(rel.clone());
+                }
                 continue;
             }
             if prev.remote_rel != remote_rel {
                 stale_remote_rel = Some(prev.remote_rel.clone());
             }
             let _ = save_local_version_snapshot(workspace, &rel, &plain_bytes, "OneDrive 同步快照", max_versions);
+        } else {
+            match classify_absent_from_remote_on_push(remote_had_manifest, &rel, &sha, base_sha) {
+                AbsentFromRemoteDisposition::SkipRemotelyRemoved => {
+                    skipped += 1;
+                    remote_updates_available += 1;
+                    continue;
+                }
+                AbsentFromRemoteDisposition::ConflictRemotelyRemoved => {
+                    skipped += 1;
+                    conflict_blocked.push(rel.clone());
+                    append_sync_log("cloud_api", "push", &format!("🛡️ 云端已由其他设备删除或移动，已阻止重新上传本地修改: {rel}"));
+                    continue;
+                }
+                AbsentFromRemoteDisposition::UploadNew => {}
+            }
         }
 
         let upload_bytes = if let Some(ref key) = enc_key {
@@ -6819,6 +10510,12 @@ async fn onedrive_push_folder(
             );
             let _ = client.delete(&del_url).bearer_auth(token).send().await;
         }
+        let (next_rev, prev_sha256) = next_entry_revision(
+            manifest.files.get(&rel),
+            local_base.as_ref().and_then(|b| b.files.get(&rel)),
+            manifest.tombstones.get(&rel),
+            local_base.as_ref().and_then(|b| b.tombstones.get(&rel)),
+        );
         new_files_map.insert(
             rel.clone(),
             SyncFileManifestEntry {
@@ -6829,6 +10526,8 @@ async fn onedrive_push_folder(
                 updated_at: now_unix_secs(),
                 encrypted,
                 client_id: Some(this_client_id.clone()),
+                rev: next_rev,
+                prev_sha256,
             },
         );
         uploaded_rels.insert(rel.clone());
@@ -6842,19 +10541,54 @@ async fn onedrive_push_folder(
         );
     }
 
+    remote_updates_available += merge_missing_remote_entries_for_push(
+        &manifest.files,
+        &mut new_files_map,
+        local_base.as_ref(),
+        &this_client_id,
+        &mut conflict_blocked,
+        "cloud_api",
+    );
+
     let mut local_dirs = Vec::new();
     collect_local_dirs(workspace, workspace, &mut local_dirs);
-    let (merged_dirs, _) = merge_synced_dirs_for_push(
+    record_safe_delete_tombstones(&manifest.files, &new_files_map, &mut manifest.tombstones, &this_client_id);
+    let (merged_dirs, deleted_dirs) = merge_synced_dirs_for_push(
         &local_dirs,
         &new_files_map,
         &manifest.dirs,
-        local_base.as_ref().map(|b| b.dirs.as_slice()),
+        &manifest.dir_tombstones,
+        remote_had_manifest,
+        local_base.as_ref(),
     );
+    reconcile_dir_tombstones_for_push(&mut manifest.dir_tombstones, &merged_dirs, &deleted_dirs);
+    let rename_conflicts = analyze_push_rename_conflicts(
+        &conflict_blocked,
+        &manifest,
+        local_base.as_ref(),
+        &BTreeMap::new(),
+    );
+    let next_renames = record_push_renames(local_base.as_ref(), &new_files_map, &manifest.renames);
+    manifest.version = 2;
     manifest.updated_at = now_unix_secs();
     manifest.encrypted = encrypted;
     manifest.files = new_files_map;
     manifest.dirs = merged_dirs;
+    manifest.renames = next_renames;
+    manifest.writer_client_id = Some(this_client_id.clone());
     if let Ok(m_bytes) = serde_json::to_vec_pretty(&manifest) {
+        let shard_rel = format!("{}/{}", ws_remote_root.trim_start_matches('/'), shard_manifest_rel(&this_client_id));
+        let shard_url = format!(
+            "https://graph.microsoft.com/v1.0/me/drive/root:/{}:/content",
+            encode_rel_segments(&shard_rel)
+        );
+        let _ = client
+            .put(&shard_url)
+            .bearer_auth(token)
+            .header("Content-Type", "application/json")
+            .body(m_bytes.clone())
+            .send()
+            .await;
         let _ = client
             .put(&manifest_url)
             .bearer_auth(token)
@@ -6866,15 +10600,21 @@ async fn onedrive_push_folder(
     write_local_base_manifest_after_push(workspace, &manifest, local_base.as_ref(), &uploaded_rels);
 
     if !conflict_blocked.is_empty() {
-        let err_msg = format_push_conflict_error(&conflict_blocked, uploaded);
+        let err_msg = format_push_conflict_error_detailed(&conflict_blocked, &rename_conflicts, uploaded);
         emit_sync_progress("cloud_api", "push", 100, 100, &err_msg);
         return Err(err_msg);
     }
 
+    let msg = if repair_missing {
+        format!("OneDrive 修复性上传完成：补齐云端缺失文件 {repaired} 个，共上传 {uploaded} 个，跳过 {skipped} 个 ({ws_remote_root})")
+    } else {
+        format!("OneDrive 分类目录同步完成：上传 {uploaded} 个文件，跳过 {skipped} 个未改动文件 ({ws_remote_root})")
+    };
     Ok(WebdavSyncResult {
         uploaded,
         downloaded: 0,
-        message: format!("OneDrive 分类目录同步完成：上传 {uploaded} 个文件，跳过 {skipped} 个未改动文件 ({ws_remote_root})"),
+        message: msg,
+        remote_updates_available,
     })
 }
 
@@ -6891,24 +10631,10 @@ async fn onedrive_pull_folder(
 ) -> Result<WebdavSyncResult, String> {
     let ws_remote_root =
         resolve_remote_workspace_dir("onedrive", remote_dir, workspace, auto_workspace_subdir);
-    let manifest_rel = format!("{}/{}", ws_remote_root.trim_start_matches('/'), SYNC_MANIFEST_REL);
-    let manifest_url = format!(
-        "https://graph.microsoft.com/v1.0/me/drive/root:/{}:/content",
-        encode_rel_segments(&manifest_rel)
-    );
-
-    let resp = client
-        .get(&manifest_url)
-        .bearer_auth(token)
-        .send()
+    let this_client_id = get_or_create_workspace_client_id(workspace);
+    let manifest = onedrive_fetch_merged_manifest(client, token, &ws_remote_root, &this_client_id)
         .await
-        .map_err(|e| format!("连接 OneDrive 失败: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("OneDrive 目录 ({ws_remote_root}) 下未找到同步清单 manifest.json"));
-    }
-    let m_bytes = resp.bytes().await.unwrap_or_default();
-    let manifest: SyncFolderManifest =
-        serde_json::from_slice(&m_bytes).map_err(|e| format!("解析 OneDrive 同步清单失败: {e}"))?;
+        .ok_or_else(|| format!("OneDrive 目录 ({ws_remote_root}) 下未找到同步清单 manifest.json"))?;
 
     let dec_key: Option<[u8; 32]> = if manifest.encrypted || encrypted {
         let vc = manifest
@@ -6932,6 +10658,16 @@ async fn onedrive_pull_folder(
             .as_ref()
             .and_then(|m| m.files.get(local_rel))
             .map(|e| e.sha256.as_str());
+        if should_skip_pull_for_local_delete(
+            workspace,
+            &target_local,
+            local_rel,
+            Some(entry.sha256.as_str()),
+            local_base.as_ref(),
+        ) {
+            skipped += 1;
+            continue;
+        }
 
         if target_local.is_file() {
             if let Ok(existing) = std::fs::read(&target_local) {
@@ -6956,7 +10692,10 @@ async fn onedrive_pull_folder(
                     Some(b_sha) => local_sha != b_sha && entry.sha256 != b_sha,
                     None => true,
                 };
-                if is_conflict && write_conflict_copy_file(workspace, local_rel, &existing, "本地修改").is_some() {
+                if is_conflict
+                    && !is_sync_tree_meta(Path::new(local_rel))
+                    && write_conflict_copy_file(workspace, local_rel, &existing, "本地修改").is_some()
+                {
                     conflicts += 1;
                 }
             }
@@ -6983,11 +10722,25 @@ async fn onedrive_pull_folder(
         } else {
             raw_bytes
         };
-        if let Some(parent) = target_local.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        let write_bytes = resolve_pull_tree_order_bytes(
+            workspace,
+            local_rel,
+            &target_local,
+            plain_bytes.clone(),
+            &manifest,
+        );
+        if !verify_and_write_pulled_file(
+            local_rel,
+            &target_local,
+            &plain_bytes,
+            &write_bytes,
+            Some(entry.sha256.as_str()),
+            "cloud_api",
+        )? {
+            skipped += 1;
+            continue;
         }
-        std::fs::write(&target_local, &plain_bytes)
-            .map_err(|e| format!("写入本地文件 {local_rel} 失败: {e}"))?;
+        let plain_bytes = write_bytes;
         let _ = save_local_version_snapshot(
             workspace,
             local_rel,
@@ -7006,13 +10759,14 @@ async fn onedrive_pull_folder(
         );
     }
 
-    let _ = cleanup_remotely_deleted_local_files(
+    let (_removed_stale, rename_conflicts) = reconcile_remotely_deleted_local_files(
         workspace,
         &manifest,
         local_base.as_ref(),
         max_versions,
         "cloud_api",
     );
+    conflicts += rename_conflicts;
     let _ = sync_local_dirs_from_manifest(workspace, &manifest, local_base.as_ref(), "cloud_api");
     write_local_base_manifest_after_pull(workspace, &manifest, local_base.as_ref(), &downloaded_or_matched);
     let conflict_note = if conflicts > 0 {
@@ -7026,7 +10780,83 @@ async fn onedrive_pull_folder(
         message: format!(
             "已从 OneDrive 专用目录 ({ws_remote_root}) 同步更新 {downloaded} 个文件（跳过未改动 {skipped} 个{conflict_note}）"
         ),
+        remote_updates_available: 0,
     })
+}
+
+/// #757 (v5.5) — Fetch & merge Dropbox `.solomd-sync/manifest.json` + all `manifest_<id>.json`
+/// shards and opportunistically delete stale shards (>5 total & >30 days old).
+async fn dropbox_fetch_merged_manifest(
+    client: &reqwest::Client,
+    token: &str,
+    ws_remote_root: &str,
+    own_client_id: &str,
+) -> Option<SyncFolderManifest> {
+    let meta_dir = format!("{ws_remote_root}/{SYNC_META_DIR}");
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(r) = client
+        .post("https://api.dropboxapi.com/2/files/list_folder")
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "path": meta_dir, "recursive": false }))
+        .send()
+        .await
+    {
+        if r.status().is_success() {
+            if let Ok(json) = r.json::<serde_json::Value>().await {
+                if let Some(entries) = json.get("entries").and_then(|v| v.as_array()) {
+                    for e in entries {
+                        if let Some(n) = e.get("name").and_then(|v| v.as_str()) {
+                            if n == "manifest.json" || is_shard_manifest_name(n) {
+                                names.push(n.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if names.is_empty() {
+        names.push("manifest.json".to_string());
+    }
+    let mut loaded: Vec<SyncFolderManifest> = Vec::new();
+    let mut shard_ages: Vec<(String, i64)> = Vec::new();
+    for fname in &names {
+        let arg = serde_json::json!({ "path": format!("{meta_dir}/{fname}") }).to_string();
+        if let Ok(r) = client
+            .post("https://content.dropboxapi.com/2/files/download")
+            .bearer_auth(token)
+            .header("Dropbox-API-Arg", arg)
+            .send()
+            .await
+        {
+            if r.status().is_success() {
+                if let Ok(m) = serde_json::from_slice::<SyncFolderManifest>(&r.bytes().await.unwrap_or_default()) {
+                    if is_shard_manifest_name(fname) {
+                        shard_ages.push((fname.clone(), m.updated_at));
+                    }
+                    loaded.push(m);
+                }
+            }
+        }
+    }
+    let own_shard = shard_manifest_filename(own_client_id);
+    if shard_ages.len() > SHARD_MANIFEST_MAX_KEEP {
+        for fname in select_stale_shard_manifests(&shard_ages, &own_shard, now_unix_secs(), SHARD_MANIFEST_MAX_KEEP, SHARD_MANIFEST_STALE_SECS) {
+            let _ = client
+                .post("https://api.dropboxapi.com/2/files/delete_v2")
+                .bearer_auth(token)
+                .json(&serde_json::json!({ "path": format!("{meta_dir}/{fname}") }))
+                .send()
+                .await;
+        }
+    }
+    if loaded.is_empty() {
+        None
+    } else if loaded.len() == 1 {
+        loaded.into_iter().next()
+    } else {
+        Some(merge_sharded_manifests_detailed(&loaded).manifest)
+    }
 }
 
 async fn dropbox_push_folder(
@@ -7039,35 +10869,29 @@ async fn dropbox_push_folder(
     auto_workspace_subdir: bool,
     categorize_files: bool,
     max_versions: usize,
+    repair_missing: bool,
 ) -> Result<WebdavSyncResult, String> {
     let ws_remote_root =
         resolve_remote_workspace_dir("dropbox", remote_dir, workspace, auto_workspace_subdir);
     let manifest_path = format!("{ws_remote_root}/{SYNC_MANIFEST_REL}");
+    let local_base = read_local_base_manifest(workspace);
+    let this_client_id = get_or_create_workspace_client_id(workspace);
 
-    let mut manifest: SyncFolderManifest = {
-        let arg = serde_json::json!({ "path": manifest_path }).to_string();
-        match client
-            .post("https://content.dropboxapi.com/2/files/download")
-            .bearer_auth(token)
-            .header("Dropbox-API-Arg", arg)
-            .send()
-            .await
-        {
-            Ok(r) if r.status().is_success() => {
-                let b = r.bytes().await.unwrap_or_default();
-                serde_json::from_slice(&b).unwrap_or_default()
-            }
-            _ => SyncFolderManifest {
-                version: 1,
-                workspace_name: workspace_folder_name(workspace),
-                updated_at: now_unix_secs(),
-                encrypted,
-                vault_crypto: None,
-                files: BTreeMap::new(),
-                dirs: Vec::new(),
-            },
-        }
-    };
+    let merged_remote = dropbox_fetch_merged_manifest(client, token, &ws_remote_root, &this_client_id).await;
+    let remote_had_manifest = merged_remote.is_some();
+    let mut manifest: SyncFolderManifest = merged_remote.unwrap_or_else(|| SyncFolderManifest {
+        version: 2,
+        workspace_name: workspace_folder_name(workspace),
+        updated_at: now_unix_secs(),
+        encrypted,
+        vault_crypto: None,
+        files: BTreeMap::new(),
+        dirs: Vec::new(),
+        renames: BTreeMap::new(),
+        tombstones: BTreeMap::new(),
+        dir_tombstones: BTreeMap::new(),
+        writer_client_id: None,
+    });
 
     let enc_key: Option<[u8; 32]> = if encrypted {
         if let Some(ref vc) = manifest.vault_crypto {
@@ -7081,13 +10905,22 @@ async fn dropbox_push_folder(
         None
     };
 
-    let local_base = read_local_base_manifest(workspace);
-    let this_client_id = get_or_create_workspace_client_id(workspace);
+    if repair_missing && remote_had_manifest {
+        let check = detect_unpulled_remote_updates(Some(&manifest), local_base.as_ref(), &this_client_id);
+        if !check.is_empty() {
+            let err = format_repair_upload_blocked_error(&check);
+            emit_sync_progress("cloud_api", "push", 100, 100, &err);
+            return Err(err);
+        }
+    }
+    snapshot_workspace_tree_order_for_push(workspace);
     let mut local_files = Vec::new();
     collect_local_files(workspace, workspace, &mut local_files);
     let total_files = local_files.len();
     let mut uploaded = 0usize;
+    let mut repaired = 0usize;
     let mut skipped = 0usize;
+    let mut remote_updates_available = 0usize;
     let mut conflict_blocked: Vec<String> = Vec::new();
     let mut uploaded_rels: HashSet<String> = HashSet::new();
     let mut new_files_map = BTreeMap::new();
@@ -7103,8 +10936,27 @@ async fn dropbox_push_folder(
             .and_then(|m| m.files.get(&rel))
             .map(|e| e.sha256.as_str());
 
+        let missing_on_cloud_repair = if repair_missing {
+            let full_path_dbx = format!("{ws_remote_root}/{remote_rel}");
+            match client
+                .post("https://api.dropboxapi.com/2/files/get_metadata")
+                .bearer_auth(token)
+                .json(&serde_json::json!({ "path": full_path_dbx }))
+                .send()
+                .await
+            {
+                Ok(r) => !r.status().is_success(),
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+
         let mut stale_remote_rel: Option<String> = None;
-        if let Some(prev) = manifest.files.get(&rel) {
+        if missing_on_cloud_repair {
+            repaired += 1;
+            append_sync_log("cloud_api", "push", &format!("🔧 修复性上传：检测到 Dropbox 缺失文件，正在补齐: {rel}"));
+        } else if let Some(prev) = manifest.files.get(&rel) {
             if prev.sha256 == sha && prev.remote_rel == remote_rel && prev.encrypted == encrypted {
                 new_files_map.insert(rel.clone(), prev.clone());
                 skipped += 1;
@@ -7116,18 +10968,38 @@ async fn dropbox_push_folder(
             {
                 new_files_map.insert(rel.clone(), prev.clone());
                 skipped += 1;
+                remote_updates_available += 1;
                 continue;
             }
-            if is_concurrent_remote_conflict(prev, &remote_rel, encrypted, base_sha, &this_client_id) {
+            if is_concurrent_remote_conflict(prev, &remote_rel, encrypted, base_sha, local_base.is_some(), &this_client_id) {
                 new_files_map.insert(rel.clone(), prev.clone());
                 skipped += 1;
-                conflict_blocked.push(rel.clone());
+                if is_sync_tree_meta(Path::new(&rel)) {
+                    remote_updates_available += 1;
+                } else {
+                    conflict_blocked.push(rel.clone());
+                }
                 continue;
             }
             if prev.remote_rel != remote_rel {
                 stale_remote_rel = Some(prev.remote_rel.clone());
             }
             let _ = save_local_version_snapshot(workspace, &rel, &plain_bytes, "Dropbox 同步快照", max_versions);
+        } else {
+            match classify_absent_from_remote_on_push(remote_had_manifest, &rel, &sha, base_sha) {
+                AbsentFromRemoteDisposition::SkipRemotelyRemoved => {
+                    skipped += 1;
+                    remote_updates_available += 1;
+                    continue;
+                }
+                AbsentFromRemoteDisposition::ConflictRemotelyRemoved => {
+                    skipped += 1;
+                    conflict_blocked.push(rel.clone());
+                    append_sync_log("cloud_api", "push", &format!("🛡️ 云端已由其他设备删除或移动，已阻止重新上传本地修改: {rel}"));
+                    continue;
+                }
+                AbsentFromRemoteDisposition::UploadNew => {}
+            }
         }
 
         let upload_bytes = if let Some(ref key) = enc_key {
@@ -7164,6 +11036,12 @@ async fn dropbox_push_folder(
                 .send()
                 .await;
         }
+        let (next_rev, prev_sha256) = next_entry_revision(
+            manifest.files.get(&rel),
+            local_base.as_ref().and_then(|b| b.files.get(&rel)),
+            manifest.tombstones.get(&rel),
+            local_base.as_ref().and_then(|b| b.tombstones.get(&rel)),
+        );
         new_files_map.insert(
             rel.clone(),
             SyncFileManifestEntry {
@@ -7174,6 +11052,8 @@ async fn dropbox_push_folder(
                 updated_at: now_unix_secs(),
                 encrypted,
                 client_id: Some(this_client_id.clone()),
+                rev: next_rev,
+                prev_sha256,
             },
         );
         uploaded_rels.insert(rel.clone());
@@ -7187,19 +11067,56 @@ async fn dropbox_push_folder(
         );
     }
 
+    remote_updates_available += merge_missing_remote_entries_for_push(
+        &manifest.files,
+        &mut new_files_map,
+        local_base.as_ref(),
+        &this_client_id,
+        &mut conflict_blocked,
+        "cloud_api",
+    );
+
     let mut local_dirs = Vec::new();
     collect_local_dirs(workspace, workspace, &mut local_dirs);
-    let (merged_dirs, _) = merge_synced_dirs_for_push(
+    record_safe_delete_tombstones(&manifest.files, &new_files_map, &mut manifest.tombstones, &this_client_id);
+    let (merged_dirs, deleted_dirs) = merge_synced_dirs_for_push(
         &local_dirs,
         &new_files_map,
         &manifest.dirs,
-        local_base.as_ref().map(|b| b.dirs.as_slice()),
+        &manifest.dir_tombstones,
+        remote_had_manifest,
+        local_base.as_ref(),
     );
+    reconcile_dir_tombstones_for_push(&mut manifest.dir_tombstones, &merged_dirs, &deleted_dirs);
+    let rename_conflicts = analyze_push_rename_conflicts(
+        &conflict_blocked,
+        &manifest,
+        local_base.as_ref(),
+        &BTreeMap::new(),
+    );
+    let next_renames = record_push_renames(local_base.as_ref(), &new_files_map, &manifest.renames);
+    manifest.version = 2;
     manifest.updated_at = now_unix_secs();
     manifest.encrypted = encrypted;
     manifest.files = new_files_map;
     manifest.dirs = merged_dirs;
+    manifest.renames = next_renames;
+    manifest.writer_client_id = Some(this_client_id.clone());
     if let Ok(m_bytes) = serde_json::to_vec_pretty(&manifest) {
+        let shard_arg = serde_json::json!({
+            "path": format!("{ws_remote_root}/{}", shard_manifest_rel(&this_client_id)),
+            "mode": "overwrite",
+            "mute": true
+        })
+        .to_string();
+        let _ = client
+            .post("https://content.dropboxapi.com/2/files/upload")
+            .bearer_auth(token)
+            .header("Dropbox-API-Arg", shard_arg)
+            .header("Content-Type", "application/octet-stream")
+            .body(m_bytes.clone())
+            .send()
+            .await;
         let arg = serde_json::json!({
             "path": manifest_path,
             "mode": "overwrite",
@@ -7218,15 +11135,21 @@ async fn dropbox_push_folder(
     write_local_base_manifest_after_push(workspace, &manifest, local_base.as_ref(), &uploaded_rels);
 
     if !conflict_blocked.is_empty() {
-        let err_msg = format_push_conflict_error(&conflict_blocked, uploaded);
+        let err_msg = format_push_conflict_error_detailed(&conflict_blocked, &rename_conflicts, uploaded);
         emit_sync_progress("cloud_api", "push", 100, 100, &err_msg);
         return Err(err_msg);
     }
 
+    let msg = if repair_missing {
+        format!("Dropbox 修复性上传完成：补齐云端缺失文件 {repaired} 个，共上传 {uploaded} 个，跳过 {skipped} 个 ({ws_remote_root})")
+    } else {
+        format!("Dropbox 分类目录同步完成：上传 {uploaded} 个文件，跳过 {skipped} 个未改动文件 ({ws_remote_root})")
+    };
     Ok(WebdavSyncResult {
         uploaded,
         downloaded: 0,
-        message: format!("Dropbox 分类目录同步完成：上传 {uploaded} 个文件，跳过 {skipped} 个未改动文件 ({ws_remote_root})"),
+        message: msg,
+        remote_updates_available,
     })
 }
 
@@ -7243,21 +11166,10 @@ async fn dropbox_pull_folder(
 ) -> Result<WebdavSyncResult, String> {
     let ws_remote_root =
         resolve_remote_workspace_dir("dropbox", remote_dir, workspace, auto_workspace_subdir);
-    let manifest_path = format!("{ws_remote_root}/{SYNC_MANIFEST_REL}");
-    let arg = serde_json::json!({ "path": manifest_path }).to_string();
-    let resp = client
-        .post("https://content.dropboxapi.com/2/files/download")
-        .bearer_auth(token)
-        .header("Dropbox-API-Arg", arg)
-        .send()
+    let this_client_id = get_or_create_workspace_client_id(workspace);
+    let manifest = dropbox_fetch_merged_manifest(client, token, &ws_remote_root, &this_client_id)
         .await
-        .map_err(|e| format!("连接 Dropbox 失败: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Dropbox 目录 ({ws_remote_root}) 下未找到同步清单 manifest.json"));
-    }
-    let m_bytes = resp.bytes().await.unwrap_or_default();
-    let manifest: SyncFolderManifest =
-        serde_json::from_slice(&m_bytes).map_err(|e| format!("解析 Dropbox 同步清单失败: {e}"))?;
+        .ok_or_else(|| format!("Dropbox 目录 ({ws_remote_root}) 下未找到同步清单 manifest.json"))?;
 
     let dec_key: Option<[u8; 32]> = if manifest.encrypted || encrypted {
         let vc = manifest
@@ -7281,6 +11193,16 @@ async fn dropbox_pull_folder(
             .as_ref()
             .and_then(|m| m.files.get(local_rel))
             .map(|e| e.sha256.as_str());
+        if should_skip_pull_for_local_delete(
+            workspace,
+            &target_local,
+            local_rel,
+            Some(entry.sha256.as_str()),
+            local_base.as_ref(),
+        ) {
+            skipped += 1;
+            continue;
+        }
 
         if target_local.is_file() {
             if let Ok(existing) = std::fs::read(&target_local) {
@@ -7305,7 +11227,10 @@ async fn dropbox_pull_folder(
                     Some(b_sha) => local_sha != b_sha && entry.sha256 != b_sha,
                     None => true,
                 };
-                if is_conflict && write_conflict_copy_file(workspace, local_rel, &existing, "本地修改").is_some() {
+                if is_conflict
+                    && !is_sync_tree_meta(Path::new(local_rel))
+                    && write_conflict_copy_file(workspace, local_rel, &existing, "本地修改").is_some()
+                {
                     conflicts += 1;
                 }
             }
@@ -7330,11 +11255,25 @@ async fn dropbox_pull_folder(
         } else {
             raw_bytes
         };
-        if let Some(parent) = target_local.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        let write_bytes = resolve_pull_tree_order_bytes(
+            workspace,
+            local_rel,
+            &target_local,
+            plain_bytes.clone(),
+            &manifest,
+        );
+        if !verify_and_write_pulled_file(
+            local_rel,
+            &target_local,
+            &plain_bytes,
+            &write_bytes,
+            Some(entry.sha256.as_str()),
+            "cloud_api",
+        )? {
+            skipped += 1;
+            continue;
         }
-        std::fs::write(&target_local, &plain_bytes)
-            .map_err(|e| format!("写入本地文件 {local_rel} 失败: {e}"))?;
+        let plain_bytes = write_bytes;
         let _ = save_local_version_snapshot(
             workspace,
             local_rel,
@@ -7353,13 +11292,14 @@ async fn dropbox_pull_folder(
         );
     }
 
-    let _ = cleanup_remotely_deleted_local_files(
+    let (_removed_stale, rename_conflicts) = reconcile_remotely_deleted_local_files(
         workspace,
         &manifest,
         local_base.as_ref(),
         max_versions,
         "cloud_api",
     );
+    conflicts += rename_conflicts;
     let _ = sync_local_dirs_from_manifest(workspace, &manifest, local_base.as_ref(), "cloud_api");
     write_local_base_manifest_after_pull(workspace, &manifest, local_base.as_ref(), &downloaded_or_matched);
     let conflict_note = if conflicts > 0 {
@@ -7373,6 +11313,7 @@ async fn dropbox_pull_folder(
         message: format!(
             "已从 Dropbox 专用目录 ({ws_remote_root}) 同步更新 {downloaded} 个文件（跳过未改动 {skipped} 个{conflict_note}）"
         ),
+        remote_updates_available: 0,
     })
 }
 
@@ -7502,6 +11443,117 @@ async fn alipan_download_bytes_from_folder(
     Ok(Some(b.to_vec()))
 }
 
+/// #757 (v5.5) — Fetch & merge Aliyun Drive `.solomd-sync/manifest.json` + all `manifest_<id>.json`
+/// shards and opportunistically delete stale shards (>5 total & >30 days old).
+async fn alipan_fetch_merged_manifest(
+    client: &reqwest::Client,
+    token: &str,
+    drive_id: &str,
+    meta_folder_id: &str,
+    own_client_id: &str,
+) -> Option<SyncFolderManifest> {
+    let mut entries: Vec<(String, String)> = Vec::new();
+    if let Ok(resp) = client
+        .post("https://openapi.alipan.com/adrive/v1.0/openFile/list")
+        .bearer_auth(token)
+        .json(&serde_json::json!({
+            "drive_id": drive_id,
+            "parent_file_id": meta_folder_id,
+            "limit": 100
+        }))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                if let Some(arr) = json.get("items").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        let fid = item.get("file_id").and_then(|v| v.as_str()).unwrap_or("");
+                        if !fid.is_empty() && (name == "manifest.json" || is_shard_manifest_name(name)) {
+                            entries.push((name.to_string(), fid.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut loaded: Vec<SyncFolderManifest> = Vec::new();
+    let mut shard_ages: Vec<(String, i64)> = Vec::new();
+    let mut name_to_id: BTreeMap<String, String> = BTreeMap::new();
+    for (fname, fid) in entries {
+        name_to_id.insert(fname.clone(), fid.clone());
+        let dl_meta = match client
+            .post("https://openapi.alipan.com/adrive/v1.0/openFile/getDownloadUrl")
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "drive_id": drive_id,
+                "file_id": fid,
+                "expire_sec": 300
+            }))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r.json::<serde_json::Value>().await.ok(),
+            _ => None,
+        };
+        let Some(url) = dl_meta.as_ref().and_then(|j| j.get("url")).and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if let Ok(r) = client.get(url).send().await {
+            if r.status().is_success() {
+                if let Ok(m) = serde_json::from_slice::<SyncFolderManifest>(&r.bytes().await.unwrap_or_default()) {
+                    if is_shard_manifest_name(&fname) {
+                        shard_ages.push((fname, m.updated_at));
+                    }
+                    loaded.push(m);
+                }
+            }
+        }
+    }
+    let own_shard = shard_manifest_filename(own_client_id);
+    if shard_ages.len() > SHARD_MANIFEST_MAX_KEEP {
+        for fname in select_stale_shard_manifests(
+            &shard_ages,
+            &own_shard,
+            now_unix_secs(),
+            SHARD_MANIFEST_MAX_KEEP,
+            SHARD_MANIFEST_STALE_SECS,
+        ) {
+            if let Some(fid) = name_to_id.get(&fname) {
+                let _ = client
+                    .post("https://openapi.alipan.com/adrive/v1.0/openFile/delete")
+                    .bearer_auth(token)
+                    .json(&serde_json::json!({
+                        "drive_id": drive_id,
+                        "file_id": fid
+                    }))
+                    .send()
+                    .await;
+            }
+        }
+    }
+    if loaded.is_empty() {
+        None
+    } else if loaded.len() == 1 {
+        loaded.into_iter().next()
+    } else {
+        let report = merge_sharded_manifests_detailed(&loaded);
+        if !report.concurrent_forks.is_empty() {
+            append_sync_log(
+                "cloud_api",
+                "pull",
+                &format!(
+                    "⚡ 阿里云盘分片合并检测到 {} 处同文件并发分叉: {}",
+                    report.concurrent_forks.len(),
+                    report.concurrent_forks.keys().cloned().collect::<Vec<_>>().join(", ")
+                ),
+            );
+        }
+        Some(report.manifest)
+    }
+}
+
 async fn alipan_push_folder(
     client: &reqwest::Client,
     token: &str,
@@ -7512,31 +11564,37 @@ async fn alipan_push_folder(
     auto_workspace_subdir: bool,
     categorize_files: bool,
     max_versions: usize,
+    repair_missing: bool,
 ) -> Result<WebdavSyncResult, String> {
     let ws_remote_root =
         resolve_remote_workspace_dir("alipan", remote_dir, workspace, auto_workspace_subdir);
     let drive_id = alipan_get_drive_id(client, token).await?;
     let meta_folder_path = format!("{ws_remote_root}/{SYNC_META_DIR}");
     let meta_folder_id = alipan_ensure_folder(client, token, &drive_id, &meta_folder_path).await?;
+    let this_client_id = get_or_create_workspace_client_id(workspace);
 
-    let mut manifest: SyncFolderManifest = match alipan_download_bytes_from_folder(
+    let mut manifest: SyncFolderManifest = match alipan_fetch_merged_manifest(
         client,
         token,
         &drive_id,
         &meta_folder_id,
-        "manifest.json",
+        &this_client_id,
     )
-    .await?
+    .await
     {
-        Some(b) => serde_json::from_slice(&b).unwrap_or_default(),
+        Some(m) => m,
         None => SyncFolderManifest {
-            version: 1,
+            version: 2,
             workspace_name: workspace_folder_name(workspace),
             updated_at: now_unix_secs(),
             encrypted,
             vault_crypto: None,
             files: BTreeMap::new(),
             dirs: Vec::new(),
+            renames: BTreeMap::new(),
+            tombstones: BTreeMap::new(),
+            dir_tombstones: BTreeMap::new(),
+            writer_client_id: Some(this_client_id.clone()),
         },
     };
 
@@ -7553,12 +11611,26 @@ async fn alipan_push_folder(
     };
 
     let local_base = read_local_base_manifest(workspace);
-    let this_client_id = get_or_create_workspace_client_id(workspace);
+    let remote_had_manifest = !manifest.files.is_empty()
+        || !manifest.dirs.is_empty()
+        || !manifest.tombstones.is_empty()
+        || !manifest.dir_tombstones.is_empty();
+    if repair_missing && remote_had_manifest {
+        let check = detect_unpulled_remote_updates(Some(&manifest), local_base.as_ref(), &this_client_id);
+        if !check.is_empty() {
+            let err = format_repair_upload_blocked_error(&check);
+            emit_sync_progress("cloud_api", "push", 100, 100, &err);
+            return Err(err);
+        }
+    }
+    snapshot_workspace_tree_order_for_push(workspace);
     let mut local_files = Vec::new();
     collect_local_files(workspace, workspace, &mut local_files);
     let total_files = local_files.len();
     let mut uploaded = 0usize;
+    let mut repaired = 0usize;
     let mut skipped = 0usize;
+    let mut remote_updates_available = 0usize;
     let mut conflict_blocked: Vec<String> = Vec::new();
     let mut uploaded_rels: HashSet<String> = HashSet::new();
     let mut new_files_map = BTreeMap::new();
@@ -7575,7 +11647,38 @@ async fn alipan_push_folder(
             .and_then(|m| m.files.get(&rel))
             .map(|e| e.sha256.as_str());
 
-        if let Some(prev) = manifest.files.get(&rel) {
+        let missing_on_cloud_repair = if repair_missing {
+            let (parent_sub, leaf) = match remote_rel.rsplit_once('/') {
+                Some((p, n)) => (format!("{ws_remote_root}/{p}"), n),
+                None => (ws_remote_root.clone(), remote_rel.as_str()),
+            };
+            let parent_id = if let Some(cached) = folder_cache.get(&parent_sub) {
+                Some(cached.clone())
+            } else {
+                match alipan_ensure_folder(client, token, &drive_id, &parent_sub).await {
+                    Ok(fid) => {
+                        folder_cache.insert(parent_sub.clone(), fid.clone());
+                        Some(fid)
+                    }
+                    Err(_) => None,
+                }
+            };
+            match parent_id {
+                Some(pid) => alipan_find_file_id(client, token, &drive_id, &pid, leaf)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none(),
+                None => true,
+            }
+        } else {
+            false
+        };
+
+        if missing_on_cloud_repair {
+            repaired += 1;
+            append_sync_log("cloud_api", "push", &format!("🔧 修复性上传：检测到阿里云盘缺失文件，正在补齐: {rel}"));
+        } else if let Some(prev) = manifest.files.get(&rel) {
             if prev.sha256 == sha && prev.remote_rel == remote_rel && prev.encrypted == encrypted {
                 new_files_map.insert(rel.clone(), prev.clone());
                 skipped += 1;
@@ -7587,15 +11690,35 @@ async fn alipan_push_folder(
             {
                 new_files_map.insert(rel.clone(), prev.clone());
                 skipped += 1;
+                remote_updates_available += 1;
                 continue;
             }
-            if is_concurrent_remote_conflict(prev, &remote_rel, encrypted, base_sha, &this_client_id) {
+            if is_concurrent_remote_conflict(prev, &remote_rel, encrypted, base_sha, local_base.is_some(), &this_client_id) {
                 new_files_map.insert(rel.clone(), prev.clone());
                 skipped += 1;
-                conflict_blocked.push(rel.clone());
+                if is_sync_tree_meta(Path::new(&rel)) {
+                    remote_updates_available += 1;
+                } else {
+                    conflict_blocked.push(rel.clone());
+                }
                 continue;
             }
             let _ = save_local_version_snapshot(workspace, &rel, &plain_bytes, "阿里云盘同步快照", max_versions);
+        } else {
+            match classify_absent_from_remote_on_push(remote_had_manifest, &rel, &sha, base_sha) {
+                AbsentFromRemoteDisposition::SkipRemotelyRemoved => {
+                    skipped += 1;
+                    remote_updates_available += 1;
+                    continue;
+                }
+                AbsentFromRemoteDisposition::ConflictRemotelyRemoved => {
+                    skipped += 1;
+                    conflict_blocked.push(rel.clone());
+                    append_sync_log("cloud_api", "push", &format!("🛡️ 云端已由其他设备删除或移动，已阻止重新上传本地修改: {rel}"));
+                    continue;
+                }
+                AbsentFromRemoteDisposition::UploadNew => {}
+            }
         }
 
         let upload_bytes = if let Some(ref key) = enc_key {
@@ -7618,6 +11741,12 @@ async fn alipan_push_folder(
         };
 
         alipan_upload_bytes_to_folder(client, token, &drive_id, &parent_id, fname, upload_bytes).await?;
+        let (next_rev, prev_sha256) = next_entry_revision(
+            manifest.files.get(&rel),
+            local_base.as_ref().and_then(|b| b.files.get(&rel)),
+            manifest.tombstones.get(&rel),
+            local_base.as_ref().and_then(|b| b.tombstones.get(&rel)),
+        );
         new_files_map.insert(
             rel.clone(),
             SyncFileManifestEntry {
@@ -7628,6 +11757,8 @@ async fn alipan_push_folder(
                 updated_at: now_unix_secs(),
                 encrypted,
                 client_id: Some(this_client_id.clone()),
+                rev: next_rev,
+                prev_sha256,
             },
         );
         uploaded_rels.insert(rel.clone());
@@ -7641,19 +11772,52 @@ async fn alipan_push_folder(
         );
     }
 
+    remote_updates_available += merge_missing_remote_entries_for_push(
+        &manifest.files,
+        &mut new_files_map,
+        local_base.as_ref(),
+        &this_client_id,
+        &mut conflict_blocked,
+        "cloud_api",
+    );
+
     let mut local_dirs = Vec::new();
     collect_local_dirs(workspace, workspace, &mut local_dirs);
-    let (merged_dirs, _) = merge_synced_dirs_for_push(
+    record_safe_delete_tombstones(&manifest.files, &new_files_map, &mut manifest.tombstones, &this_client_id);
+    let (merged_dirs, deleted_dirs) = merge_synced_dirs_for_push(
         &local_dirs,
         &new_files_map,
         &manifest.dirs,
-        local_base.as_ref().map(|b| b.dirs.as_slice()),
+        &manifest.dir_tombstones,
+        remote_had_manifest,
+        local_base.as_ref(),
     );
+    reconcile_dir_tombstones_for_push(&mut manifest.dir_tombstones, &merged_dirs, &deleted_dirs);
+    let rename_conflicts = analyze_push_rename_conflicts(
+        &conflict_blocked,
+        &manifest,
+        local_base.as_ref(),
+        &BTreeMap::new(),
+    );
+    let next_renames = record_push_renames(local_base.as_ref(), &new_files_map, &manifest.renames);
+    manifest.version = 2;
     manifest.updated_at = now_unix_secs();
     manifest.encrypted = encrypted;
     manifest.files = new_files_map;
     manifest.dirs = merged_dirs;
+    manifest.renames = next_renames;
+    manifest.writer_client_id = Some(this_client_id.clone());
     if let Ok(m_bytes) = serde_json::to_vec_pretty(&manifest) {
+        let shard_fname = shard_manifest_filename(&this_client_id);
+        let _ = alipan_upload_bytes_to_folder(
+            client,
+            token,
+            &drive_id,
+            &meta_folder_id,
+            &shard_fname,
+            m_bytes.clone(),
+        )
+        .await;
         let _ = alipan_upload_bytes_to_folder(
             client,
             token,
@@ -7667,15 +11831,21 @@ async fn alipan_push_folder(
     write_local_base_manifest_after_push(workspace, &manifest, local_base.as_ref(), &uploaded_rels);
 
     if !conflict_blocked.is_empty() {
-        let err_msg = format_push_conflict_error(&conflict_blocked, uploaded);
+        let err_msg = format_push_conflict_error_detailed(&conflict_blocked, &rename_conflicts, uploaded);
         emit_sync_progress("cloud_api", "push", 100, 100, &err_msg);
         return Err(err_msg);
     }
 
+    let msg = if repair_missing {
+        format!("阿里云盘修复性上传完成：补齐云端缺失文件 {repaired} 个，共上传 {uploaded} 个，跳过 {skipped} 个 ({ws_remote_root})")
+    } else {
+        format!("阿里云盘分类目录同步完成：上传 {uploaded} 个文件，跳过 {skipped} 个未改动文件 ({ws_remote_root})")
+    };
     Ok(WebdavSyncResult {
         uploaded,
         downloaded: 0,
-        message: format!("阿里云盘分类目录同步完成：上传 {uploaded} 个文件，跳过 {skipped} 个未改动文件 ({ws_remote_root})"),
+        message: msg,
+        remote_updates_available,
     })
 }
 
@@ -7695,18 +11865,17 @@ async fn alipan_pull_folder(
     let drive_id = alipan_get_drive_id(client, token).await?;
     let meta_folder_path = format!("{ws_remote_root}/{SYNC_META_DIR}");
     let meta_folder_id = alipan_ensure_folder(client, token, &drive_id, &meta_folder_path).await?;
+    let this_client_id = get_or_create_workspace_client_id(workspace);
 
-    let m_bytes = alipan_download_bytes_from_folder(
+    let manifest: SyncFolderManifest = alipan_fetch_merged_manifest(
         client,
         token,
         &drive_id,
         &meta_folder_id,
-        "manifest.json",
+        &this_client_id,
     )
-    .await?
+    .await
     .ok_or_else(|| format!("阿里云盘专用目录 ({ws_remote_root}) 下未找到同步清单 manifest.json"))?;
-    let manifest: SyncFolderManifest =
-        serde_json::from_slice(&m_bytes).map_err(|e| format!("解析阿里云盘同步清单失败: {e}"))?;
 
     let dec_key: Option<[u8; 32]> = if manifest.encrypted || encrypted {
         let vc = manifest
@@ -7732,6 +11901,16 @@ async fn alipan_pull_folder(
             .and_then(|m| m.files.get(local_rel))
             .map(|e| e.sha256.as_str());
 
+        if should_skip_pull_for_local_delete(
+            workspace,
+            &target_local,
+            local_rel,
+            Some(entry.sha256.as_str()),
+            local_base.as_ref(),
+        ) {
+            skipped += 1;
+            continue;
+        }
         if target_local.is_file() {
             if let Ok(existing) = std::fs::read(&target_local) {
                 let local_sha = sha256_hex(&existing);
@@ -7755,7 +11934,10 @@ async fn alipan_pull_folder(
                     Some(b_sha) => local_sha != b_sha && entry.sha256 != b_sha,
                     None => true,
                 };
-                if is_conflict && write_conflict_copy_file(workspace, local_rel, &existing, "本地修改").is_some() {
+                if is_conflict
+                    && !is_sync_tree_meta(Path::new(local_rel))
+                    && write_conflict_copy_file(workspace, local_rel, &existing, "本地修改").is_some()
+                {
                     conflicts += 1;
                 }
             }
@@ -7785,11 +11967,25 @@ async fn alipan_pull_folder(
         } else {
             raw_bytes
         };
-        if let Some(parent) = target_local.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        let write_bytes = resolve_pull_tree_order_bytes(
+            workspace,
+            local_rel,
+            &target_local,
+            plain_bytes.clone(),
+            &manifest,
+        );
+        if !verify_and_write_pulled_file(
+            local_rel,
+            &target_local,
+            &plain_bytes,
+            &write_bytes,
+            Some(entry.sha256.as_str()),
+            "cloud_api",
+        )? {
+            skipped += 1;
+            continue;
         }
-        std::fs::write(&target_local, &plain_bytes)
-            .map_err(|e| format!("写入本地文件 {local_rel} 失败: {e}"))?;
+        let plain_bytes = write_bytes;
         let _ = save_local_version_snapshot(
             workspace,
             local_rel,
@@ -7808,13 +12004,14 @@ async fn alipan_pull_folder(
         );
     }
 
-    let _ = cleanup_remotely_deleted_local_files(
+    let (_removed_stale, rename_conflicts) = reconcile_remotely_deleted_local_files(
         workspace,
         &manifest,
         local_base.as_ref(),
         max_versions,
         "cloud_api",
     );
+    conflicts += rename_conflicts;
     let _ = sync_local_dirs_from_manifest(workspace, &manifest, local_base.as_ref(), "cloud_api");
     write_local_base_manifest_after_pull(workspace, &manifest, local_base.as_ref(), &downloaded_or_matched);
     let conflict_note = if conflicts > 0 {
@@ -7828,6 +12025,7 @@ async fn alipan_pull_folder(
         message: format!(
             "已从阿里云盘专用目录 ({ws_remote_root}) 同步更新 {downloaded} 个文件（跳过未改动 {skipped} 个{conflict_note}）"
         ),
+        remote_updates_available: 0,
     })
 }
 
@@ -8024,6 +12222,96 @@ async fn gdrive_download_bundle(
         .ok_or_else(|| format!("Google Drive 目录 ({remote_dir}) 下未找到加密备份包 {BUNDLE_FILENAME}"))
 }
 
+/// #757 (v5.5) — Fetch & merge Google Drive `.solomd-sync/manifest.json` + all `manifest_<id>.json`
+/// shards and opportunistically delete stale shards (>5 total & >30 days old).
+async fn gdrive_fetch_merged_manifest(
+    client: &reqwest::Client,
+    token: &str,
+    meta_folder_id: &str,
+    own_client_id: &str,
+) -> Option<SyncFolderManifest> {
+    let q = format!(
+        "'{meta_folder_id}' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'"
+    );
+    let list_url = format!(
+        "https://www.googleapis.com/drive/v3/files?q={}&fields=files(id,name)&pageSize=100",
+        percent_encode_segment(&q)
+    );
+    let mut entries: Vec<(String, String)> = Vec::new();
+    if let Ok(r) = client.get(&list_url).bearer_auth(token).send().await {
+        if r.status().is_success() {
+            if let Ok(json) = r.json::<serde_json::Value>().await {
+                if let Some(arr) = json.get("files").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        let fid = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        if !fid.is_empty() && (name == "manifest.json" || is_shard_manifest_name(name)) {
+                            entries.push((name.to_string(), fid.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut loaded: Vec<SyncFolderManifest> = Vec::new();
+    let mut shard_ages: Vec<(String, i64)> = Vec::new();
+    let mut name_to_id: BTreeMap<String, String> = BTreeMap::new();
+    for (fname, fid) in entries {
+        name_to_id.insert(fname.clone(), fid.clone());
+        let dl_url = format!(
+            "https://www.googleapis.com/drive/v3/files/{}?alt=media",
+            percent_encode_segment(&fid)
+        );
+        if let Ok(r) = client.get(&dl_url).bearer_auth(token).send().await {
+            if r.status().is_success() {
+                if let Ok(m) = serde_json::from_slice::<SyncFolderManifest>(&r.bytes().await.unwrap_or_default()) {
+                    if is_shard_manifest_name(&fname) {
+                        shard_ages.push((fname, m.updated_at));
+                    }
+                    loaded.push(m);
+                }
+            }
+        }
+    }
+    let own_shard = shard_manifest_filename(own_client_id);
+    if shard_ages.len() > SHARD_MANIFEST_MAX_KEEP {
+        for fname in select_stale_shard_manifests(
+            &shard_ages,
+            &own_shard,
+            now_unix_secs(),
+            SHARD_MANIFEST_MAX_KEEP,
+            SHARD_MANIFEST_STALE_SECS,
+        ) {
+            if let Some(fid) = name_to_id.get(&fname) {
+                let del_url = format!(
+                    "https://www.googleapis.com/drive/v3/files/{}",
+                    percent_encode_segment(fid)
+                );
+                let _ = client.delete(&del_url).bearer_auth(token).send().await;
+            }
+        }
+    }
+    if loaded.is_empty() {
+        None
+    } else if loaded.len() == 1 {
+        loaded.into_iter().next()
+    } else {
+        let report = merge_sharded_manifests_detailed(&loaded);
+        if !report.concurrent_forks.is_empty() {
+            append_sync_log(
+                "cloud_api",
+                "pull",
+                &format!(
+                    "⚡ Google Drive 分片合并检测到 {} 处同文件并发分叉: {}",
+                    report.concurrent_forks.len(),
+                    report.concurrent_forks.keys().cloned().collect::<Vec<_>>().join(", ")
+                ),
+            );
+        }
+        Some(report.manifest)
+    }
+}
+
 async fn gdrive_push_folder(
     client: &reqwest::Client,
     token: &str,
@@ -8034,29 +12322,35 @@ async fn gdrive_push_folder(
     auto_workspace_subdir: bool,
     categorize_files: bool,
     max_versions: usize,
+    repair_missing: bool,
 ) -> Result<WebdavSyncResult, String> {
     let ws_remote_root =
         resolve_remote_workspace_dir("gdrive", remote_dir, workspace, auto_workspace_subdir);
     let meta_folder_path = format!("{ws_remote_root}/{SYNC_META_DIR}");
     let meta_folder_id = gdrive_ensure_folder_path(client, token, &meta_folder_path).await?;
+    let this_client_id = get_or_create_workspace_client_id(workspace);
 
-    let mut manifest: SyncFolderManifest = match gdrive_download_bytes_in_folder(
+    let mut manifest: SyncFolderManifest = match gdrive_fetch_merged_manifest(
         client,
         token,
         &meta_folder_id,
-        "manifest.json",
+        &this_client_id,
     )
-    .await?
+    .await
     {
-        Some(b) => serde_json::from_slice(&b).unwrap_or_default(),
+        Some(m) => m,
         None => SyncFolderManifest {
-            version: 1,
+            version: 2,
             workspace_name: workspace_folder_name(workspace),
             updated_at: now_unix_secs(),
             encrypted,
             vault_crypto: None,
             files: BTreeMap::new(),
             dirs: Vec::new(),
+            renames: BTreeMap::new(),
+            tombstones: BTreeMap::new(),
+            dir_tombstones: BTreeMap::new(),
+            writer_client_id: Some(this_client_id.clone()),
         },
     };
 
@@ -8073,12 +12367,26 @@ async fn gdrive_push_folder(
     };
 
     let local_base = read_local_base_manifest(workspace);
-    let this_client_id = get_or_create_workspace_client_id(workspace);
+    let remote_had_manifest = !manifest.files.is_empty()
+        || !manifest.dirs.is_empty()
+        || !manifest.tombstones.is_empty()
+        || !manifest.dir_tombstones.is_empty();
+    if repair_missing && remote_had_manifest {
+        let check = detect_unpulled_remote_updates(Some(&manifest), local_base.as_ref(), &this_client_id);
+        if !check.is_empty() {
+            let err = format_repair_upload_blocked_error(&check);
+            emit_sync_progress("cloud_api", "push", 100, 100, &err);
+            return Err(err);
+        }
+    }
+    snapshot_workspace_tree_order_for_push(workspace);
     let mut local_files = Vec::new();
     collect_local_files(workspace, workspace, &mut local_files);
     let total_files = local_files.len();
     let mut uploaded = 0usize;
+    let mut repaired = 0usize;
     let mut skipped = 0usize;
+    let mut remote_updates_available = 0usize;
     let mut conflict_blocked: Vec<String> = Vec::new();
     let mut uploaded_rels: HashSet<String> = HashSet::new();
     let mut new_files_map = BTreeMap::new();
@@ -8095,7 +12403,38 @@ async fn gdrive_push_folder(
             .and_then(|m| m.files.get(&rel))
             .map(|e| e.sha256.as_str());
 
-        if let Some(prev) = manifest.files.get(&rel) {
+        let missing_on_cloud_repair = if repair_missing {
+            let (parent_sub, leaf) = match remote_rel.rsplit_once('/') {
+                Some((p, n)) => (format!("{ws_remote_root}/{p}"), n),
+                None => (ws_remote_root.clone(), remote_rel.as_str()),
+            };
+            let parent_id = if let Some(cached) = folder_cache.get(&parent_sub) {
+                Some(cached.clone())
+            } else {
+                match gdrive_ensure_folder_path(client, token, &parent_sub).await {
+                    Ok(fid) => {
+                        folder_cache.insert(parent_sub.clone(), fid.clone());
+                        Some(fid)
+                    }
+                    Err(_) => None,
+                }
+            };
+            match parent_id {
+                Some(pid) => gdrive_find_child_id(client, token, &pid, leaf, false)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none(),
+                None => true,
+            }
+        } else {
+            false
+        };
+
+        if missing_on_cloud_repair {
+            repaired += 1;
+            append_sync_log("cloud_api", "push", &format!("🔧 修复性上传：检测到 Google Drive 缺失文件，正在补齐: {rel}"));
+        } else if let Some(prev) = manifest.files.get(&rel) {
             if prev.sha256 == sha && prev.remote_rel == remote_rel && prev.encrypted == encrypted {
                 new_files_map.insert(rel.clone(), prev.clone());
                 skipped += 1;
@@ -8107,15 +12446,35 @@ async fn gdrive_push_folder(
             {
                 new_files_map.insert(rel.clone(), prev.clone());
                 skipped += 1;
+                remote_updates_available += 1;
                 continue;
             }
-            if is_concurrent_remote_conflict(prev, &remote_rel, encrypted, base_sha, &this_client_id) {
+            if is_concurrent_remote_conflict(prev, &remote_rel, encrypted, base_sha, local_base.is_some(), &this_client_id) {
                 new_files_map.insert(rel.clone(), prev.clone());
                 skipped += 1;
-                conflict_blocked.push(rel.clone());
+                if is_sync_tree_meta(Path::new(&rel)) {
+                    remote_updates_available += 1;
+                } else {
+                    conflict_blocked.push(rel.clone());
+                }
                 continue;
             }
             let _ = save_local_version_snapshot(workspace, &rel, &plain_bytes, "Google Drive 同步快照", max_versions);
+        } else {
+            match classify_absent_from_remote_on_push(remote_had_manifest, &rel, &sha, base_sha) {
+                AbsentFromRemoteDisposition::SkipRemotelyRemoved => {
+                    skipped += 1;
+                    remote_updates_available += 1;
+                    continue;
+                }
+                AbsentFromRemoteDisposition::ConflictRemotelyRemoved => {
+                    skipped += 1;
+                    conflict_blocked.push(rel.clone());
+                    append_sync_log("cloud_api", "push", &format!("🛡️ 云端已由其他设备删除或移动，已阻止重新上传本地修改: {rel}"));
+                    continue;
+                }
+                AbsentFromRemoteDisposition::UploadNew => {}
+            }
         }
 
         let upload_bytes = if let Some(ref key) = enc_key {
@@ -8138,6 +12497,12 @@ async fn gdrive_push_folder(
         };
 
         gdrive_upload_bytes_in_folder(client, token, &parent_id, fname, upload_bytes).await?;
+        let (next_rev, prev_sha256) = next_entry_revision(
+            manifest.files.get(&rel),
+            local_base.as_ref().and_then(|b| b.files.get(&rel)),
+            manifest.tombstones.get(&rel),
+            local_base.as_ref().and_then(|b| b.tombstones.get(&rel)),
+        );
         new_files_map.insert(
             rel.clone(),
             SyncFileManifestEntry {
@@ -8148,6 +12513,8 @@ async fn gdrive_push_folder(
                 updated_at: now_unix_secs(),
                 encrypted,
                 client_id: Some(this_client_id.clone()),
+                rev: next_rev,
+                prev_sha256,
             },
         );
         uploaded_rels.insert(rel.clone());
@@ -8161,19 +12528,51 @@ async fn gdrive_push_folder(
         );
     }
 
+    remote_updates_available += merge_missing_remote_entries_for_push(
+        &manifest.files,
+        &mut new_files_map,
+        local_base.as_ref(),
+        &this_client_id,
+        &mut conflict_blocked,
+        "cloud_api",
+    );
+
     let mut local_dirs = Vec::new();
     collect_local_dirs(workspace, workspace, &mut local_dirs);
-    let (merged_dirs, _) = merge_synced_dirs_for_push(
+    record_safe_delete_tombstones(&manifest.files, &new_files_map, &mut manifest.tombstones, &this_client_id);
+    let (merged_dirs, deleted_dirs) = merge_synced_dirs_for_push(
         &local_dirs,
         &new_files_map,
         &manifest.dirs,
-        local_base.as_ref().map(|b| b.dirs.as_slice()),
+        &manifest.dir_tombstones,
+        remote_had_manifest,
+        local_base.as_ref(),
     );
+    reconcile_dir_tombstones_for_push(&mut manifest.dir_tombstones, &merged_dirs, &deleted_dirs);
+    let rename_conflicts = analyze_push_rename_conflicts(
+        &conflict_blocked,
+        &manifest,
+        local_base.as_ref(),
+        &BTreeMap::new(),
+    );
+    let next_renames = record_push_renames(local_base.as_ref(), &new_files_map, &manifest.renames);
+    manifest.version = 2;
     manifest.updated_at = now_unix_secs();
     manifest.encrypted = encrypted;
     manifest.files = new_files_map;
     manifest.dirs = merged_dirs;
+    manifest.renames = next_renames;
+    manifest.writer_client_id = Some(this_client_id.clone());
     if let Ok(m_bytes) = serde_json::to_vec_pretty(&manifest) {
+        let shard_fname = shard_manifest_filename(&this_client_id);
+        let _ = gdrive_upload_bytes_in_folder(
+            client,
+            token,
+            &meta_folder_id,
+            &shard_fname,
+            m_bytes.clone(),
+        )
+        .await;
         let _ = gdrive_upload_bytes_in_folder(
             client,
             token,
@@ -8186,15 +12585,21 @@ async fn gdrive_push_folder(
     write_local_base_manifest_after_push(workspace, &manifest, local_base.as_ref(), &uploaded_rels);
 
     if !conflict_blocked.is_empty() {
-        let err_msg = format_push_conflict_error(&conflict_blocked, uploaded);
+        let err_msg = format_push_conflict_error_detailed(&conflict_blocked, &rename_conflicts, uploaded);
         emit_sync_progress("cloud_api", "push", 100, 100, &err_msg);
         return Err(err_msg);
     }
 
+    let msg = if repair_missing {
+        format!("Google Drive 修复性上传完成：补齐云端缺失文件 {repaired} 个，共上传 {uploaded} 个，跳过 {skipped} 个 ({ws_remote_root})")
+    } else {
+        format!("Google Drive 分类目录同步完成：上传 {uploaded} 个文件，跳过 {skipped} 个未改动文件 ({ws_remote_root})")
+    };
     Ok(WebdavSyncResult {
         uploaded,
         downloaded: 0,
-        message: format!("Google Drive 分类目录同步完成：上传 {uploaded} 个文件，跳过 {skipped} 个未改动文件 ({ws_remote_root})"),
+        message: msg,
+        remote_updates_available,
     })
 }
 
@@ -8213,17 +12618,16 @@ async fn gdrive_pull_folder(
         resolve_remote_workspace_dir("gdrive", remote_dir, workspace, auto_workspace_subdir);
     let meta_folder_path = format!("{ws_remote_root}/{SYNC_META_DIR}");
     let meta_folder_id = gdrive_ensure_folder_path(client, token, &meta_folder_path).await?;
+    let this_client_id = get_or_create_workspace_client_id(workspace);
 
-    let m_bytes = gdrive_download_bytes_in_folder(
+    let manifest: SyncFolderManifest = gdrive_fetch_merged_manifest(
         client,
         token,
         &meta_folder_id,
-        "manifest.json",
+        &this_client_id,
     )
-    .await?
+    .await
     .ok_or_else(|| format!("Google Drive 专用目录 ({ws_remote_root}) 下未找到同步清单 manifest.json"))?;
-    let manifest: SyncFolderManifest =
-        serde_json::from_slice(&m_bytes).map_err(|e| format!("解析 Google Drive 同步清单失败: {e}"))?;
 
     let dec_key: Option<[u8; 32]> = if manifest.encrypted || encrypted {
         let vc = manifest
@@ -8249,6 +12653,16 @@ async fn gdrive_pull_folder(
             .and_then(|m| m.files.get(local_rel))
             .map(|e| e.sha256.as_str());
 
+        if should_skip_pull_for_local_delete(
+            workspace,
+            &target_local,
+            local_rel,
+            Some(entry.sha256.as_str()),
+            local_base.as_ref(),
+        ) {
+            skipped += 1;
+            continue;
+        }
         if target_local.is_file() {
             if let Ok(existing) = std::fs::read(&target_local) {
                 let local_sha = sha256_hex(&existing);
@@ -8272,7 +12686,10 @@ async fn gdrive_pull_folder(
                     Some(b_sha) => local_sha != b_sha && entry.sha256 != b_sha,
                     None => true,
                 };
-                if is_conflict && write_conflict_copy_file(workspace, local_rel, &existing, "本地修改").is_some() {
+                if is_conflict
+                    && !is_sync_tree_meta(Path::new(local_rel))
+                    && write_conflict_copy_file(workspace, local_rel, &existing, "本地修改").is_some()
+                {
                     conflicts += 1;
                 }
             }
@@ -8302,11 +12719,25 @@ async fn gdrive_pull_folder(
         } else {
             raw_bytes
         };
-        if let Some(parent) = target_local.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        let write_bytes = resolve_pull_tree_order_bytes(
+            workspace,
+            local_rel,
+            &target_local,
+            plain_bytes.clone(),
+            &manifest,
+        );
+        if !verify_and_write_pulled_file(
+            local_rel,
+            &target_local,
+            &plain_bytes,
+            &write_bytes,
+            Some(entry.sha256.as_str()),
+            "cloud_api",
+        )? {
+            skipped += 1;
+            continue;
         }
-        std::fs::write(&target_local, &plain_bytes)
-            .map_err(|e| format!("写入本地文件 {local_rel} 失败: {e}"))?;
+        let plain_bytes = write_bytes;
         let _ = save_local_version_snapshot(
             workspace,
             local_rel,
@@ -8325,13 +12756,14 @@ async fn gdrive_pull_folder(
         );
     }
 
-    let _ = cleanup_remotely_deleted_local_files(
+    let (_removed_stale, rename_conflicts) = reconcile_remotely_deleted_local_files(
         workspace,
         &manifest,
         local_base.as_ref(),
         max_versions,
         "cloud_api",
     );
+    conflicts += rename_conflicts;
     let _ = sync_local_dirs_from_manifest(workspace, &manifest, local_base.as_ref(), "cloud_api");
     write_local_base_manifest_after_pull(workspace, &manifest, local_base.as_ref(), &downloaded_or_matched);
     let conflict_note = if conflicts > 0 {
@@ -8345,6 +12777,7 @@ async fn gdrive_pull_folder(
         message: format!(
             "已从 Google Drive 专用目录 ({ws_remote_root}) 同步更新 {downloaded} 个文件（跳过未改动 {skipped} 个{conflict_note}）"
         ),
+        remote_updates_available: 0,
     })
 }
 
@@ -8462,10 +12895,11 @@ fn format_amz_date(unix_secs: u64) -> (String, String) {
     (date_stamp, amz_date)
 }
 
-fn build_s3_sigv4_headers(
+fn build_s3_sigv4_headers_with_query(
     creds: &R2Credentials,
     method: &str,
     canonical_uri: &str,
+    canonical_query: &str,
     payload: &[u8],
 ) -> (String, String, String) {
     let (date_stamp, amz_date) = format_amz_date(now_unix_secs().max(0) as u64);
@@ -8476,7 +12910,7 @@ fn build_s3_sigv4_headers(
         format!("host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
     let signed_headers = "host;x-amz-content-sha256;x-amz-date";
     let canonical_request = format!(
-        "{method}\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+        "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
     );
 
     let credential_scope = format!("{date_stamp}/{}/s3/aws4_request", creds.region);
@@ -8498,6 +12932,15 @@ fn build_s3_sigv4_headers(
         creds.access_key_id
     );
     (auth_header, amz_date, payload_hash)
+}
+
+fn build_s3_sigv4_headers(
+    creds: &R2Credentials,
+    method: &str,
+    canonical_uri: &str,
+    payload: &[u8],
+) -> (String, String, String) {
+    build_s3_sigv4_headers_with_query(creds, method, canonical_uri, "", payload)
 }
 
 async fn r2_put_object(
@@ -8571,6 +13014,32 @@ async fn r2_get_object(
     Ok(Some(b.to_vec()))
 }
 
+async fn r2_object_exists(
+    client: &reqwest::Client,
+    creds: &R2Credentials,
+    object_key: &str,
+) -> bool {
+    let clean_key = object_key.trim_start_matches('/');
+    let canonical_uri = format!(
+        "/{}/{}",
+        percent_encode_segment(&creds.bucket),
+        encode_rel_segments(clean_key)
+    );
+    let url = format!("{}{}", creds.endpoint, canonical_uri);
+    let (auth, amz_date, payload_hash) = build_s3_sigv4_headers(creds, "HEAD", &canonical_uri, b"");
+    match client
+        .head(&url)
+        .header("Authorization", auth)
+        .header("x-amz-date", amz_date)
+        .header("x-amz-content-sha256", payload_hash)
+        .send()
+        .await
+    {
+        Ok(r) => r.status().is_success(),
+        Err(_) => true,
+    }
+}
+
 async fn r2_upload_bundle(
     client: &reqwest::Client,
     raw_creds: &str,
@@ -8594,6 +13063,159 @@ async fn r2_download_bundle(
         .ok_or_else(|| format!("Cloudflare R2 存储桶中未找到加密备份包 {key}"))
 }
 
+/// #757 (v5.5) — Delete a single object from Cloudflare R2 / S3.
+async fn r2_delete_object(
+    client: &reqwest::Client,
+    creds: &R2Credentials,
+    object_key: &str,
+) {
+    let clean_key = object_key.trim_start_matches('/');
+    let canonical_uri = format!(
+        "/{}/{}",
+        percent_encode_segment(&creds.bucket),
+        encode_rel_segments(clean_key)
+    );
+    let url = format!("{}{}", creds.endpoint, canonical_uri);
+    let (auth, amz_date, payload_hash) = build_s3_sigv4_headers(creds, "DELETE", &canonical_uri, b"");
+    let _ = client
+        .delete(&url)
+        .header("Authorization", auth)
+        .header("x-amz-date", amz_date)
+        .header("x-amz-content-sha256", payload_hash)
+        .send()
+        .await;
+}
+
+/// #757 (v5.5) — Parse S3 ListObjectsV2 `<Key>...</Key>` tags from XML response.
+fn parse_s3_list_keys(xml: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<Key>") {
+        let after = &rest[start + 5..];
+        let Some(end) = after.find("</Key>") else {
+            break;
+        };
+        let raw = &after[..end];
+        let unescaped = raw
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'");
+        if !unescaped.is_empty() {
+            keys.push(unescaped);
+        }
+        rest = &after[end + 6..];
+    }
+    keys
+}
+
+/// #757 (v5.5) — Fetch & merge Cloudflare R2 `.solomd-sync/manifest.json` + all `manifest_<id>.json`
+/// shards via S3 ListObjectsV2 and opportunistically delete stale shards (>5 total & >30 days old).
+async fn r2_fetch_merged_manifest(
+    client: &reqwest::Client,
+    creds: &R2Credentials,
+    prefix: &str,
+    own_client_id: &str,
+) -> Option<SyncFolderManifest> {
+    let clean_prefix = prefix.trim_matches('/');
+    let meta_prefix = if clean_prefix.is_empty() {
+        format!("{SYNC_META_DIR}/manifest")
+    } else {
+        format!("{clean_prefix}/{SYNC_META_DIR}/manifest")
+    };
+    let canonical_uri = format!("/{}", percent_encode_segment(&creds.bucket));
+    // AWS SigV4 requires query params sorted lexicographically by name (`list-type` < `prefix`).
+    let canonical_query = format!("list-type=2&prefix={}", percent_encode_segment(&meta_prefix));
+    let url = format!("{}{}?{}", creds.endpoint, canonical_uri, canonical_query);
+    let (auth, amz_date, payload_hash) = build_s3_sigv4_headers_with_query(
+        creds,
+        "GET",
+        &canonical_uri,
+        &canonical_query,
+        b"",
+    );
+
+    let mut keys: Vec<(String, String)> = Vec::new();
+    if let Ok(resp) = client
+        .get(&url)
+        .header("Authorization", auth)
+        .header("x-amz-date", amz_date)
+        .header("x-amz-content-sha256", payload_hash)
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(xml) = resp.text().await {
+                for key in parse_s3_list_keys(&xml) {
+                    let fname = key.rsplit('/').next().unwrap_or("");
+                    if fname == "manifest.json" || is_shard_manifest_name(fname) {
+                        keys.push((fname.to_string(), key));
+                    }
+                }
+            }
+        }
+    }
+    if keys.is_empty() {
+        let fallback_key = if clean_prefix.is_empty() {
+            SYNC_MANIFEST_REL.to_string()
+        } else {
+            format!("{clean_prefix}/{SYNC_MANIFEST_REL}")
+        };
+        keys.push(("manifest.json".to_string(), fallback_key));
+    }
+
+    let mut loaded: Vec<SyncFolderManifest> = Vec::new();
+    let mut shard_ages: Vec<(String, i64)> = Vec::new();
+    let mut name_to_key: BTreeMap<String, String> = BTreeMap::new();
+    for (fname, key) in keys {
+        name_to_key.insert(fname.clone(), key.clone());
+        if let Ok(Some(bytes)) = r2_get_object(client, creds, &key).await {
+            if let Ok(m) = serde_json::from_slice::<SyncFolderManifest>(&bytes) {
+                if is_shard_manifest_name(&fname) {
+                    shard_ages.push((fname, m.updated_at));
+                }
+                loaded.push(m);
+            }
+        }
+    }
+
+    let own_shard = shard_manifest_filename(own_client_id);
+    if shard_ages.len() > SHARD_MANIFEST_MAX_KEEP {
+        for fname in select_stale_shard_manifests(
+            &shard_ages,
+            &own_shard,
+            now_unix_secs(),
+            SHARD_MANIFEST_MAX_KEEP,
+            SHARD_MANIFEST_STALE_SECS,
+        ) {
+            if let Some(key) = name_to_key.get(&fname) {
+                r2_delete_object(client, creds, key).await;
+            }
+        }
+    }
+
+    if loaded.is_empty() {
+        None
+    } else if loaded.len() == 1 {
+        loaded.into_iter().next()
+    } else {
+        let report = merge_sharded_manifests_detailed(&loaded);
+        if !report.concurrent_forks.is_empty() {
+            append_sync_log(
+                "cloud_api",
+                "pull",
+                &format!(
+                    "⚡ Cloudflare R2 分片合并检测到 {} 处同文件并发分叉: {}",
+                    report.concurrent_forks.len(),
+                    report.concurrent_forks.keys().cloned().collect::<Vec<_>>().join(", ")
+                ),
+            );
+        }
+        Some(report.manifest)
+    }
+}
+
 async fn r2_push_folder(
     client: &reqwest::Client,
     raw_creds: &str,
@@ -8604,23 +13226,36 @@ async fn r2_push_folder(
     auto_workspace_subdir: bool,
     categorize_files: bool,
     max_versions: usize,
+    repair_missing: bool,
 ) -> Result<WebdavSyncResult, String> {
     let creds = R2Credentials::parse(raw_creds)?;
     let ws_remote_root =
         resolve_remote_workspace_dir("r2", remote_dir, workspace, auto_workspace_subdir);
     let prefix = ws_remote_root.trim_matches('/');
     let manifest_key = format!("{prefix}/{SYNC_MANIFEST_REL}");
+    let this_client_id = get_or_create_workspace_client_id(workspace);
 
-    let mut manifest: SyncFolderManifest = match r2_get_object(client, &creds, &manifest_key).await? {
-        Some(b) => serde_json::from_slice(&b).unwrap_or_default(),
+    let mut manifest: SyncFolderManifest = match r2_fetch_merged_manifest(
+        client,
+        &creds,
+        prefix,
+        &this_client_id,
+    )
+    .await
+    {
+        Some(m) => m,
         None => SyncFolderManifest {
-            version: 1,
+            version: 2,
             workspace_name: workspace_folder_name(workspace),
             updated_at: now_unix_secs(),
             encrypted,
             vault_crypto: None,
             files: BTreeMap::new(),
             dirs: Vec::new(),
+            renames: BTreeMap::new(),
+            tombstones: BTreeMap::new(),
+            dir_tombstones: BTreeMap::new(),
+            writer_client_id: Some(this_client_id.clone()),
         },
     };
 
@@ -8637,12 +13272,26 @@ async fn r2_push_folder(
     };
 
     let local_base = read_local_base_manifest(workspace);
-    let this_client_id = get_or_create_workspace_client_id(workspace);
+    let remote_had_manifest = !manifest.files.is_empty()
+        || !manifest.dirs.is_empty()
+        || !manifest.tombstones.is_empty()
+        || !manifest.dir_tombstones.is_empty();
+    if repair_missing && remote_had_manifest {
+        let check = detect_unpulled_remote_updates(Some(&manifest), local_base.as_ref(), &this_client_id);
+        if !check.is_empty() {
+            let err = format_repair_upload_blocked_error(&check);
+            emit_sync_progress("cloud_api", "push", 100, 100, &err);
+            return Err(err);
+        }
+    }
+    snapshot_workspace_tree_order_for_push(workspace);
     let mut local_files = Vec::new();
     collect_local_files(workspace, workspace, &mut local_files);
     let total_files = local_files.len();
     let mut uploaded = 0usize;
+    let mut repaired = 0usize;
     let mut skipped = 0usize;
+    let mut remote_updates_available = 0usize;
     let mut conflict_blocked: Vec<String> = Vec::new();
     let mut uploaded_rels: HashSet<String> = HashSet::new();
     let mut new_files_map = BTreeMap::new();
@@ -8658,7 +13307,17 @@ async fn r2_push_folder(
             .and_then(|m| m.files.get(&rel))
             .map(|e| e.sha256.as_str());
 
-        if let Some(prev) = manifest.files.get(&rel) {
+        let missing_on_cloud_repair = if repair_missing {
+            let object_key = format!("{prefix}/{remote_rel}");
+            !r2_object_exists(client, &creds, &object_key).await
+        } else {
+            false
+        };
+
+        if missing_on_cloud_repair {
+            repaired += 1;
+            append_sync_log("cloud_api", "push", &format!("🔧 修复性上传：检测到 Cloudflare R2 缺失文件，正在补齐: {rel}"));
+        } else if let Some(prev) = manifest.files.get(&rel) {
             if prev.sha256 == sha && prev.remote_rel == remote_rel && prev.encrypted == encrypted {
                 new_files_map.insert(rel.clone(), prev.clone());
                 skipped += 1;
@@ -8670,12 +13329,17 @@ async fn r2_push_folder(
             {
                 new_files_map.insert(rel.clone(), prev.clone());
                 skipped += 1;
+                remote_updates_available += 1;
                 continue;
             }
-            if is_concurrent_remote_conflict(prev, &remote_rel, encrypted, base_sha, &this_client_id) {
+            if is_concurrent_remote_conflict(prev, &remote_rel, encrypted, base_sha, local_base.is_some(), &this_client_id) {
                 new_files_map.insert(rel.clone(), prev.clone());
                 skipped += 1;
-                conflict_blocked.push(rel.clone());
+                if is_sync_tree_meta(Path::new(&rel)) {
+                    remote_updates_available += 1;
+                } else {
+                    conflict_blocked.push(rel.clone());
+                }
                 continue;
             }
             let _ = save_local_version_snapshot(
@@ -8685,6 +13349,21 @@ async fn r2_push_folder(
                 "Cloudflare R2 同步快照",
                 max_versions,
             );
+        } else {
+            match classify_absent_from_remote_on_push(remote_had_manifest, &rel, &sha, base_sha) {
+                AbsentFromRemoteDisposition::SkipRemotelyRemoved => {
+                    skipped += 1;
+                    remote_updates_available += 1;
+                    continue;
+                }
+                AbsentFromRemoteDisposition::ConflictRemotelyRemoved => {
+                    skipped += 1;
+                    conflict_blocked.push(rel.clone());
+                    append_sync_log("cloud_api", "push", &format!("🛡️ 云端已由其他设备删除或移动，已阻止重新上传本地修改: {rel}"));
+                    continue;
+                }
+                AbsentFromRemoteDisposition::UploadNew => {}
+            }
         }
 
         let upload_bytes = if let Some(ref key) = enc_key {
@@ -8696,6 +13375,12 @@ async fn r2_push_folder(
         let obj_key = format!("{prefix}/{remote_rel}");
         r2_put_object(client, &creds, &obj_key, upload_bytes).await?;
 
+        let (next_rev, prev_sha256) = next_entry_revision(
+            manifest.files.get(&rel),
+            local_base.as_ref().and_then(|b| b.files.get(&rel)),
+            manifest.tombstones.get(&rel),
+            local_base.as_ref().and_then(|b| b.tombstones.get(&rel)),
+        );
         new_files_map.insert(
             rel.clone(),
             SyncFileManifestEntry {
@@ -8706,6 +13391,8 @@ async fn r2_push_folder(
                 updated_at: now_unix_secs(),
                 encrypted,
                 client_id: Some(this_client_id.clone()),
+                rev: next_rev,
+                prev_sha256,
             },
         );
         uploaded_rels.insert(rel.clone());
@@ -8719,36 +13406,70 @@ async fn r2_push_folder(
         );
     }
 
+    remote_updates_available += merge_missing_remote_entries_for_push(
+        &manifest.files,
+        &mut new_files_map,
+        local_base.as_ref(),
+        &this_client_id,
+        &mut conflict_blocked,
+        "cloud_api",
+    );
+
     let mut local_dirs = Vec::new();
     collect_local_dirs(workspace, workspace, &mut local_dirs);
-    let (merged_dirs, _) = merge_synced_dirs_for_push(
+    record_safe_delete_tombstones(&manifest.files, &new_files_map, &mut manifest.tombstones, &this_client_id);
+    let (merged_dirs, deleted_dirs) = merge_synced_dirs_for_push(
         &local_dirs,
         &new_files_map,
         &manifest.dirs,
-        local_base.as_ref().map(|b| b.dirs.as_slice()),
+        &manifest.dir_tombstones,
+        remote_had_manifest,
+        local_base.as_ref(),
     );
+    reconcile_dir_tombstones_for_push(&mut manifest.dir_tombstones, &merged_dirs, &deleted_dirs);
+    let rename_conflicts = analyze_push_rename_conflicts(
+        &conflict_blocked,
+        &manifest,
+        local_base.as_ref(),
+        &BTreeMap::new(),
+    );
+    let next_renames = record_push_renames(local_base.as_ref(), &new_files_map, &manifest.renames);
+    manifest.version = 2;
     manifest.updated_at = now_unix_secs();
     manifest.encrypted = encrypted;
     manifest.files = new_files_map;
     manifest.dirs = merged_dirs;
+    manifest.renames = next_renames;
+    manifest.writer_client_id = Some(this_client_id.clone());
     if let Ok(m_bytes) = serde_json::to_vec_pretty(&manifest) {
+        let shard_key = format!("{prefix}/{}", shard_manifest_rel(&this_client_id));
+        let _ = r2_put_object(client, &creds, &shard_key, m_bytes.clone()).await;
         let _ = r2_put_object(client, &creds, &manifest_key, m_bytes).await;
     }
     write_local_base_manifest_after_push(workspace, &manifest, local_base.as_ref(), &uploaded_rels);
 
     if !conflict_blocked.is_empty() {
-        let err_msg = format_push_conflict_error(&conflict_blocked, uploaded);
+        let err_msg = format_push_conflict_error_detailed(&conflict_blocked, &rename_conflicts, uploaded);
         emit_sync_progress("cloud_api", "push", 100, 100, &err_msg);
         return Err(err_msg);
     }
 
+    let msg = if repair_missing {
+        format!(
+            "Cloudflare R2 修复性上传完成：补齐云端缺失文件 {repaired} 个，共上传 {uploaded} 个，跳过 {skipped} 个 ({}/{prefix})",
+            creds.bucket
+        )
+    } else {
+        format!(
+            "Cloudflare R2 分类目录同步完成：上传 {uploaded} 个文件，跳过 {skipped} 个未改动文件 ({}/{prefix})",
+            creds.bucket
+        )
+    };
     Ok(WebdavSyncResult {
         uploaded,
         downloaded: 0,
-        message: format!(
-            "Cloudflare R2 分类目录同步完成：上传 {uploaded} 个文件，跳过 {skipped} 个未改动文件 ({}/{prefix})",
-            creds.bucket
-        ),
+        message: msg,
+        remote_updates_available,
     })
 }
 
@@ -8767,13 +13488,16 @@ async fn r2_pull_folder(
     let ws_remote_root =
         resolve_remote_workspace_dir("r2", remote_dir, workspace, auto_workspace_subdir);
     let prefix = ws_remote_root.trim_matches('/');
-    let manifest_key = format!("{prefix}/{SYNC_MANIFEST_REL}");
+    let this_client_id = get_or_create_workspace_client_id(workspace);
 
-    let m_bytes = r2_get_object(client, &creds, &manifest_key)
-        .await?
-        .ok_or_else(|| format!("Cloudflare R2 存储桶 ({}/{prefix}) 下未找到同步清单 manifest.json", creds.bucket))?;
-    let manifest: SyncFolderManifest =
-        serde_json::from_slice(&m_bytes).map_err(|e| format!("解析 Cloudflare R2 同步清单失败: {e}"))?;
+    let manifest: SyncFolderManifest = r2_fetch_merged_manifest(
+        client,
+        &creds,
+        prefix,
+        &this_client_id,
+    )
+    .await
+    .ok_or_else(|| format!("Cloudflare R2 存储桶 ({}/{prefix}) 下未找到同步清单 manifest.json", creds.bucket))?;
 
     let dec_key: Option<[u8; 32]> = if manifest.encrypted || encrypted {
         let vc = manifest
@@ -8798,6 +13522,16 @@ async fn r2_pull_folder(
             .and_then(|m| m.files.get(local_rel))
             .map(|e| e.sha256.as_str());
 
+        if should_skip_pull_for_local_delete(
+            workspace,
+            &target_local,
+            local_rel,
+            Some(entry.sha256.as_str()),
+            local_base.as_ref(),
+        ) {
+            skipped += 1;
+            continue;
+        }
         if target_local.is_file() {
             if let Ok(existing) = std::fs::read(&target_local) {
                 let local_sha = sha256_hex(&existing);
@@ -8821,7 +13555,10 @@ async fn r2_pull_folder(
                     Some(b_sha) => local_sha != b_sha && entry.sha256 != b_sha,
                     None => true,
                 };
-                if is_conflict && write_conflict_copy_file(workspace, local_rel, &existing, "本地修改").is_some() {
+                if is_conflict
+                    && !is_sync_tree_meta(Path::new(local_rel))
+                    && write_conflict_copy_file(workspace, local_rel, &existing, "本地修改").is_some()
+                {
                     conflicts += 1;
                 }
             }
@@ -8837,11 +13574,25 @@ async fn r2_pull_folder(
         } else {
             raw_bytes
         };
-        if let Some(parent) = target_local.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        let write_bytes = resolve_pull_tree_order_bytes(
+            workspace,
+            local_rel,
+            &target_local,
+            plain_bytes.clone(),
+            &manifest,
+        );
+        if !verify_and_write_pulled_file(
+            local_rel,
+            &target_local,
+            &plain_bytes,
+            &write_bytes,
+            Some(entry.sha256.as_str()),
+            "cloud_api",
+        )? {
+            skipped += 1;
+            continue;
         }
-        std::fs::write(&target_local, &plain_bytes)
-            .map_err(|e| format!("写入本地文件 {local_rel} 失败: {e}"))?;
+        let plain_bytes = write_bytes;
         let _ = save_local_version_snapshot(
             workspace,
             local_rel,
@@ -8860,13 +13611,14 @@ async fn r2_pull_folder(
         );
     }
 
-    let _ = cleanup_remotely_deleted_local_files(
+    let (_removed_stale, rename_conflicts) = reconcile_remotely_deleted_local_files(
         workspace,
         &manifest,
         local_base.as_ref(),
         max_versions,
         "cloud_api",
     );
+    conflicts += rename_conflicts;
     let _ = sync_local_dirs_from_manifest(workspace, &manifest, local_base.as_ref(), "cloud_api");
     write_local_base_manifest_after_pull(workspace, &manifest, local_base.as_ref(), &downloaded_or_matched);
     let conflict_note = if conflicts > 0 {
@@ -8881,6 +13633,7 @@ async fn r2_pull_folder(
             "已从 Cloudflare R2 ({}/{prefix}) 同步更新 {downloaded} 个文件（跳过未改动 {skipped} 个{conflict_note}）",
             creds.bucket
         ),
+        remote_updates_available: 0,
     })
 }
 
@@ -8897,8 +13650,51 @@ pub async fn cloud_api_push_workspace(
     auto_workspace_subdir: Option<bool>,
     categorize_files: Option<bool>,
     max_versions: Option<usize>,
+    repair_missing: Option<bool>,
+    trigger_reason: Option<String>,
 ) -> Result<WebdavSyncResult, String> {
     set_sync_app_handle(&app);
+    if let Ok(ws) = validate_workspace_dir(&workspace, "") {
+        mark_pending_local_push(&ws, trigger_reason.as_deref());
+    }
+    let ws_copy = workspace.clone();
+    let res = cloud_api_push_workspace_inner(
+        workspace,
+        provider,
+        access_token,
+        remote_path,
+        passphrase,
+        sync_mode,
+        encrypted,
+        auto_workspace_subdir,
+        categorize_files,
+        max_versions,
+        repair_missing,
+        trigger_reason,
+    )
+    .await;
+    if res.is_ok() {
+        if let Ok(ws) = validate_workspace_dir(&ws_copy, "") {
+            clear_pending_local_push(&ws);
+        }
+    }
+    finalize_sync_command_result("cloud_api", "push", res)
+}
+
+async fn cloud_api_push_workspace_inner(
+    workspace: String,
+    provider: String,
+    access_token: String,
+    remote_path: String,
+    passphrase: String,
+    sync_mode: Option<String>,
+    encrypted: Option<bool>,
+    auto_workspace_subdir: Option<bool>,
+    categorize_files: Option<bool>,
+    max_versions: Option<usize>,
+    repair_missing: Option<bool>,
+    trigger_reason: Option<String>,
+) -> Result<WebdavSyncResult, String> {
     let prov = provider.trim().to_ascii_lowercase();
     let token = if prov == "r2" {
         access_token.trim().to_string()
@@ -8911,6 +13707,7 @@ pub async fn cloud_api_push_workspace(
     let ws = validate_workspace_dir(&workspace, "请先打开一个笔记文件夹 (Open a workspace folder first)")?;
     let ws_lock = workspace_sync_mutex(&ws);
     let _sync_guard = ws_lock.lock().await;
+    log_sync_trigger_reason("cloud_api", "push", trigger_reason.as_deref());
     emit_sync_progress(
         "cloud_api",
         "push",
@@ -8924,6 +13721,7 @@ pub async fn cloud_api_push_workspace(
     let auto_sub = auto_workspace_subdir.unwrap_or(true);
     let cat_files = categorize_files.unwrap_or(true);
     let max_v = max_versions.unwrap_or(DEFAULT_MAX_VERSIONS);
+    let repair_mode = repair_missing.unwrap_or(false);
 
     if mode != "bundle" {
         let res = match prov.as_str() {
@@ -8938,6 +13736,7 @@ pub async fn cloud_api_push_workspace(
                     auto_sub,
                     cat_files,
                     max_v,
+                    repair_mode,
                 )
                 .await
             }
@@ -8952,6 +13751,7 @@ pub async fn cloud_api_push_workspace(
                     auto_sub,
                     cat_files,
                     max_v,
+                    repair_mode,
                 )
                 .await
             }
@@ -8966,6 +13766,7 @@ pub async fn cloud_api_push_workspace(
                     auto_sub,
                     cat_files,
                     max_v,
+                    repair_mode,
                 )
                 .await
             }
@@ -8980,6 +13781,7 @@ pub async fn cloud_api_push_workspace(
                     auto_sub,
                     cat_files,
                     max_v,
+                    repair_mode,
                 )
                 .await
             }
@@ -8994,6 +13796,7 @@ pub async fn cloud_api_push_workspace(
                     auto_sub,
                     cat_files,
                     max_v,
+                    repair_mode,
                 )
                 .await
             }
@@ -9008,6 +13811,7 @@ pub async fn cloud_api_push_workspace(
                     auto_sub,
                     cat_files,
                     max_v,
+                    repair_mode,
                 )
                 .await
             }
@@ -9059,6 +13863,7 @@ pub async fn cloud_api_push_workspace(
         uploaded: count,
         downloaded: 0,
         message: final_msg,
+        remote_updates_available: 0,
     })
 }
 
@@ -9075,8 +13880,39 @@ pub async fn cloud_api_pull_workspace(
     auto_workspace_subdir: Option<bool>,
     categorize_files: Option<bool>,
     max_versions: Option<usize>,
+    trigger_reason: Option<String>,
 ) -> Result<WebdavSyncResult, String> {
     set_sync_app_handle(&app);
+    let res = cloud_api_pull_workspace_inner(
+        workspace,
+        provider,
+        access_token,
+        remote_path,
+        passphrase,
+        sync_mode,
+        encrypted,
+        auto_workspace_subdir,
+        categorize_files,
+        max_versions,
+        trigger_reason,
+    )
+    .await;
+    finalize_sync_command_result("cloud_api", "pull", res)
+}
+
+async fn cloud_api_pull_workspace_inner(
+    workspace: String,
+    provider: String,
+    access_token: String,
+    remote_path: String,
+    passphrase: String,
+    sync_mode: Option<String>,
+    encrypted: Option<bool>,
+    auto_workspace_subdir: Option<bool>,
+    categorize_files: Option<bool>,
+    max_versions: Option<usize>,
+    trigger_reason: Option<String>,
+) -> Result<WebdavSyncResult, String> {
     let prov = provider.trim().to_ascii_lowercase();
     let token = if prov == "r2" {
         access_token.trim().to_string()
@@ -9089,6 +13925,7 @@ pub async fn cloud_api_pull_workspace(
     let ws = validate_workspace_dir(&workspace, "请先打开一个笔记文件夹 (Open a workspace folder first)")?;
     let ws_lock = workspace_sync_mutex(&ws);
     let _sync_guard = ws_lock.lock().await;
+    log_sync_trigger_reason("cloud_api", "pull", trigger_reason.as_deref());
     emit_sync_progress(
         "cloud_api",
         "pull",
@@ -9232,7 +14069,310 @@ pub async fn cloud_api_pull_workspace(
         uploaded: 0,
         downloaded: extracted,
         message: final_msg,
+        remote_updates_available: 0,
     })
+}
+
+/// #786 / #787 — Lightweight pre-rename cloud freshness check called by FileTree
+/// before committing a file or directory rename. Fetches only the active backend's
+/// `manifest.json` and checks whether another device has modified/added/renamed any
+/// file at or under `target_path`.
+#[tauri::command]
+pub async fn sync_check_remote_updates_for_path(
+    workspace: String,
+    target_path: String,
+    is_dir: bool,
+    backend: String,
+    provider: Option<String>,
+    access_token: Option<String>,
+    remote_path: Option<String>,
+    auto_workspace_subdir: Option<bool>,
+    url: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+    vault_dir: Option<String>,
+) -> Result<RemotePathFreshnessResult, String> {
+    let ws = validate_workspace_dir(&workspace, "Workspace not found")?;
+    let Some(local_base) = read_local_base_manifest(&ws) else {
+        return Ok(RemotePathFreshnessResult::default());
+    };
+    let target_p = Path::new(target_path.trim());
+    let rel_path = match target_p.strip_prefix(&ws) {
+        Ok(r) => r
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/"),
+        Err(_) => {
+            let ws_norm = workspace.replace('\\', "/").trim_end_matches('/').to_string();
+            let t_norm = target_path.replace('\\', "/");
+            if let Some(stripped) = t_norm
+                .to_lowercase()
+                .strip_prefix(&(ws_norm.to_lowercase() + "/"))
+            {
+                t_norm[t_norm.len() - stripped.len()..].to_string()
+            } else {
+                return Ok(RemotePathFreshnessResult::default());
+            }
+        }
+    };
+    if rel_path.is_empty() {
+        return Ok(RemotePathFreshnessResult::default());
+    }
+
+    let this_client_id = get_or_create_workspace_client_id(&ws);
+    let auto_sub = auto_workspace_subdir.unwrap_or(true);
+    let remote_dir = remote_path.unwrap_or_else(|| "/SoloMD".to_string());
+    let b = backend.trim().to_ascii_lowercase();
+    let target_kind_zh = if is_dir { "文件夹" } else { "文件" };
+    let log_channel = if b.is_empty() { "cloud_api" } else { b.as_str() };
+    append_sync_log(
+        log_channel,
+        "",
+        &format!("{target_kind_zh}改名冲突查询：{rel_path}"),
+    );
+
+    // Cap total pre-rename network check to 4 seconds so a slow/offline network
+    // or expired token never stalls local file/folder renaming (push-time conflict
+    // protection still acts as the hard backstop).
+    let remote_manifest: Option<SyncFolderManifest> = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        async {
+            match b.as_str() {
+                "cloud_vault" => {
+                    let vd_str = vault_dir.unwrap_or_default();
+                    let vd = Path::new(vd_str.trim());
+                    if vd.as_os_str().is_empty() {
+                        None
+                    } else {
+                        let target_root = if auto_sub {
+                            let ws_name = workspace_folder_name(&ws);
+                            if vd.file_name().and_then(|n| n.to_str()) == Some(ws_name.as_str()) {
+                                vd.to_path_buf()
+                            } else {
+                                vd.join(ws_name)
+                            }
+                        } else {
+                            vd.to_path_buf()
+                        };
+                        read_merged_local_vault_manifest(&target_root)
+                    }
+                }
+                "webdav" => {
+                    let u = url.unwrap_or_default();
+                    if u.trim().is_empty() {
+                        None
+                    } else {
+                        let client = build_client().ok()?;
+                        let target_remote =
+                            resolve_remote_workspace_dir("webdav", &remote_dir, &ws, auto_sub);
+                        let user = username.unwrap_or_default();
+                        let pass = password.unwrap_or_default();
+                        webdav_fetch_merged_manifest(
+                            &client,
+                            &u,
+                            &target_remote,
+                            user.trim(),
+                            &pass,
+                            &this_client_id,
+                            "pull",
+                        )
+                        .await
+                    }
+                }
+                "cloud_api" => {
+                    let prov = provider.unwrap_or_default().trim().to_ascii_lowercase();
+                    let raw_tok = access_token.unwrap_or_default();
+                    let token = if prov == "r2" {
+                        raw_tok.trim().to_string()
+                    } else {
+                        extract_access_token(&raw_tok)
+                    };
+                    if token.is_empty() {
+                        None
+                    } else {
+                        let client = build_client().ok()?;
+                        match prov.as_str() {
+                            "baidu" => {
+                                let ws_remote_root = resolve_remote_workspace_dir(
+                                    "baidu",
+                                    &remote_dir,
+                                    &ws,
+                                    auto_sub,
+                                );
+                                let meta_remote_dir = format!("{ws_remote_root}/{SYNC_META_DIR}");
+                                baidu_fetch_manifest_smart(
+                                    &client,
+                                    &token,
+                                    &ws,
+                                    &meta_remote_dir,
+                                    None,
+                                    None,
+                                )
+                                .await
+                                .ok()
+                                .and_then(|r| r.manifest)
+                            }
+                            "onedrive" => {
+                                let ws_remote_root = resolve_remote_workspace_dir(
+                                    "onedrive",
+                                    &remote_dir,
+                                    &ws,
+                                    auto_sub,
+                                );
+                                onedrive_fetch_merged_manifest(
+                                    &client,
+                                    &token,
+                                    &ws_remote_root,
+                                    &this_client_id,
+                                )
+                                .await
+                            }
+                            "dropbox" => {
+                                let ws_remote_root = resolve_remote_workspace_dir(
+                                    "dropbox",
+                                    &remote_dir,
+                                    &ws,
+                                    auto_sub,
+                                );
+                                dropbox_fetch_merged_manifest(
+                                    &client,
+                                    &token,
+                                    &ws_remote_root,
+                                    &this_client_id,
+                                )
+                                .await
+                            }
+                            "alipan" => {
+                                let ws_remote_root = resolve_remote_workspace_dir(
+                                    "alipan",
+                                    &remote_dir,
+                                    &ws,
+                                    auto_sub,
+                                );
+                                if let Ok(drive_id) = alipan_get_drive_id(&client, &token).await {
+                                    let meta_path = format!("{ws_remote_root}/{SYNC_META_DIR}");
+                                    if let Ok(meta_id) =
+                                        alipan_ensure_folder(&client, &token, &drive_id, &meta_path)
+                                            .await
+                                    {
+                                        alipan_fetch_merged_manifest(
+                                            &client,
+                                            &token,
+                                            &drive_id,
+                                            &meta_id,
+                                            &this_client_id,
+                                        )
+                                        .await
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                            "gdrive" => {
+                                let ws_remote_root = resolve_remote_workspace_dir(
+                                    "gdrive",
+                                    &remote_dir,
+                                    &ws,
+                                    auto_sub,
+                                );
+                                let meta_path = format!("{ws_remote_root}/{SYNC_META_DIR}");
+                                if let Ok(meta_id) =
+                                    gdrive_ensure_folder_path(&client, &token, &meta_path).await
+                                {
+                                    gdrive_fetch_merged_manifest(
+                                        &client,
+                                        &token,
+                                        &meta_id,
+                                        &this_client_id,
+                                    )
+                                    .await
+                                } else {
+                                    None
+                                }
+                            }
+                            "r2" => {
+                                if let Ok(creds) = R2Credentials::parse(&token) {
+                                    let ws_remote_root = resolve_remote_workspace_dir(
+                                        "r2",
+                                        &remote_dir,
+                                        &ws,
+                                        auto_sub,
+                                    );
+                                    let prefix = ws_remote_root.trim_matches('/');
+                                    r2_fetch_merged_manifest(
+                                        &client,
+                                        &creds,
+                                        prefix,
+                                        &this_client_id,
+                                    )
+                                    .await
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        }
+                    }
+                }
+                _ => None,
+            }
+        },
+    )
+    .await
+    .ok()
+    .flatten();
+
+    let Some(remote) = remote_manifest else {
+        append_sync_log(
+            log_channel,
+            "",
+            &format!("{target_kind_zh}改名冲突查询跳过：{rel_path}（未获取到远端清单或查询超时）"),
+        );
+        return Ok(RemotePathFreshnessResult::default());
+    };
+    // #821 — Filter out stale `local_base` entries that no longer exist on local disk
+    // before running the pre-rename freshness check so previously deleted files never
+    // trigger a false "already removed/moved on another device" rename block.
+    let mut live_local_base = local_base;
+    live_local_base
+        .files
+        .retain(|rel, _| ws.join(rel).is_file());
+    let res = check_remote_updates_under_path(
+        &remote,
+        &live_local_base,
+        &rel_path,
+        is_dir,
+        &this_client_id,
+    );
+    if res.has_remote_updates || res.remote_removed_or_renamed {
+        let reason_tag = if res.remote_removed_or_renamed {
+            if is_dir {
+                "文件夹已删除或已移动"
+            } else {
+                "文件已删除或已移动"
+            }
+        } else if is_dir {
+            "文件夹内文件已更新或新增"
+        } else {
+            "文件已更新"
+        };
+        let detail = if res.message.is_empty() {
+            reason_tag.to_string()
+        } else {
+            format!("{reason_tag}（{}）", res.message)
+        };
+        append_sync_log(log_channel, "", &format!("冲突原因：{detail}"));
+    } else {
+        append_sync_log(
+            log_channel,
+            "",
+            &format!("{target_kind_zh}改名冲突查询通过：{rel_path}（无远端冲突）"),
+        );
+    }
+    Ok(res)
 }
 
 // ---------------------------------------------------------------------------
@@ -9314,6 +14454,21 @@ pub fn format_sync_journal_entry(
     out
 }
 
+fn journal_paths_overlap(a: &str, b: &str) -> bool {
+    let na = a.replace('\\', "/");
+    let na = na.trim_matches('/');
+    let nb = b.replace('\\', "/");
+    let nb = nb.trim_matches('/');
+    if na.is_empty() || nb.is_empty() {
+        return false;
+    }
+    if na == nb {
+        return true;
+    }
+    (na.len() > nb.len() && na.starts_with(nb) && na.as_bytes()[nb.len()] == b'/')
+        || (nb.len() > na.len() && nb.starts_with(na) && nb.as_bytes()[na.len()] == b'/')
+}
+
 pub fn check_journal_conflict_inner(
     local_journal: &str,
     remote_journal: &str,
@@ -9325,14 +14480,14 @@ pub fn check_journal_conflict_inner(
     let local_last_ts = local_entries.last().map(|e| e.timestamp).unwrap_or(0);
     let latest_remote_ts = remote_entries.last().map(|e| e.timestamp).unwrap_or(0);
 
-    let pending_set: std::collections::HashSet<&str> =
-        pending_paths.iter().map(|s| s.as_str()).collect();
     let mut other_devices: Vec<String> = Vec::new();
     let mut conflicting_files: Vec<String> = Vec::new();
 
     // #743 — Detect unseen entries from other devices BOTH by timestamp AND by
     // set-difference against `local_entries`, so multi-PC clock skew (e.g. PC A
     // running 1 minute ahead of PC B) can never hide PC B's recent edits.
+    // #769 — Also match folder prefixes (e.g. pending rename of `同步目录2` vs
+    // remote edit of `同步目录2/note.md`).
     for entry in remote_entries.iter().filter(|e| {
         e.device_id != my_device_id
             && (e.timestamp > local_last_ts || !local_entries.contains(e))
@@ -9341,16 +14496,18 @@ pub fn check_journal_conflict_inner(
             other_devices.push(entry.device_id.clone());
         }
         for op in &entry.ops {
-            if (pending_set.is_empty() || pending_set.contains(op.path.as_str()))
-                && !conflicting_files.contains(&op.path)
-            {
+            let matches_pending = pending_paths.is_empty()
+                || pending_paths
+                    .iter()
+                    .any(|p| journal_paths_overlap(p, &op.path));
+            if matches_pending && !conflicting_files.contains(&op.path) {
                 conflicting_files.push(op.path.clone());
             }
         }
     }
 
     let has_conflict = !other_devices.is_empty()
-        && (pending_set.is_empty() || !conflicting_files.is_empty());
+        && (pending_paths.is_empty() || !conflicting_files.is_empty());
 
     SyncJournalConflict {
         has_conflict,
@@ -9894,6 +15051,8 @@ mod tests {
             updated_at: 100,
             encrypted: true,
             client_id: None,
+            rev: 0,
+            prev_sha256: None,
         };
 
         // PC-B's previous local_base before pushing:
@@ -9939,16 +15098,36 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let old_new_fmt = tmp.path().join("solomd(12345678)_sync_2025-01-01.log");
         let fresh_new_fmt = tmp.path().join("solomd(12345678)_sync_2026-11-25.log");
+        let old_unified_fmt = tmp.path().join("solomd(12345678)_2025-01-01.log");
+        let fresh_unified_fmt = tmp.path().join("solomd(12345678)_2026-11-25.log");
         let old_legacy = tmp.path().join("sync-2025-01-01.log");
         std::fs::write(&old_new_fmt, "old").unwrap();
         std::fs::write(&fresh_new_fmt, "fresh").unwrap();
+        std::fs::write(&old_unified_fmt, "old").unwrap();
+        std::fs::write(&fresh_unified_fmt, "fresh").unwrap();
         std::fs::write(&old_legacy, "old").unwrap();
 
         let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
         prune_old_sync_logs(tmp.path(), today);
         assert!(!old_new_fmt.exists());
+        assert!(!old_unified_fmt.exists());
         assert!(!old_legacy.exists());
         assert!(fresh_new_fmt.exists());
+        assert!(fresh_unified_fmt.exists());
+
+        // #824 — Unified log filename omits `_sync_` and formats local vs sync tags cleanly
+        assert_eq!(
+            format_daily_log_filename("a9469acd", "2026-12-08"),
+            "solomd(a9469acd)_2026-12-08.log"
+        );
+        assert_eq!(
+            format_app_log_line("2026-12-08 08:02:00", "a9469acd", "local", "", "SoloMD开始启动"),
+            "[2026-12-08 08:02:00] [a9469acd] [local] SoloMD开始启动"
+        );
+        assert_eq!(
+            format_app_log_line("2026-12-08 08:02:02", "a9469acd", "cloud_api", "push", "开始同步"),
+            "[2026-12-08 08:02:02] [a9469acd] [cloud_api/push] 开始同步"
+        );
     }
 
     #[test]
@@ -10001,6 +15180,8 @@ mod tests {
                 updated_at: 100,
                 encrypted: false,
                 client_id: None,
+                rev: 0,
+                prev_sha256: None,
             },
         );
         base.files.insert(
@@ -10013,6 +15194,8 @@ mod tests {
                 updated_at: 100,
                 encrypted: false,
                 client_id: None,
+                rev: 0,
+                prev_sha256: None,
             },
         );
 
@@ -10028,6 +15211,8 @@ mod tests {
                 updated_at: 200,
                 encrypted: false,
                 client_id: None,
+                rev: 0,
+                prev_sha256: None,
             },
         );
 
@@ -10103,6 +15288,8 @@ mod tests {
                 updated_at: 100,
                 encrypted: true,
                 client_id: Some(cid_a.clone()),
+                rev: 0,
+                prev_sha256: None,
             },
         );
 
@@ -10114,6 +15301,8 @@ mod tests {
             updated_at: 200,
             encrypted: true,
             client_id: Some(cid_a.clone()),
+            rev: 0,
+            prev_sha256: None,
         };
         let mut remote_manifest = SyncFolderManifest::default();
         remote_manifest.files.insert("note.md".into(), remote_v8_entry.clone());
@@ -10133,12 +15322,98 @@ mod tests {
         // 2. Even if `local_base` were somehow still V7 (e.g. stale CDN manifest),
         //    same replica (`cid_a`) must NOT self-conflict, whereas another replica (`ws_other`) MUST conflict!
         assert!(
-            !is_concurrent_remote_conflict(&remote_v8_entry, "note.md.enc", true, Some(&sha_v7), &cid_a),
+            !is_concurrent_remote_conflict(&remote_v8_entry, "note.md.enc", true, Some(&sha_v7), true, &cid_a),
             "same workspace replica must never self-conflict"
         );
         assert!(
-            is_concurrent_remote_conflict(&remote_v8_entry, "note.md.enc", true, Some(&sha_v7), "ws_other_pc"),
+            is_concurrent_remote_conflict(&remote_v8_entry, "note.md.enc", true, Some(&sha_v7), true, "ws_other_pc"),
             "different workspace replica must still trigger overwrite protection"
+        );
+    }
+
+    #[test]
+    fn issue_792_dual_create_same_name_conflict_protection() {
+        let remote_by_a = SyncFileManifestEntry {
+            local_rel: "02 同步目录2/同步测试文件_2-5.md".into(),
+            remote_rel: "02 同步目录2/同步测试文件_2-5.md".into(),
+            sha256: sha256_hex(b"created on PC A"),
+            size: 15,
+            updated_at: 1_796_374_546,
+            encrypted: false,
+            client_id: Some("ws_computer_a".into()),
+            rev: 0,
+            prev_sha256: None,
+        };
+
+        // 1. PC B already has a local baseline (lacking this new file -> base_sha = None)
+        //    and independently created the same path (even with skewed local clock): MUST conflict!
+        assert!(
+            is_concurrent_remote_conflict(
+                &remote_by_a,
+                "02 同步目录2/同步测试文件_2-5.md",
+                false,
+                None,
+                true,
+                "ws_computer_b",
+            ),
+            "add/add conflict on established replica must block push (#792)"
+        );
+
+        // 2. Brand-new PC B (no local baseline yet, has_local_base = false) colliding with
+        //    PC A's tagged remote file: MUST also conflict!
+        assert!(
+            is_concurrent_remote_conflict(
+                &remote_by_a,
+                "02 同步目录2/同步测试文件_2-5.md",
+                false,
+                None,
+                false,
+                "ws_computer_b",
+            ),
+            "add/add conflict on new replica against another client's remote file must block push (#792)"
+        );
+
+        // 3. Same PC A re-pushing after losing local_base: must NOT self-conflict.
+        assert!(
+            !is_concurrent_remote_conflict(
+                &remote_by_a,
+                "02 同步目录2/同步测试文件_2-5.md",
+                false,
+                None,
+                true,
+                "ws_computer_a",
+            ),
+            "same workspace replica must never self-conflict on add/add check"
+        );
+
+        // 4. Legacy single-device upgrade (no local baseline AND no remote client_id): must NOT false-block.
+        let legacy_remote = SyncFileManifestEntry {
+            client_id: None,
+            ..remote_by_a.clone()
+        };
+        assert!(
+            !is_concurrent_remote_conflict(
+                &legacy_remote,
+                "02 同步目录2/同步测试文件_2-5.md",
+                false,
+                None,
+                false,
+                "ws_computer_a",
+            ),
+            "legacy single-device manifest without client_id or baseline should still allow migration push"
+        );
+        // However, if this PC ALREADY has a local baseline lacking the file, even an untagged
+        // remote file was created by another device and MUST conflict!
+        assert!(
+            is_concurrent_remote_conflict(
+                &legacy_remote,
+                "02 同步目录2/同步测试文件_2-5.md",
+                false,
+                None,
+                true,
+                "ws_computer_b",
+            ),
+            "established baseline lacking file must block overwrite even against untagged remote entry"
         );
     }
 
@@ -10165,6 +15440,8 @@ mod tests {
                 updated_at: 100,
                 encrypted: true,
                 client_id: None,
+                rev: 0,
+                prev_sha256: None,
             },
         );
 
@@ -10238,7 +15515,14 @@ mod tests {
 
         let mut dirs_a = Vec::new();
         collect_local_dirs(pc_a, pc_a, &mut dirs_a);
-        let (merged_dirs, deleted_dirs) = merge_synced_dirs_for_push(&dirs_a, &BTreeMap::new(), &[], None);
+        let (merged_dirs, deleted_dirs) = merge_synced_dirs_for_push(
+            &dirs_a,
+            &BTreeMap::new(),
+            &[],
+            &BTreeMap::new(),
+            false,
+            None,
+        );
         assert!(deleted_dirs.is_empty());
         assert!(merged_dirs.contains(&"01 一级目录".to_string()));
         assert!(merged_dirs.contains(&"01 一级目录/01-1 空子目录".to_string()));
@@ -10254,6 +15538,10 @@ mod tests {
             vault_crypto: None,
             files: BTreeMap::new(),
             dirs: merged_dirs.clone(),
+            renames: BTreeMap::new(),
+            tombstones: BTreeMap::new(),
+            dir_tombstones: BTreeMap::new(),
+            writer_client_id: None,
         };
         let (created, removed) = sync_local_dirs_from_manifest(pc_b, &remote_m1, None, "cloud_api");
         assert!(created >= 2);
@@ -10271,7 +15559,9 @@ mod tests {
             &dirs_a2,
             &BTreeMap::new(),
             &remote_m1.dirs,
-            Some(&remote_m1.dirs),
+            &remote_m1.dir_tombstones,
+            true,
+            Some(&remote_m1),
         );
         assert_eq!(deleted_dirs2, vec!["02 空一级目录".to_string()]);
         assert!(!merged_dirs2.contains(&"02 空一级目录".to_string()));
@@ -10335,5 +15625,1757 @@ mod tests {
             remote_meta: None,
         };
         assert!(rapid.format_breakdown().contains("秒传"));
+    }
+
+    #[test]
+    fn issue_765_snapshot_tree_order_captures_recursive_subfolders_and_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+
+        // Non-manual vault (no order.json / sort.json): snapshot is a no-op
+        std::fs::create_dir_all(ws.join("01 测试文件夹/04 笔记同步测试/01 同步目录1")).unwrap();
+        std::fs::create_dir_all(ws.join("常用软件功能问题跟踪/00 SoloMD")).unwrap();
+        std::fs::create_dir_all(ws.join("常用软件功能问题跟踪/02 VNote")).unwrap();
+        std::fs::write(ws.join("01 测试文件夹/04 笔记同步测试/01 同步目录1/a.md"), b"a").unwrap();
+        std::fs::write(ws.join("01 测试文件夹/04 笔记同步测试/01 同步目录1/b.md"), b"b").unwrap();
+        assert!(!snapshot_workspace_tree_order_for_push(ws));
+        assert!(!ws.join(".solomd/order.json").exists());
+
+        // User drags only 1st-level folders in manual mode -> order.json initially only has ""
+        std::fs::create_dir_all(ws.join(".solomd")).unwrap();
+        std::fs::write(
+            ws.join(".solomd/order.json"),
+            r#"{ "": ["常用软件功能问题跟踪", "01 测试文件夹"] }"#,
+        )
+        .unwrap();
+        std::fs::write(ws.join(".solomd/sort.json"), r#"{ "mode": "manual" }"#).unwrap();
+
+        assert!(snapshot_workspace_tree_order_for_push(ws));
+        let raw = std::fs::read_to_string(ws.join(".solomd/order.json")).unwrap();
+        let map: BTreeMap<String, Vec<String>> = serde_json::from_str(&raw).unwrap();
+
+        // 1st-level manual order preserved
+        assert_eq!(
+            map.get("").unwrap(),
+            &vec!["常用软件功能问题跟踪".to_string(), "01 测试文件夹".to_string()]
+        );
+        // 2nd-level & 3rd-level folders + files are now explicitly captured!
+        assert_eq!(
+            map.get("常用软件功能问题跟踪").unwrap().len(),
+            2
+        );
+        assert!(map.contains_key("01 测试文件夹"));
+        assert!(map.contains_key("01 测试文件夹/04 笔记同步测试"));
+        assert_eq!(
+            map.get("01 测试文件夹/04 笔记同步测试/01 同步目录1").unwrap().len(),
+            2
+        );
+
+        // Second push with no changes is a clean no-op
+        assert!(!snapshot_workspace_tree_order_for_push(ws));
+    }
+
+    #[test]
+    fn issue_769_folder_rename_preserves_remote_modified_files_on_push() {
+        let make = |rel: &str, sha: &str, client: Option<&str>| SyncFileManifestEntry {
+            local_rel: rel.to_string(),
+            remote_rel: rel.to_string(),
+            sha256: sha.to_string(),
+            size: 128,
+            updated_at: 1000,
+            encrypted: false,
+            client_id: client.map(|s| s.to_string()),
+            rev: 0,
+            prev_sha256: None,
+        };
+
+        // Initial synced baseline on PC A
+        let mut base_files = BTreeMap::new();
+        base_files.insert("同步目录2/note.md".into(), make("同步目录2/note.md", "sha_v1", Some("ws_A")));
+        base_files.insert("同步目录2/unmodified.md".into(), make("同步目录2/unmodified.md", "sha_u1", Some("ws_A")));
+        base_files.insert("同步目录2/own_edit.md".into(), make("同步目录2/own_edit.md", "sha_own1", Some("ws_A")));
+        let local_base = SyncFolderManifest {
+            version: 1,
+            workspace_name: "Vault".into(),
+            updated_at: 1000,
+            encrypted: false,
+            vault_crypto: None,
+            files: base_files,
+            dirs: vec!["同步目录2".into()],
+            renames: BTreeMap::new(),
+            tombstones: BTreeMap::new(),
+            dir_tombstones: BTreeMap::new(),
+            writer_client_id: None,
+        };
+
+        // Cloud manifest after PC B modified `同步目录2/note.md` and added `同步目录2/new_from_b.md`
+        let mut remote_files = BTreeMap::new();
+        remote_files.insert("同步目录2/note.md".into(), make("同步目录2/note.md", "sha_v2_from_b", Some("ws_B")));
+        remote_files.insert("同步目录2/unmodified.md".into(), make("同步目录2/unmodified.md", "sha_u1", Some("ws_A")));
+        remote_files.insert("同步目录2/own_edit.md".into(), make("同步目录2/own_edit.md", "sha_own2", Some("ws_A")));
+        remote_files.insert("同步目录2/new_from_b.md".into(), make("同步目录2/new_from_b.md", "sha_new_b", Some("ws_B")));
+
+        // PC A renamed `同步目录2` -> `同步目录-2`, so local push only contains `同步目录-2/...`
+        let mut new_files_map = BTreeMap::new();
+        new_files_map.insert("同步目录-2/note.md".into(), make("同步目录-2/note.md", "sha_v1", Some("ws_A")));
+        new_files_map.insert("同步目录-2/unmodified.md".into(), make("同步目录-2/unmodified.md", "sha_u1", Some("ws_A")));
+
+        assert_eq!(
+            classify_missing_local_on_push(
+                Some(&local_base),
+                "同步目录2/note.md",
+                &remote_files["同步目录2/note.md"],
+                "ws_A"
+            ),
+            MissingLocalDisposition::PreserveRemoteModified
+        );
+        assert_eq!(
+            classify_missing_local_on_push(
+                Some(&local_base),
+                "同步目录2/new_from_b.md",
+                &remote_files["同步目录2/new_from_b.md"],
+                "ws_A"
+            ),
+            MissingLocalDisposition::KeepRemoteNew
+        );
+        assert_eq!(
+            classify_missing_local_on_push(
+                Some(&local_base),
+                "同步目录2/unmodified.md",
+                &remote_files["同步目录2/unmodified.md"],
+                "ws_A"
+            ),
+            MissingLocalDisposition::SafeDelete
+        );
+        // Same workspace client_id does not false-positive
+        assert_eq!(
+            classify_missing_local_on_push(
+                Some(&local_base),
+                "同步目录2/own_edit.md",
+                &remote_files["同步目录2/own_edit.md"],
+                "ws_A"
+            ),
+            MissingLocalDisposition::SafeDelete
+        );
+
+        let mut conflict_blocked = Vec::new();
+        merge_missing_remote_entries_for_push(
+            &remote_files,
+            &mut new_files_map,
+            Some(&local_base),
+            "ws_A",
+            &mut conflict_blocked,
+            "cloud_api",
+        );
+
+        // PC B's modified note AND newly created note are BOTH preserved in cloud manifest!
+        assert_eq!(
+            new_files_map.get("同步目录2/note.md").map(|e| e.sha256.as_str()),
+            Some("sha_v2_from_b")
+        );
+        assert!(new_files_map.contains_key("同步目录2/new_from_b.md"));
+        // Unmodified file from renamed folder is cleanly removed from old path
+        assert!(!new_files_map.contains_key("同步目录2/unmodified.md"));
+        // Only the modified-vs-deleted file triggers conflict warning
+        assert_eq!(conflict_blocked, vec!["同步目录2/note.md".to_string()]);
+
+        // Directory merge keeps `同步目录2` alive because preserved files still reside in it
+        let (merged_dirs, deleted_dirs) = merge_synced_dirs_for_push(
+            &["同步目录-2".into()],
+            &new_files_map,
+            &["同步目录2".into()],
+            &BTreeMap::new(),
+            true,
+            Some(&local_base),
+        );
+        assert!(merged_dirs.contains(&"同步目录2".to_string()));
+        assert!(merged_dirs.contains(&"同步目录-2".to_string()));
+        assert!(deleted_dirs.is_empty());
+    }
+
+    #[test]
+    fn issue_769_journal_conflict_matches_renamed_folder_prefix() {
+        let local_journal = "1700000100: pc-a\n[ADD]同步目录2/note.md\n";
+        let remote_journal = concat!(
+            "1700000100: pc-a\n[ADD]同步目录2/note.md\n",
+            "1700000200: pc-b\n[MOD]同步目录2/note.md\n",
+        );
+        let conflict = check_journal_conflict_inner(
+            local_journal,
+            remote_journal,
+            "pc-a",
+            &["同步目录2".into()],
+        );
+        assert!(conflict.has_conflict);
+        assert_eq!(conflict.conflicting_files, vec!["同步目录2/note.md".to_string()]);
+
+        // Non-overlapping sibling directory does not false-trigger
+        let unrelated = check_journal_conflict_inner(
+            local_journal,
+            remote_journal,
+            "pc-a",
+            &["同步目录20".into()],
+        );
+        assert!(!unrelated.has_conflict);
+    }
+
+    #[test]
+    fn issue_775_absent_from_remote_prevents_resurrection_and_flags_delete_modify_conflict() {
+        // Brand-new file never in local_base -> UploadNew
+        assert_eq!(
+            classify_absent_from_remote_on_push(true, "brand_new.md", "sha_new", None),
+            AbsentFromRemoteDisposition::UploadNew
+        );
+        // Remote manifest doesn't exist yet (fresh cloud folder) -> UploadNew even if base_sha existed
+        assert_eq!(
+            classify_absent_from_remote_on_push(false, "note.md", "sha_v1", Some("sha_v1")),
+            AbsentFromRemoteDisposition::UploadNew
+        );
+        // PC A deleted/moved note.md; PC B did NOT edit note.md -> SkipRemotelyRemoved (no resurrection!)
+        assert_eq!(
+            classify_absent_from_remote_on_push(true, "dirA/note.md", "sha_v1", Some("sha_v1")),
+            AbsentFromRemoteDisposition::SkipRemotelyRemoved
+        );
+        // PC A deleted/moved note.md; PC B DID edit note.md -> ConflictRemotelyRemoved (block & prompt!)
+        assert_eq!(
+            classify_absent_from_remote_on_push(true, "dirA/note.md", "sha_v2_local", Some("sha_v1")),
+            AbsentFromRemoteDisposition::ConflictRemotelyRemoved
+        );
+        // Tree metadata files never trigger delete/modify conflict
+        assert_eq!(
+            classify_absent_from_remote_on_push(true, ".solomd/order.json", "sha_v2", Some("sha_v1")),
+            AbsentFromRemoteDisposition::UploadNew
+        );
+    }
+
+    #[test]
+    fn issue_776_tree_order_json_merges_concurrent_new_files_without_conflict_and_prunes_deleted() {
+        let local_order = r#"{
+            "": ["01 笔记", "note_b.md", "deleted_on_a.md"],
+            "01 笔记": ["b1.md", "shared.md"]
+        }"#
+        .as_bytes();
+        let remote_order = r#"{
+            "": ["01 笔记", "note_a.md"],
+            "01 笔记": ["shared.md", "a1.md"]
+        }"#
+        .as_bytes();
+        let live = collect_live_children_by_dir(
+            vec![
+                "note_a.md".into(),
+                "note_b.md".into(),
+                "01 笔记/shared.md".into(),
+                "01 笔记/a1.md".into(),
+                "01 笔记/b1.md".into(),
+            ],
+            vec!["01 笔记".into()],
+        );
+        let merged_bytes = merge_tree_order_json(local_order, remote_order, Some(&live)).unwrap();
+        let merged: BTreeMap<String, Vec<String>> = serde_json::from_slice(&merged_bytes).unwrap();
+
+        // Root preserves remote order, appends PC B's new `note_b.md`, and prunes deleted `deleted_on_a.md`
+        assert_eq!(
+            merged.get("").unwrap(),
+            &vec!["01 笔记".to_string(), "note_a.md".to_string(), "note_b.md".to_string()]
+        );
+        // Subfolder merges both `a1.md` and `b1.md` cleanly with no duplicate `shared.md`
+        assert_eq!(
+            merged.get("01 笔记").unwrap(),
+            &vec!["shared.md".to_string(), "a1.md".to_string(), "b1.md".to_string()]
+        );
+    }
+
+    #[test]
+    fn issue_777_push_reports_remote_updates_available_for_auto_pull() {
+        let make = |rel: &str, sha: &str, client: Option<&str>| SyncFileManifestEntry {
+            local_rel: rel.to_string(),
+            remote_rel: rel.to_string(),
+            sha256: sha.to_string(),
+            size: 64,
+            updated_at: 2000,
+            encrypted: false,
+            client_id: client.map(|s| s.to_string()),
+            rev: 0,
+            prev_sha256: None,
+        };
+
+        let mut remote_files = BTreeMap::new();
+        remote_files.insert("from_pc_b_1.md".into(), make("from_pc_b_1.md", "sha_b1", Some("ws_B")));
+        remote_files.insert("from_pc_b_2.md".into(), make("from_pc_b_2.md", "sha_b2", Some("ws_B")));
+
+        let mut new_files_map = BTreeMap::new();
+        new_files_map.insert("local_edit.md".into(), make("local_edit.md", "sha_a1", Some("ws_A")));
+
+        let mut conflict_blocked = Vec::new();
+        let remote_new = merge_missing_remote_entries_for_push(
+            &remote_files,
+            &mut new_files_map,
+            None,
+            "ws_A",
+            &mut conflict_blocked,
+            "cloud_api",
+        );
+        assert_eq!(remote_new, 2);
+        assert!(conflict_blocked.is_empty());
+        assert!(new_files_map.contains_key("from_pc_b_1.md"));
+        assert!(new_files_map.contains_key("from_pc_b_2.md"));
+    }
+
+    #[test]
+    fn issue_782_repair_upload_restores_cloud_deleted_files_and_blocks_on_remote_updates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("MyNotes");
+        let vault = tmp.path().join("CloudDrive");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::write(ws.join("keep.md"), "# Keep").unwrap();
+        std::fs::write(ws.join("deleted_on_cloud.md"), "# Important Note").unwrap();
+
+        // 1. Initial sync to cloud vault
+        let res1 = cloud_vault_push_full_options_inner(&ws, &vault, "", false, true, false, 5, false)
+            .expect("initial push");
+        assert_eq!(res1.uploaded, 2);
+        let cloud_deleted = vault.join("MyNotes").join("deleted_on_cloud.md");
+        assert!(cloud_deleted.is_file());
+
+        // 2. Simulate user manually deleting a file directly on the cloud drive (manifest still lists it)
+        std::fs::remove_file(&cloud_deleted).unwrap();
+        assert!(!cloud_deleted.exists());
+
+        // 3. Repair Upload checks manifest (no remote updates) and restores missing file!
+        let res2 = cloud_vault_push_full_options_inner(&ws, &vault, "", false, true, false, 5, true)
+            .expect("repair push");
+        assert!(res2.message.contains("修复性上传完成"));
+        assert!(cloud_deleted.is_file(), "missing cloud file must be restored");
+        assert_eq!(
+            std::fs::read_to_string(&cloud_deleted).unwrap(),
+            "# Important Note"
+        );
+
+        // 4. Simulate another device updating `keep.md` in remote manifest -> repair upload MUST abort!
+        let manifest_path = vault.join("MyNotes").join(SYNC_MANIFEST_REL);
+        let mut remote_m: SyncFolderManifest =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        if let Some(entry) = remote_m.files.get_mut("keep.md") {
+            entry.sha256 = "other_device_newer_sha".into();
+            entry.client_id = Some("other-device-B".into());
+        }
+        std::fs::write(&manifest_path, serde_json::to_string_pretty(&remote_m).unwrap()).unwrap();
+
+        let err = cloud_vault_push_full_options_inner(&ws, &vault, "", false, true, false, 5, true)
+            .expect_err("repair upload must abort when remote has newer updates");
+        assert!(err.contains("修复性上传已终止"));
+        assert!(err.contains("keep.md"));
+    }
+
+    #[test]
+    fn issue_786_file_rename_conflict_detection_and_zero_dual_live_reconciliation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_b = tmp.path().join("PC_B");
+        std::fs::create_dir_all(&ws_b).unwrap();
+
+        let base_bytes = b"# Original v1";
+        let base_sha = sha256_hex(base_bytes);
+        let make = |rel: &str, sha: &str, client: &str| SyncFileManifestEntry {
+            local_rel: rel.to_string(),
+            remote_rel: rel.to_string(),
+            sha256: sha.to_string(),
+            size: 64,
+            updated_at: 2000,
+            encrypted: false,
+            client_id: Some(client.to_string()),
+            rev: 0,
+            prev_sha256: None,
+        };
+
+        // Scenario 1: PC A renamed `文件12.md -> 文件11.md`, PC B edited `文件12.md`
+        let mut base_files = BTreeMap::new();
+        base_files.insert("文件12.md".into(), make("文件12.md", &base_sha, "ws_A"));
+        let local_base = SyncFolderManifest {
+            version: 1,
+            workspace_name: "Vault".into(),
+            updated_at: 1000,
+            encrypted: false,
+            vault_crypto: None,
+            files: base_files,
+            dirs: Vec::new(),
+            renames: BTreeMap::new(),
+            tombstones: BTreeMap::new(),
+            dir_tombstones: BTreeMap::new(),
+            writer_client_id: None,
+        };
+
+        let mut remote_files = BTreeMap::new();
+        remote_files.insert("文件11.md".into(), make("文件11.md", &base_sha, "ws_A"));
+        let mut renames = BTreeMap::new();
+        renames.insert("文件12.md".into(), "文件11.md".into());
+        let remote_manifest = SyncFolderManifest {
+            files: remote_files,
+            renames,
+            ..local_base.clone()
+        };
+
+        // Push conflict message must report file_rename with old & new names
+        let infos = analyze_push_rename_conflicts(
+            &["文件12.md".into()],
+            &remote_manifest,
+            Some(&local_base),
+            &BTreeMap::new(),
+        );
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].kind, "file_rename");
+        assert_eq!(infos[0].old_path, "文件12.md");
+        assert_eq!(infos[0].new_path, "文件11.md");
+        let err_msg = format_push_conflict_error_detailed(&["文件12.md".into()], &infos, 0);
+        assert!(err_msg.contains("冲突类型：文件名修改"));
+        assert!(err_msg.contains("文件12.md"));
+        assert!(err_msg.contains("文件11.md"));
+
+        // Pull reconciliation: `文件11.md` downloaded, PC B has modified `文件12.md` ->
+        // conflict copy created for `文件11.md`, old `文件12.md` removed (ZERO dual-live!)
+        std::fs::write(ws_b.join("文件11.md"), base_bytes).unwrap();
+        std::fs::write(ws_b.join("文件12.md"), b"# PC B local edits").unwrap();
+        let (removed, rename_conflicts) = reconcile_remotely_deleted_local_files(
+            &ws_b,
+            &remote_manifest,
+            Some(&local_base),
+            5,
+            "cloud_api",
+        );
+        assert_eq!(removed, 1);
+        assert_eq!(rename_conflicts, 1);
+        assert!(!ws_b.join("文件12.md").exists(), "old renamed file must NOT stay as dual-live");
+        assert!(ws_b.join("文件11.md").is_file());
+        let has_conflict_copy = std::fs::read_dir(&ws_b)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains("文件11 (冲突副本"));
+        assert!(has_conflict_copy, "PC B edits must be preserved as a conflict copy of 文件11.md");
+        // Conflict copies are local reconciliation artifacts and must NEVER be synced to cloud drives
+        assert!(
+            !should_sync_file(Path::new("文件11 (冲突副本 原-文件12.md 20261204_abcdef).md")),
+            "conflict copies must never be uploaded to cloud"
+        );
+
+        // Scenario 2: PC B updated `文件11.md` -> PC A pre-rename check MUST block renaming `文件11.md`
+        let mut base_s2 = local_base.clone();
+        base_s2.files.clear();
+        base_s2.files.insert("文件11.md".into(), make("文件11.md", &base_sha, "ws_A"));
+        let mut remote_s2 = base_s2.clone();
+        remote_s2.files.insert("文件11.md".into(), make("文件11.md", "sha_from_b_v2", "ws_B"));
+        let freshness = check_remote_updates_under_path(&remote_s2, &base_s2, "文件11.md", false, "ws_A");
+        assert!(freshness.has_remote_updates);
+        assert!(freshness.message.contains("无法直接改名"));
+
+        // Offline rename fallback: PC A renamed `文件11.md -> 文件13.md` offline -> push blocks uploading `文件13.md`
+        let mut new_shas = HashMap::new();
+        new_shas.insert("文件13.md".into(), base_sha.clone());
+        let blocked_new = find_local_renamed_paths_for_protected_remote(
+            &["文件11.md".into()],
+            Some(&base_s2),
+            &new_shas,
+        );
+        assert_eq!(blocked_new.get("文件13.md").map(|s| s.as_str()), Some("文件11.md"));
+    }
+
+    #[test]
+    fn issue_787_folder_rename_conflict_detection_and_zero_dual_live_reconciliation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_b = tmp.path().join("PC_B");
+        std::fs::create_dir_all(ws_b.join("目录2")).unwrap();
+        std::fs::create_dir_all(ws_b.join("目录-2")).unwrap();
+
+        let base_bytes = b"# File 1 in Dir 2";
+        let base_sha = sha256_hex(base_bytes);
+        let make = |rel: &str, sha: &str, client: &str| SyncFileManifestEntry {
+            local_rel: rel.to_string(),
+            remote_rel: rel.to_string(),
+            sha256: sha.to_string(),
+            size: 64,
+            updated_at: 2000,
+            encrypted: false,
+            client_id: Some(client.to_string()),
+            rev: 0,
+            prev_sha256: None,
+        };
+
+        // Scenario 1: PC A renamed `目录2 -> 目录-2`, PC B edited `目录2/文件1.md`
+        let mut base_files = BTreeMap::new();
+        base_files.insert("目录2/文件1.md".into(), make("目录2/文件1.md", &base_sha, "ws_A"));
+        let local_base = SyncFolderManifest {
+            version: 1,
+            workspace_name: "Vault".into(),
+            updated_at: 1000,
+            encrypted: false,
+            vault_crypto: None,
+            files: base_files,
+            dirs: vec!["目录2".into()],
+            renames: BTreeMap::new(),
+            tombstones: BTreeMap::new(),
+            dir_tombstones: BTreeMap::new(),
+            writer_client_id: None,
+        };
+
+        let mut remote_files = BTreeMap::new();
+        remote_files.insert("目录-2/文件1.md".into(), make("目录-2/文件1.md", &base_sha, "ws_A"));
+        let remote_manifest = SyncFolderManifest {
+            files: remote_files,
+            dirs: vec!["目录-2".into()],
+            ..local_base.clone()
+        };
+
+        let infos = analyze_push_rename_conflicts(
+            &["目录2/文件1.md".into()],
+            &remote_manifest,
+            Some(&local_base),
+            &BTreeMap::new(),
+        );
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].kind, "dir_rename");
+        assert_eq!(infos[0].old_path, "目录2");
+        assert_eq!(infos[0].new_path, "目录-2");
+        let err_msg = format_push_conflict_error_detailed(&["目录2/文件1.md".into()], &infos, 0);
+        assert!(err_msg.contains("冲突类型：目录更名"));
+        assert!(err_msg.contains("目录2"));
+        assert!(err_msg.contains("目录-2"));
+
+        // Pull reconciliation moves PC B's edits into `目录-2/文件1 (冲突副本 ...).md` and prunes empty `目录2/`
+        std::fs::write(ws_b.join("目录-2/文件1.md"), base_bytes).unwrap();
+        std::fs::write(ws_b.join("目录2/文件1.md"), b"# PC B edited inside old dir").unwrap();
+        let (removed, rename_conflicts) = reconcile_remotely_deleted_local_files(
+            &ws_b,
+            &remote_manifest,
+            Some(&local_base),
+            5,
+            "cloud_api",
+        );
+        assert_eq!(removed, 1);
+        assert_eq!(rename_conflicts, 1);
+        assert!(!ws_b.join("目录2").exists(), "old empty directory 目录2 must be pruned to avoid dual-live folders");
+        assert!(ws_b.join("目录-2/文件1.md").is_file());
+        let has_conflict_copy = std::fs::read_dir(ws_b.join("目录-2"))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains("文件1 (冲突副本"));
+        assert!(has_conflict_copy);
+
+        // Scenario 2: PC B updated `目录2/文件1.md` -> PC A pre-rename check on folder `目录2` MUST block!
+        let mut remote_s2 = local_base.clone();
+        remote_s2
+            .files
+            .insert("目录2/文件1.md".into(), make("目录2/文件1.md", "sha_b_edited", "ws_B"));
+        let freshness = check_remote_updates_under_path(&remote_s2, &local_base, "目录2", true, "ws_A");
+        assert!(freshness.has_remote_updates);
+        assert!(freshness.message.contains("目录「目录2」"));
+        assert!(freshness.message.contains("无法直接改名"));
+
+        // Offline folder rename fallback: blocks uploading `目录-2/文件1.md`
+        let mut new_shas = HashMap::new();
+        new_shas.insert("目录-2/文件1.md".into(), base_sha);
+        let blocked_new = find_local_renamed_paths_for_protected_remote(
+            &["目录2/文件1.md".into()],
+            Some(&local_base),
+            &new_shas,
+        );
+        assert_eq!(
+            blocked_new.get("目录-2/文件1.md").map(|s| s.as_str()),
+            Some("目录2/文件1.md")
+        );
+    }
+
+    #[test]
+    fn issue_757_sharded_manifests_merge_concurrent_devices_and_prune_stale_shards() {
+        let make = |rel: &str, sha: &str, ts: i64, cid: &str| SyncFileManifestEntry {
+            local_rel: rel.into(),
+            remote_rel: rel.into(),
+            sha256: sha.into(),
+            size: 100,
+            updated_at: ts,
+            encrypted: false,
+            client_id: Some(cid.into()),
+            rev: 0,
+            prev_sha256: None,
+        };
+
+        // PC A edits Chapter1 and explicitly deletes Obsolete.md (tombstone)
+        let mut shard_a = SyncFolderManifest {
+            version: 1,
+            workspace_name: "TeamBook".into(),
+            updated_at: 2000,
+            writer_client_id: Some("ws_device_a".into()),
+            ..Default::default()
+        };
+        shard_a.files.insert("chapter1.md".into(), make("chapter1.md", "sha_ch1_a", 2000, "ws_device_a"));
+        shard_a.tombstones.insert(
+            "obsolete.md".into(),
+            ManifestTombstone {
+                deleted_at: 2000,
+                deleted_sha256: "sha_old".into(),
+                deleted_rev: 0,
+                client_id: Some("ws_device_a".into()),
+            },
+        );
+
+        // PC B concurrently edits Chapter2 while its stale shard still has Obsolete.md (sha_old, ts 1000)
+        let mut shard_b = SyncFolderManifest {
+            version: 1,
+            workspace_name: "TeamBook".into(),
+            updated_at: 2001,
+            writer_client_id: Some("ws_device_b".into()),
+            ..Default::default()
+        };
+        shard_b.files.insert("chapter2.md".into(), make("chapter2.md", "sha_ch2_b", 2001, "ws_device_b"));
+        shard_b.files.insert("obsolete.md".into(), make("obsolete.md", "sha_old", 1000, "ws_device_b"));
+
+        let merged = merge_sharded_manifests(&[shard_a, shard_b]);
+        assert_eq!(merged.files.get("chapter1.md").map(|e| e.sha256.as_str()), Some("sha_ch1_a"));
+        assert_eq!(merged.files.get("chapter2.md").map(|e| e.sha256.as_str()), Some("sha_ch2_b"));
+        assert!(!merged.files.contains_key("obsolete.md"), "tombstone must prevent stale shard resurrection");
+
+        // Stale shard garbage collection (> 5 shards & > 30 days old): never deletes newest or own shard
+        let now = 100_000_000i64;
+        let old_ts = now - 40 * 86_400;
+        let shards = vec![
+            ("manifest_ws_own.json".into(), old_ts),
+            ("manifest_ws_old1.json".into(), old_ts - 10),
+            ("manifest_ws_old2.json".into(), old_ts - 20),
+            ("manifest_ws_recent1.json".into(), now - 100),
+            ("manifest_ws_recent2.json".into(), now - 50),
+            ("manifest_ws_newest.json".into(), now - 10),
+        ];
+        let stale = select_stale_shard_manifests(&shards, "manifest_ws_own.json", now, 5, 30 * 86_400);
+        assert_eq!(stale, vec!["manifest_ws_old1.json", "manifest_ws_old2.json"]);
+
+        // Even if ALL 6 shards are > 30 days old, the newest shard MUST still be preserved!
+        let all_old = vec![
+            ("manifest_a.json".into(), old_ts - 5),
+            ("manifest_b.json".into(), old_ts - 4),
+            ("manifest_c.json".into(), old_ts - 3),
+            ("manifest_d.json".into(), old_ts - 2),
+            ("manifest_e.json".into(), old_ts - 1),
+            ("manifest_f.json".into(), old_ts),
+        ];
+        let stale_all = select_stale_shard_manifests(&all_old, "manifest_other.json", now, 5, 30 * 86_400);
+        assert!(!stale_all.contains(&"manifest_f.json".to_string()), "must never delete the newest shard");
+        assert_eq!(stale_all.len(), 5);
+    }
+
+    #[test]
+    fn issue_757_v55_clock_skew_rev_fast_forward_forks_dir_tombstones_and_v54_compat() {
+        let make_rev = |rel: &str, sha: &str, ts: i64, cid: &str, rev: u64, prev: Option<&str>| {
+            SyncFileManifestEntry {
+                local_rel: rel.into(),
+                remote_rel: rel.into(),
+                sha256: sha.into(),
+                size: 120,
+                updated_at: ts,
+                encrypted: false,
+                client_id: Some(cid.into()),
+                rev,
+                prev_sha256: prev.map(|s| s.to_string()),
+            }
+        };
+
+        // 1) Clock skew immunity: PC A is 3 hours BEHIND PC B (ts 1000 vs 11800),
+        //    but PC A's edit has rev=2 extending PC B's rev=1 (prev_sha256 == sha_v1).
+        //    PC A MUST win and MUST NOT be flagged as a concurrent fork.
+        let mut shard_b = SyncFolderManifest {
+            version: 2,
+            workspace_name: "Book".into(),
+            updated_at: 11800,
+            writer_client_id: Some("ws_b".into()),
+            dirs: vec!["chapters".into(), "drafts/old".into()],
+            ..Default::default()
+        };
+        shard_b
+            .files
+            .insert("ch1.md".into(), make_rev("ch1.md", "sha_v1", 11800, "ws_b", 1, None));
+        shard_b.files.insert(
+            "shared.md".into(),
+            make_rev("shared.md", "sha_shared_b", 11800, "ws_b", 2, Some("sha_base")),
+        );
+
+        let mut shard_a = SyncFolderManifest {
+            version: 2,
+            workspace_name: "Book".into(),
+            updated_at: 1000, // 3 hours behind PC B!
+            writer_client_id: Some("ws_a".into()),
+            dirs: vec!["chapters".into()],
+            ..Default::default()
+        };
+        shard_a.files.insert(
+            "ch1.md".into(),
+            make_rev("ch1.md", "sha_v2_from_slow_clock", 1000, "ws_a", 2, Some("sha_v1")),
+        );
+        // 2) True concurrent fork on `shared.md`: both PC A and PC B produced rev=2 from sha_base
+        shard_a.files.insert(
+            "shared.md".into(),
+            make_rev("shared.md", "sha_shared_a", 1000, "ws_a", 2, Some("sha_base")),
+        );
+        // 3) Directory tombstone: PC A deleted `drafts/old` at ts 12000 (> PC B's shard ts 11800)
+        shard_a.dir_tombstones.insert("drafts/old".into(), 12000);
+
+        let report = merge_sharded_manifests_detailed(&[shard_b, shard_a]);
+        assert_eq!(
+            report.manifest.files.get("ch1.md").map(|e| e.sha256.as_str()),
+            Some("sha_v2_from_slow_clock"),
+            "higher logical rev must win even when writer clock is 3 hours behind"
+        );
+        assert_eq!(report.manifest.files.get("ch1.md").map(|e| e.rev), Some(2));
+        assert!(
+            !report.concurrent_forks.contains_key("ch1.md"),
+            "fast-forward rev=2 on top of rev=1 must not be flagged as concurrent fork"
+        );
+        assert!(
+            report.concurrent_forks.contains_key("shared.md"),
+            "same-rev divergent edits from two devices must be recorded in concurrent_forks"
+        );
+        assert_eq!(report.concurrent_forks.get("shared.md").map(|v| v.len()), Some(2));
+        assert!(
+            !report.manifest.dirs.contains(&"drafts/old".to_string()),
+            "dir_tombstones must prevent older shard from resurrecting deleted folder"
+        );
+        assert!(report.manifest.dirs.contains(&"chapters".to_string()));
+
+        // 4) Backward compatibility: legacy v5.4 manifest JSON (no rev/prev_sha256/tombstones/dir_tombstones)
+        let legacy_json = r#"{
+            "version": 1,
+            "workspace_name": "Legacy",
+            "updated_at": 5000,
+            "encrypted": false,
+            "files": {
+                "legacy.md": {
+                    "local_rel": "legacy.md",
+                    "remote_rel": "legacy.md",
+                    "sha256": "sha_legacy",
+                    "size": 42,
+                    "updated_at": 5000,
+                    "encrypted": false,
+                    "client_id": "ws_old"
+                }
+            },
+            "dirs": ["notes"]
+        }"#;
+        let legacy: SyncFolderManifest = serde_json::from_str(legacy_json).expect("v5.4 manifest must deserialize");
+        assert_eq!(legacy.files["legacy.md"].rev, 0);
+        assert_eq!(legacy.files["legacy.md"].prev_sha256, None);
+        assert!(legacy.tombstones.is_empty());
+        assert!(legacy.dir_tombstones.is_empty());
+
+        // 5) R2 S3 ListObjectsV2 XML key parser
+        let s3_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <ListBucketResult>
+            <Contents><Key>SoloMD/Book/.solomd-sync/manifest.json</Key></Contents>
+            <Contents><Key>SoloMD/Book/.solomd-sync/manifest_ws_a.json</Key></Contents>
+            <Contents><Key>SoloMD/Book/.solomd-sync/manifest_ws_b.json</Key></Contents>
+        </ListBucketResult>"#;
+        let parsed_keys = parse_s3_list_keys(s3_xml);
+        assert_eq!(
+            parsed_keys,
+            vec![
+                "SoloMD/Book/.solomd-sync/manifest.json",
+                "SoloMD/Book/.solomd-sync/manifest_ws_a.json",
+                "SoloMD/Book/.solomd-sync/manifest_ws_b.json",
+            ]
+        );
+    }
+
+    #[test]
+    fn issue_757_v55_cloud_vault_end_to_end_concurrent_two_device_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault_dir = tmp.path().join("SharedCloudVault");
+        let pc_a = tmp.path().join("PC_A");
+        let pc_b = tmp.path().join("PC_B");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        std::fs::create_dir_all(&pc_a).unwrap();
+        std::fs::create_dir_all(&pc_b).unwrap();
+
+        // Seed initial workspace on PC A and push to shared vault
+        std::fs::write(pc_a.join("shared.md"), "# Shared Base\n").unwrap();
+        std::fs::write(pc_a.join("ch1.md"), "# Chapter 1 v1\n").unwrap();
+        std::fs::write(pc_a.join("ch2.md"), "# Chapter 2 v1\n").unwrap();
+
+        cloud_vault_push_full_options_inner(&pc_a, &vault_dir, "", false, false, false, 5, false).unwrap();
+
+        let cid_a = get_or_create_workspace_client_id(&pc_a);
+        assert!(vault_dir.join(SYNC_MANIFEST_REL).is_file(), "compat manifest.json must exist");
+        assert!(
+            vault_dir.join(shard_manifest_rel(&cid_a)).is_file(),
+            "PC A isolated shard manifest must exist"
+        );
+        let initial_merged = read_merged_local_vault_manifest(&vault_dir).unwrap();
+        assert_eq!(initial_merged.version, 2);
+        assert_eq!(initial_merged.files["ch1.md"].rev, 1);
+
+        // PC B pulls initial workspace
+        cloud_vault_pull_options_inner(&pc_b, &vault_dir, "", false, false, false, 5).unwrap();
+        assert_eq!(std::fs::read_to_string(pc_b.join("ch1.md")).unwrap(), "# Chapter 1 v1\n");
+        assert_eq!(std::fs::read_to_string(pc_b.join("ch2.md")).unwrap(), "# Chapter 2 v1\n");
+
+        // Concurrent edits without pulling first:
+        // PC A edits ch1.md, PC B edits ch2.md
+        std::fs::write(pc_a.join("ch1.md"), "# Chapter 1 edited by PC A\n").unwrap();
+        std::fs::write(pc_b.join("ch2.md"), "# Chapter 2 edited by PC B\n").unwrap();
+
+        // Simulate PC A push, then simulate a cloud-drive overwrite race where manifest.json
+        // briefly reverts to pre-A state right before PC B pushes (only PC A's shard survives!)
+        let pre_race_manifest = std::fs::read(vault_dir.join(SYNC_MANIFEST_REL)).unwrap();
+        cloud_vault_push_full_options_inner(&pc_a, &vault_dir, "", false, false, false, 5, false).unwrap();
+        // Overwrite shared manifest.json with stale copy to simulate cloud-drive last-writer-wins clobber!
+        std::fs::write(vault_dir.join(SYNC_MANIFEST_REL), pre_race_manifest).unwrap();
+
+        // PC B pushes: because read_merged_local_vault_manifest reads PC A's shard too,
+        // PC A's ch1.md edit is NOT lost!
+        cloud_vault_push_full_options_inner(&pc_b, &vault_dir, "", false, false, false, 5, false).unwrap();
+
+        let cid_b = get_or_create_workspace_client_id(&pc_b);
+        assert!(vault_dir.join(shard_manifest_rel(&cid_b)).is_file(), "PC B shard must exist");
+
+        let merged = read_merged_local_vault_manifest(&vault_dir).unwrap();
+        assert_eq!(
+            merged.files["ch1.md"].sha256,
+            sha256_hex(b"# Chapter 1 edited by PC A\n"),
+            "PC A's edit to ch1.md must survive manifest.json race via its isolated shard"
+        );
+        assert_eq!(
+            merged.files["ch2.md"].sha256,
+            sha256_hex(b"# Chapter 2 edited by PC B\n"),
+            "PC B's edit to ch2.md must be present"
+        );
+        assert_eq!(merged.files["ch1.md"].rev, 2);
+        assert_eq!(merged.files["ch2.md"].rev, 2);
+
+        // Both PCs pull and converge cleanly with zero conflicts and zero data loss
+        cloud_vault_pull_options_inner(&pc_a, &vault_dir, "", false, false, false, 5).unwrap();
+        cloud_vault_pull_options_inner(&pc_b, &vault_dir, "", false, false, false, 5).unwrap();
+
+        assert_eq!(std::fs::read_to_string(pc_a.join("ch1.md")).unwrap(), "# Chapter 1 edited by PC A\n");
+        assert_eq!(std::fs::read_to_string(pc_a.join("ch2.md")).unwrap(), "# Chapter 2 edited by PC B\n");
+        assert_eq!(std::fs::read_to_string(pc_b.join("ch1.md")).unwrap(), "# Chapter 1 edited by PC A\n");
+        assert_eq!(std::fs::read_to_string(pc_b.join("ch2.md")).unwrap(), "# Chapter 2 edited by PC B\n");
+
+        // Verify observability command returns v2 protocol info and tracked file count
+        let info = sync_get_workspace_shard_info(pc_a.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(info.protocol_version, 2);
+        assert!(info.has_local_base);
+        assert!(info.local_base_files >= 3);
+        assert_eq!(info.shard_filename, shard_manifest_filename(&cid_a));
+    }
+
+    #[test]
+    fn issue_797_same_name_create_conflict_formats_explicit_reason() {
+        let mut remote = SyncFolderManifest::default();
+        remote.files.insert(
+            "文件5.md".into(),
+            SyncFileManifestEntry {
+                local_rel: "文件5.md".into(),
+                remote_rel: "文件5.md".into(),
+                sha256: sha256_hex(b"created on PC A"),
+                size: 15,
+                updated_at: 2000,
+                encrypted: false,
+                client_id: Some("ws_pc_a".into()),
+                rev: 1,
+                prev_sha256: None,
+            },
+        );
+        let local_base = SyncFolderManifest::default(); // does not contain 文件5.md
+        let infos = analyze_push_rename_conflicts(
+            &["文件5.md".into()],
+            &remote,
+            Some(&local_base),
+            &BTreeMap::new(),
+        );
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].kind, "same_name_create");
+        let msg = format_push_conflict_error_detailed(&["文件5.md".into()], &infos, 0);
+        assert!(msg.contains("检测到多端并发修改"), "must trigger blocking conflict confirm dialog");
+        assert!(msg.contains("同名文件冲突"));
+        assert!(msg.contains("文件5.md"));
+    }
+
+    #[test]
+    fn issue_807_deleting_files_while_push_is_in_flight_never_resurrects_on_next_push() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pc_a = tmp.path().join("pc_a");
+        let pc_b = tmp.path().join("pc_b");
+        let vault_dir = tmp.path().join("vault");
+        std::fs::create_dir_all(pc_a.join("notes")).unwrap();
+        std::fs::create_dir_all(&pc_b).unwrap();
+        std::fs::create_dir_all(&vault_dir).unwrap();
+
+        // Seed 6 synced files + 1 synced empty folder on both PC A and PC B
+        for i in 1..=6 {
+            std::fs::write(pc_a.join(format!("notes/doc_{i}.md")), format!("# Doc {i}\n")).unwrap();
+        }
+        std::fs::create_dir_all(pc_a.join("empty_dir")).unwrap();
+        cloud_vault_push_full_options_inner(&pc_a, &vault_dir, "", false, false, false, 5, false).unwrap();
+        cloud_vault_pull_options_inner(&pc_b, &vault_dir, "", false, false, false, 5).unwrap();
+        for i in 1..=6 {
+            assert!(pc_b.join(format!("notes/doc_{i}.md")).is_file());
+        }
+
+        // Simulate Push #1 finishing AFTER the user already deleted doc_4, doc_5, doc_6 & empty_dir
+        // while Push #1 was uploading manifest (Push #1's remote_manifest still contains doc_4..doc_6).
+        let remote_after_push1 = read_merged_local_vault_manifest(&vault_dir).unwrap();
+        let prev_base = read_local_base_manifest(&pc_a).unwrap();
+        std::fs::remove_file(pc_a.join("notes/doc_4.md")).unwrap();
+        std::fs::remove_file(pc_a.join("notes/doc_5.md")).unwrap();
+        std::fs::remove_file(pc_a.join("notes/doc_6.md")).unwrap();
+        std::fs::remove_dir(pc_a.join("empty_dir")).unwrap();
+
+        write_local_base_manifest_after_push(
+            &pc_a,
+            &remote_after_push1,
+            Some(&prev_base),
+            &HashSet::new(),
+        );
+
+        let base_after_push1 = read_local_base_manifest(&pc_a).unwrap();
+        assert!(base_after_push1.files.contains_key("notes/doc_4.md"), "in-flight deleted doc_4 must stay in local_base");
+        assert!(base_after_push1.files.contains_key("notes/doc_5.md"), "in-flight deleted doc_5 must stay in local_base");
+        assert!(base_after_push1.files.contains_key("notes/doc_6.md"), "in-flight deleted doc_6 must stay in local_base");
+        assert!(base_after_push1.dirs.iter().any(|d| d == "empty_dir"), "in-flight deleted dir must stay in local_base");
+
+        // Now Push #2 runs on PC A: MUST classify doc_4..doc_6 as SafeDelete (NOT KeepRemoteNew!),
+        // delete them from cloud vault, and report remote_updates_available == 0 (no resurrection pull!)
+        let push2 = cloud_vault_push_full_options_inner(&pc_a, &vault_dir, "", false, false, false, 5, false).unwrap();
+        assert_eq!(push2.remote_updates_available, 0, "deleted files must never look like KeepRemoteNew");
+
+        // Post-push pull on PC A must NOT resurrect doc_4..doc_6
+        cloud_vault_pull_options_inner(&pc_a, &vault_dir, "", false, false, false, 5).unwrap();
+        assert!(pc_a.join("notes/doc_1.md").is_file());
+        assert!(!pc_a.join("notes/doc_4.md").exists(), "doc_4 must stay deleted on PC A");
+        assert!(!pc_a.join("notes/doc_5.md").exists(), "doc_5 must stay deleted on PC A");
+        assert!(!pc_a.join("notes/doc_6.md").exists(), "doc_6 must stay deleted on PC A");
+        assert!(!pc_a.join("empty_dir").exists(), "empty_dir must stay deleted on PC A");
+
+        // Pull on PC B cleanly removes doc_4..doc_6 & empty_dir so both devices converge identically
+        cloud_vault_pull_options_inner(&pc_b, &vault_dir, "", false, false, false, 5).unwrap();
+        assert!(pc_b.join("notes/doc_1.md").is_file());
+        assert!(!pc_b.join("notes/doc_4.md").exists(), "doc_4 must be deleted on PC B");
+        assert!(!pc_b.join("notes/doc_5.md").exists(), "doc_5 must be deleted on PC B");
+        assert!(!pc_b.join("notes/doc_6.md").exists(), "doc_6 must be deleted on PC B");
+        assert!(!pc_b.join("empty_dir").exists(), "empty_dir must be deleted on PC B");
+    }
+
+    #[test]
+    fn issue_808_rename_on_a_edit_on_b_blocked_push_then_manual_pull_creates_conflict_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pc_a = tmp.path().join("pc_a");
+        let pc_b = tmp.path().join("pc_b");
+        let vault_dir = tmp.path().join("vault");
+        std::fs::create_dir_all(&pc_a).unwrap();
+        std::fs::create_dir_all(&pc_b).unwrap();
+        std::fs::create_dir_all(&vault_dir).unwrap();
+
+        // 1. Both PC A and PC B are synced with `同步测试文件_2-2.md`
+        std::fs::write(pc_a.join("同步测试文件_2-2.md"), "# 初始正文\n").unwrap();
+        cloud_vault_push_full_options_inner(&pc_a, &vault_dir, "", false, false, false, 5, false).unwrap();
+        cloud_vault_pull_options_inner(&pc_b, &vault_dir, "", false, false, false, 5).unwrap();
+        assert!(pc_b.join("同步测试文件_2-2.md").is_file());
+
+        // 2. PC A renames `同步测试文件_2-2.md` -> `同步测试文件_2_2.md` and syncs to cloud
+        std::fs::rename(pc_a.join("同步测试文件_2-2.md"), pc_a.join("同步测试文件_2_2.md")).unwrap();
+        cloud_vault_push_full_options_inner(&pc_a, &vault_dir, "", false, false, false, 5, false).unwrap();
+
+        // 3. PC B modifies old `同步测试文件_2-2.md` and saves -> push detects conflict & does NOT upload old path
+        std::fs::write(pc_b.join("同步测试文件_2-2.md"), "# 初始正文\n电脑B离线编辑内容\n").unwrap();
+        let push_res = cloud_vault_push_full_options_inner(&pc_b, &vault_dir, "", false, false, false, 5, false).unwrap();
+        assert_eq!(push_res.uploaded, 0, "PC B push must NOT re-upload old renamed file");
+        assert!(
+            push_res.message.contains("多端并发修改"),
+            "PC B push must report concurrent modification, got: {}",
+            push_res.message
+        );
+
+        // Critical invariant (#808): PC B's local_base MUST still remember `同步测试文件_2-2.md`
+        // after the blocked push so "稍后处理" + manual Pull still reconciles the rename conflict!
+        let base_after_blocked_push = read_local_base_manifest(&pc_b).unwrap();
+        assert!(
+            base_after_blocked_push.files.contains_key("同步测试文件_2-2.md"),
+            "blocked push must NOT wipe locally-existing remotely-renamed file from local_base"
+        );
+
+        // 4. User chooses "稍后处理", then later runs manual Pull on PC B
+        let pull_res = cloud_vault_pull_options_inner(&pc_b, &vault_dir, "", false, false, false, 5).unwrap();
+        assert!(
+            pull_res.message.contains("冲突"),
+            "manual pull MUST report conflict so frontend opens SyncConflictModal, got: {}",
+            pull_res.message
+        );
+        assert!(pc_b.join("同步测试文件_2_2.md").is_file(), "renamed file must be downloaded");
+        assert!(
+            !pc_b.join("同步测试文件_2-2.md").exists(),
+            "old filename MUST be removed after converting to conflict copy (ZERO dual-live!)"
+        );
+
+        // 5. Verify conflict copy exists on disk with PC B's edits and is paired to `同步测试文件_2_2.md`
+        let conflict_files: Vec<PathBuf> = std::fs::read_dir(&pc_b)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains("同步测试文件_2_2") && n.contains("冲突副本"))
+            })
+            .collect();
+        assert_eq!(conflict_files.len(), 1, "expected exactly 1 conflict copy, got: {conflict_files:?}");
+        let conflict_content = std::fs::read_to_string(&conflict_files[0]).unwrap();
+        assert!(conflict_content.contains("电脑B离线编辑内容"));
+    }
+
+    #[test]
+    fn issue_810_conflict_resolve_invalidates_hash_cache_and_pushes_merged_copy_to_pc_b() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pc_a = tmp.path().join("pc_a");
+        let pc_b = tmp.path().join("pc_b");
+        let vault_dir = tmp.path().join("vault");
+        std::fs::create_dir_all(&pc_a).unwrap();
+        std::fs::create_dir_all(&pc_b).unwrap();
+        std::fs::create_dir_all(&vault_dir).unwrap();
+
+        // 1. Both devices start synced on `note.md`
+        std::fs::write(pc_a.join("note.md"), "line-1\nbase\n").unwrap();
+        cloud_vault_push_full_options_inner(&pc_a, &vault_dir, "", false, false, false, 5, false).unwrap();
+        cloud_vault_pull_options_inner(&pc_b, &vault_dir, "", false, false, false, 5).unwrap();
+
+        // 2. Concurrent edits: PC B edits & pushes; PC A edits locally and pulls -> conflict copy created on PC A
+        std::fs::write(pc_b.join("note.md"), "line-1\nedit-B\n").unwrap();
+        cloud_vault_push_full_options_inner(&pc_b, &vault_dir, "", false, false, false, 5, false).unwrap();
+
+        std::fs::write(pc_a.join("note.md"), "line-1\nedit-A\n").unwrap();
+        let pull_a = cloud_vault_pull_options_inner(&pc_a, &vault_dir, "", false, false, false, 5).unwrap();
+        assert!(pull_a.message.contains("冲突"), "expected conflict on PC A pull: {}", pull_a.message);
+
+        let conflicts = tauri::async_runtime::block_on(sync_list_conflicts(
+            pc_a.to_string_lossy().to_string(),
+        ))
+        .unwrap();
+        assert_eq!(conflicts.len(), 1);
+        let entry = &conflicts[0];
+
+        // Prime hash cache with current working copy entry to verify invalidation works
+        let mut cache = read_local_hash_cache(&pc_a);
+        let _ = compute_file_sha256_cached(&entry.base_rel, &pc_a.join(&entry.base_rel), &mut cache).unwrap();
+        write_local_hash_cache(&pc_a, &cache);
+        assert!(read_local_hash_cache(&pc_a).entries.contains_key(&entry.base_rel));
+
+        // 3. PC A resolves conflict via manual_merge
+        let merged = "line-1\nedit-B\nedit-A\n".to_string();
+        tauri::async_runtime::block_on(sync_resolve_conflict(
+            pc_a.to_string_lossy().to_string(),
+            entry.base_rel.clone(),
+            entry.conflict_rel.clone(),
+            "manual_merge".to_string(),
+            Some(merged.clone()),
+        ))
+        .unwrap();
+
+        // Hash cache entry for the resolved working copy must be invalidated
+        assert!(
+            !read_local_hash_cache(&pc_a).entries.contains_key(&entry.base_rel),
+            "sync_resolve_conflict must invalidate cached hash for resolved working copy"
+        );
+
+        // 4. Follow-up push on PC A uploads the repaired working copy cleanly
+        let push_a = cloud_vault_push_full_options_inner(&pc_a, &vault_dir, "", false, false, false, 5, false).unwrap();
+        assert!(
+            push_a.uploaded >= 1,
+            "PC A follow-up push after conflict resolution must upload repaired copy, got: {push_a:?}"
+        );
+
+        // 5. PC B pulls and receives the merged content without any new conflict
+        let pull_b = cloud_vault_pull_options_inner(&pc_b, &vault_dir, "", false, false, false, 5).unwrap();
+        assert!(pull_b.downloaded >= 1, "PC B must download repaired working copy, got: {pull_b:?}");
+        assert!(!pull_b.message.contains("冲突"), "PC B pull must be conflict-free: {}", pull_b.message);
+        assert_eq!(std::fs::read_to_string(pc_b.join("note.md")).unwrap(), merged);
+    }
+
+    #[test]
+    fn issue_817_cross_dir_move_with_same_sha_or_edit_triggers_conflict_and_zero_dual_live() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pc_a = tmp.path().join("pc_a");
+        let pc_b = tmp.path().join("pc_b");
+        let vault_dir = tmp.path().join("vault");
+        std::fs::create_dir_all(pc_a.join("02 同步目录-2")).unwrap();
+        std::fs::create_dir_all(pc_a.join("02 同步目录2")).unwrap();
+        std::fs::create_dir_all(&pc_b).unwrap();
+        std::fs::create_dir_all(&vault_dir).unwrap();
+
+        // Both 9.md and 10.md start with IDENTICAL template content (same SHA-256!)
+        std::fs::write(pc_a.join("02 同步目录-2/同步测试文件_2-9.md"), "# 模板\n").unwrap();
+        std::fs::write(pc_a.join("02 同步目录-2/同步测试文件_2-10.md"), "# 模板\n").unwrap();
+        cloud_vault_push_full_options_inner(&pc_a, &vault_dir, "", false, false, false, 5, false).unwrap();
+        cloud_vault_pull_options_inner(&pc_b, &vault_dir, "", false, false, false, 5).unwrap();
+
+        // PC A moves BOTH 9.md and 10.md to `02 同步目录2` and pushes
+        std::fs::rename(
+            pc_a.join("02 同步目录-2/同步测试文件_2-9.md"),
+            pc_a.join("02 同步目录2/同步测试文件_2-9.md"),
+        )
+        .unwrap();
+        std::fs::rename(
+            pc_a.join("02 同步目录-2/同步测试文件_2-10.md"),
+            pc_a.join("02 同步目录2/同步测试文件_2-10.md"),
+        )
+        .unwrap();
+        cloud_vault_push_full_options_inner(&pc_a, &vault_dir, "", false, false, false, 5, false).unwrap();
+
+        // Verify `record_push_renames` mapped 9->9 and 10->10 without colliding on the same target!
+        let m = read_merged_local_vault_manifest(&vault_dir).unwrap();
+        assert_eq!(
+            m.renames.get("02 同步目录-2/同步测试文件_2-9.md").map(String::as_str),
+            Some("02 同步目录2/同步测试文件_2-9.md")
+        );
+        assert_eq!(
+            m.renames.get("02 同步目录-2/同步测试文件_2-10.md").map(String::as_str),
+            Some("02 同步目录2/同步测试文件_2-10.md")
+        );
+
+        // PC B modifies old `02 同步目录-2/同步测试文件_2-9.md` and saves -> push blocks -> pull reconciles!
+        std::fs::write(
+            pc_b.join("02 同步目录-2/同步测试文件_2-9.md"),
+            "# 模板\n电脑B在旧目录编辑的内容\n",
+        )
+        .unwrap();
+        let push_b = cloud_vault_push_full_options_inner(&pc_b, &vault_dir, "", false, false, false, 5, false).unwrap();
+        assert_eq!(push_b.uploaded, 0);
+        assert!(push_b.message.contains("多端并发修改"));
+
+        let pull_b = cloud_vault_pull_options_inner(&pc_b, &vault_dir, "", false, false, false, 5).unwrap();
+        assert!(pull_b.message.contains("冲突"), "pull must report conflict to open SyncConflictModal: {}", pull_b.message);
+        assert!(pc_b.join("02 同步目录2/同步测试文件_2-9.md").is_file());
+        assert!(!pc_b.join("02 同步目录-2/同步测试文件_2-9.md").exists(), "old moved file must be removed (zero dual-live)");
+
+        let conflicts = tauri::async_runtime::block_on(sync_list_conflicts(
+            pc_b.to_string_lossy().to_string(),
+        ))
+        .unwrap();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].base_rel, "02 同步目录2/同步测试文件_2-9.md");
+    }
+
+    #[test]
+    fn issue_821_live_directory_with_prior_deleted_child_is_not_falsely_blocked_from_rename() {
+        let mut remote = SyncFolderManifest::default();
+        remote.dirs.push("02 同步目录-2".to_string());
+        remote.files.insert(
+            "02 同步目录-2/keep.md".to_string(),
+            SyncFileManifestEntry {
+                local_rel: "02 同步目录-2/keep.md".to_string(),
+                remote_rel: "02 同步目录-2/keep.md".to_string(),
+                sha256: "sha_keep".to_string(),
+                size: 10,
+                updated_at: 100,
+                encrypted: false,
+                client_id: Some("ws_A".to_string()),
+                rev: 2,
+                prev_sha256: None,
+            },
+        );
+        // A prior child was deleted by ws_A itself (or disappeared) while the directory is still live
+        remote.tombstones.insert(
+            "02 同步目录-2/old.md".to_string(),
+            ManifestTombstone {
+                deleted_at: 101,
+                deleted_sha256: "sha_old".to_string(),
+                deleted_rev: 2,
+                client_id: Some("ws_A".to_string()),
+            },
+        );
+
+        let mut base = SyncFolderManifest::default();
+        base.dirs.push("02 同步目录-2".to_string());
+        base.files.insert(
+            "02 同步目录-2/keep.md".to_string(),
+            remote.files.get("02 同步目录-2/keep.md").unwrap().clone(),
+        );
+        base.files.insert(
+            "02 同步目录-2/old.md".to_string(),
+            SyncFileManifestEntry {
+                local_rel: "02 同步目录-2/old.md".to_string(),
+                remote_rel: "02 同步目录-2/old.md".to_string(),
+                sha256: "sha_old".to_string(),
+                size: 5,
+                updated_at: 90,
+                encrypted: false,
+                client_id: Some("ws_A".to_string()),
+                rev: 1,
+                prev_sha256: None,
+            },
+        );
+
+        let res = check_remote_updates_under_path(&remote, &base, "02 同步目录-2", true, "ws_A");
+        assert!(
+            !res.remote_removed_or_renamed && !res.has_remote_updates,
+            "live directory must NOT be falsely flagged as removed/moved: {res:?}"
+        );
+    }
+
+    #[test]
+    fn issue_827_tombstoned_orphans_are_skipped_and_deleted_folder_residue_is_cleaned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pc_b = tmp.path();
+        let dir_rel = "01 测试文件夹/04 笔记同步测试/02 同步目录-2";
+        let dir_abs = pc_b.join(dir_rel);
+        std::fs::create_dir_all(&dir_abs).unwrap();
+
+        let body_1 = b"note 2-1 content";
+        let body_7 = b"note 2-7 content";
+        let body_mod = b"note 2-8 locally modified by PC B";
+        let body_8_orig = b"note 2-8 original content";
+
+        let rel_1 = format!("{dir_rel}/同步测试文件_2-1.md");
+        let rel_7 = format!("{dir_rel}/同步测试文件_2-7.md");
+        let rel_8 = format!("{dir_rel}/同步测试文件_2-8.md");
+        std::fs::write(pc_b.join(&rel_1), body_1).unwrap();
+        std::fs::write(pc_b.join(&rel_7), body_7).unwrap();
+        std::fs::write(pc_b.join(&rel_8), body_mod).unwrap();
+
+        // Simulate PC B's local_base only tracking 2-7 (2-1 and 2-8 were missing
+        // from base.files after earlier multi-device renames / orphan downloads).
+        let mut base = SyncFolderManifest::default();
+        base.dirs.push(dir_rel.to_string());
+        base.files.insert(
+            rel_7.clone(),
+            SyncFileManifestEntry {
+                local_rel: rel_7.clone(),
+                remote_rel: format!("{rel_7}.enc"),
+                sha256: sha256_hex(body_7),
+                size: body_7.len() as u64,
+                updated_at: 100,
+                encrypted: true,
+                client_id: Some("ws_A".to_string()),
+                rev: 2,
+                prev_sha256: None,
+            },
+        );
+
+        // PC A deleted the entire folder and pushed manifest with tombstones & dir_tombstone.
+        let mut remote = SyncFolderManifest::default();
+        remote.tombstones.insert(
+            rel_1.clone(),
+            ManifestTombstone {
+                deleted_at: 200,
+                deleted_sha256: sha256_hex(body_1),
+                deleted_rev: 3,
+                client_id: Some("ws_A".to_string()),
+            },
+        );
+        remote.tombstones.insert(
+            rel_7.clone(),
+            ManifestTombstone {
+                deleted_at: 200,
+                deleted_sha256: sha256_hex(body_7),
+                deleted_rev: 3,
+                client_id: Some("ws_A".to_string()),
+            },
+        );
+        remote.tombstones.insert(
+            rel_8.clone(),
+            ManifestTombstone {
+                deleted_at: 200,
+                deleted_sha256: sha256_hex(body_8_orig),
+                deleted_rev: 3,
+                client_id: Some("ws_A".to_string()),
+            },
+        );
+        remote.dir_tombstones.insert(dir_rel.to_string(), 200);
+
+        // 1. Stale cloud objects under tombstoned file or tombstoned dir must be skipped on pull.
+        assert!(is_tombstoned_orphan_in_manifest(&remote, &rel_1));
+        assert!(is_tombstoned_orphan_in_manifest(
+            &remote,
+            &format!("{dir_rel}/never-tracked-orphan.md")
+        ));
+        assert!(!is_tombstoned_orphan_in_manifest(&remote, "other/active.md"));
+
+        // 2. Reconcile cleans both base-tracked 2-7 AND tombstone-matched 2-1,
+        //    while preserving locally modified 2-8.
+        let (removed, conflicts) =
+            reconcile_remotely_deleted_local_files(pc_b, &remote, Some(&base), 10, "cloud_api");
+        assert_eq!(removed, 2);
+        assert_eq!(conflicts, 0);
+        assert!(!pc_b.join(&rel_1).exists(), "tombstone-matched 2-1 must be deleted");
+        assert!(!pc_b.join(&rel_7).exists(), "base-tracked 2-7 must be deleted");
+        assert!(pc_b.join(&rel_8).exists(), "locally modified 2-8 must be preserved");
+        assert!(dir_abs.is_dir(), "non-empty dir must remain while modified file exists");
+
+        // 3. Once no modified file remains, sync_local_dirs_from_manifest removes the
+        //    empty tombstoned directory even when local_base is None.
+        std::fs::remove_file(pc_b.join(&rel_8)).unwrap();
+        let (_, removed_dirs) = sync_local_dirs_from_manifest(pc_b, &remote, None, "cloud_api");
+        assert_eq!(removed_dirs, 1);
+        assert!(!dir_abs.exists(), "empty tombstoned folder must be removed");
+    }
+
+    #[test]
+    fn issue_831_conflict_error_lists_every_conflicting_file_without_truncation() {
+        let blocked: Vec<String> = (1..=10).map(|i| format!("dir/note_{i}.md")).collect();
+        let msg = format_push_conflict_error(&blocked, 0);
+        for f in &blocked {
+            assert!(msg.contains(f), "expected full list to contain {f}, got: {msg}");
+        }
+        assert!(msg.contains("共 10 个文件"));
+
+        let rename_conflicts: Vec<RenameConflictInfo> = (1..=6)
+            .map(|i| RenameConflictInfo {
+                kind: "same_name_create".to_string(),
+                old_path: format!("dir/same_{i}.md"),
+                new_path: format!("dir/same_{i}.md"),
+                affected_file: String::new(),
+            })
+            .collect();
+        let extra = vec!["dir/same_1.md".to_string(), "dir/extra_newer.md".to_string()];
+        let msg2 = format_push_conflict_error_detailed(&extra, &rename_conflicts, 0);
+        for i in 1..=6 {
+            assert!(msg2.contains(&format!("dir/same_{i}.md")));
+        }
+        assert!(msg2.contains("dir/extra_newer.md"));
+    }
+
+    #[test]
+    fn issue_833_partial_push_before_pull_must_not_resurrect_remotely_deleted_folder() {
+        // Reproduce #833:
+        // 1. Both PC A and PC B start synced with `01/02 同步目录2/2-3.md` and
+        //    `01/02 同步目录-2/2-9.md`.
+        // 2. PC A deletes `01/02 同步目录-2` (and `2-9.md`) and pushes shard A + manifest.json
+        //    with `dir_tombstones["01/02 同步目录-2"] = 1000`.
+        // 3. Before pulling, PC B modifies `2-3.md` and partially pushes (while `02 同步目录-2`
+        //    still exists locally on PC B's disk!).
+        // 4. PC B's push MUST NOT resurrect `01/02 同步目录-2` in `merged_dirs` or clear its
+        //    tombstone; when PC B subsequently pulls, `2-9.md` and empty `02 同步目录-2` are
+        //    cleanly removed and never recreated.
+        let tmp = tempfile::tempdir().unwrap();
+        let pc_b = tmp.path();
+        let dir_keep = "01/02 同步目录2";
+        let dir_del = "01/02 同步目录-2";
+        let rel_keep = format!("{dir_keep}/2-3.md");
+        let rel_del = format!("{dir_del}/2-9.md");
+        std::fs::create_dir_all(pc_b.join(dir_keep)).unwrap();
+        std::fs::create_dir_all(pc_b.join(dir_del)).unwrap();
+        std::fs::write(pc_b.join(&rel_keep), b"v2 from B").unwrap();
+        std::fs::write(pc_b.join(&rel_del), b"v1").unwrap();
+        let sha_del = sha256_hex(b"v1");
+        let sha_keep_v1 = sha256_hex(b"v1");
+        let sha_keep_v2 = sha256_hex(b"v2 from B");
+
+        let make_entry = |rel: &str, sha: &str, rev: u64, ts: i64, cid: &str| SyncFileManifestEntry {
+            local_rel: rel.to_string(),
+            remote_rel: rel.to_string(),
+            sha256: sha.to_string(),
+            size: 2,
+            updated_at: ts,
+            encrypted: false,
+            client_id: Some(cid.to_string()),
+            rev,
+            prev_sha256: None,
+        };
+
+        // Shared initial baseline on PC B before PC A deleted `02 同步目录-2`
+        let mut local_base = SyncFolderManifest::default();
+        local_base.version = 2;
+        local_base.updated_at = 900;
+        local_base.dirs = vec!["01".into(), dir_keep.into(), dir_del.into()];
+        local_base.files.insert(rel_keep.clone(), make_entry(&rel_keep, &sha_keep_v1, 1, 900, "ws_a"));
+        local_base.files.insert(rel_del.clone(), make_entry(&rel_del, &sha_del, 1, 900, "ws_a"));
+
+        // PC A deleted `01/02 同步目录-2` and pushed at t=1000
+        let mut shard_a = SyncFolderManifest::default();
+        shard_a.version = 2;
+        shard_a.updated_at = 1000;
+        shard_a.writer_client_id = Some("ws_a".into());
+        shard_a.dirs = vec!["01".into(), dir_keep.into()];
+        shard_a.files.insert(rel_keep.clone(), make_entry(&rel_keep, &sha_keep_v1, 1, 900, "ws_a"));
+        shard_a.tombstones.insert(
+            rel_del.clone(),
+            ManifestTombstone {
+                deleted_at: 1000,
+                deleted_sha256: sha_del.clone(),
+                deleted_rev: 2,
+                client_id: Some("ws_a".into()),
+            },
+        );
+        shard_a.dir_tombstones.insert(dir_del.into(), 1000);
+
+        // PC B pushes `2-3.md` at t=1100 while stale `01/02 同步目录-2` is still on PC B's disk
+        let mut local_dirs_b = Vec::new();
+        collect_local_dirs(pc_b, pc_b, &mut local_dirs_b);
+        assert!(local_dirs_b.contains(&dir_del.to_string()));
+
+        let mut new_files_map_b = BTreeMap::new();
+        new_files_map_b.insert(rel_keep.clone(), make_entry(&rel_keep, &sha_keep_v2, 2, 1100, "ws_b"));
+
+        let mut shard_b = shard_a.clone();
+        let (merged_dirs_b, locally_deleted_b) = merge_synced_dirs_for_push(
+            &local_dirs_b,
+            &new_files_map_b,
+            &shard_a.dirs,
+            &shard_a.dir_tombstones,
+            true,
+            Some(&local_base),
+        );
+        assert!(locally_deleted_b.is_empty());
+        assert!(
+            !merged_dirs_b.contains(&dir_del.to_string()),
+            "stale remotely-deleted folder must NOT be resurrected into merged_dirs: {:?}",
+            merged_dirs_b
+        );
+        assert!(merged_dirs_b.contains(&dir_keep.to_string()));
+
+        reconcile_dir_tombstones_for_push(&mut shard_b.dir_tombstones, &merged_dirs_b, &locally_deleted_b);
+        assert_eq!(
+            shard_b.dir_tombstones.get(dir_del),
+            Some(&1000),
+            "remote dir_tombstone must remain intact after PC B's partial push"
+        );
+        shard_b.updated_at = 1100;
+        shard_b.writer_client_id = Some("ws_b".into());
+        shard_b.files = new_files_map_b;
+        shard_b.dirs = merged_dirs_b;
+
+        // Merging shard A + shard B on subsequent Pull keeps `02 同步目录-2` deleted
+        let merged_cloud = merge_sharded_manifests(&[shard_a.clone(), shard_b.clone()]);
+        assert!(!merged_cloud.dirs.contains(&dir_del.to_string()));
+        assert_eq!(merged_cloud.dir_tombstones.get(dir_del), Some(&1000));
+
+        // PC B pulls: removes `2-9.md` and prunes `02 同步目录-2`, and sync_local_dirs does NOT recreate it
+        let (removed_files, conflicts) =
+            reconcile_remotely_deleted_local_files(pc_b, &merged_cloud, Some(&local_base), 10, "cloud_api");
+        assert_eq!(removed_files, 1);
+        assert_eq!(conflicts, 0);
+        let (created_dirs, _removed_dirs) =
+            sync_local_dirs_from_manifest(pc_b, &merged_cloud, Some(&local_base), "cloud_api");
+        assert_eq!(created_dirs, 0, "deleted folder must NOT be recreated by sync_local_dirs_from_manifest");
+        assert!(!pc_b.join(dir_del).exists(), "deleted folder must be completely gone on PC B");
+        assert!(pc_b.join(&rel_keep).is_file(), "kept folder and updated file must remain intact");
+
+        // Edge case: AFTER PC B has synced the deletion (so `dir_del` is no longer in `local_base`),
+        // intentionally recreating an empty folder with the same name IS synced and clears the tombstone.
+        let mut post_pull_base = merged_cloud.clone();
+        post_pull_base.dirs = vec!["01".into(), dir_keep.into()];
+        let recreated_local_dirs = vec!["01".into(), dir_keep.into(), dir_del.into()];
+        let (merged_after_recreate, _) = merge_synced_dirs_for_push(
+            &recreated_local_dirs,
+            &shard_b.files,
+            &merged_cloud.dirs,
+            &merged_cloud.dir_tombstones,
+            true,
+            Some(&post_pull_base),
+        );
+        assert!(
+            merged_after_recreate.contains(&dir_del.to_string()),
+            "intentionally recreating a previously deleted folder after pull must sync cleanly"
+        );
+        let mut next_tombstones = merged_cloud.dir_tombstones.clone();
+        reconcile_dir_tombstones_for_push(&mut next_tombstones, &merged_after_recreate, &[]);
+        assert!(!next_tombstones.contains_key(dir_del));
+    }
+
+    #[test]
+    fn issue_835_baidu_auth_error_detection_and_terminal_failure_logging() {
+        // errno=-6 (Invalid Bduss), 110, 111 must map to clear re-auth guidance
+        let m6 = baidu_auth_error_message(-6, "Invalid Bduss").expect("-6 must be treated as auth error");
+        assert!(m6.contains("errno=-6 Invalid Bduss"));
+        assert!(m6.contains("重新授权登录百度网盘"));
+        assert!(baidu_auth_error_message(110, "").is_some());
+        assert!(baidu_auth_error_message(111, "Access token expired").is_some());
+        // -9 (dir not found) and 0 (success) must NOT be treated as auth errors
+        assert!(baidu_auth_error_message(-9, "file not exist").is_none());
+        assert!(baidu_auth_error_message(0, "").is_none());
+
+        // finalize_sync_command_result preserves Err while emitting terminal failure log/progress
+        let res = finalize_sync_command_result("cloud_api", "pull", Err(m6.clone()));
+        assert_eq!(res.unwrap_err(), m6);
+    }
+
+    #[test]
+    fn issue_839_and_845_monotonic_rev_and_tombstone_prune_on_folder_rename_back() {
+        let p_a = "01 测试文件夹/04 笔记同步测试/02 同步目录2/同步测试文件_2-3.md";
+        let p_b = "01 测试文件夹/04 笔记同步测试/02 同步目录-2/同步测试文件_2-3.md";
+
+        // Historical state: `02 同步目录2/2-3.md` was previously renamed away with deleted_rev = 3
+        let mut stale_shard_b = SyncFolderManifest {
+            version: 2,
+            updated_at: 1_796_872_965,
+            ..Default::default()
+        };
+        stale_shard_b.tombstones.insert(
+            p_a.into(),
+            ManifestTombstone {
+                deleted_at: 1_796_872_301,
+                deleted_sha256: "sha-2-3".into(),
+                deleted_rev: 3,
+                client_id: Some("ws_a954e".into()),
+            },
+        );
+        stale_shard_b.files.insert(
+            p_b.into(),
+            SyncFileManifestEntry {
+                local_rel: p_b.into(),
+                remote_rel: p_b.into(),
+                sha256: "sha-2-3".into(),
+                size: 120,
+                updated_at: 1_796_872_304,
+                encrypted: false,
+                client_id: Some("ws_a954e".into()),
+                rev: 1,
+                prev_sha256: None,
+            },
+        );
+
+        // PC A renames `02 同步目录-2` back to `02 同步目录2`:
+        // 1) next_entry_revision MUST exceed `deleted_rev = 3` -> rev = 4
+        let (next_rev, _) = next_entry_revision(
+            stale_shard_b.files.get(p_a),
+            None,
+            stale_shard_b.tombstones.get(p_a),
+            None,
+        );
+        assert_eq!(next_rev, 4, "resurrected file rev must strictly exceed old tombstone deleted_rev");
+
+        let mut new_files = BTreeMap::new();
+        new_files.insert(
+            p_a.into(),
+            SyncFileManifestEntry {
+                local_rel: p_a.into(),
+                remote_rel: p_a.into(),
+                sha256: "sha-2-3".into(),
+                size: 120,
+                updated_at: 1_796_878_319,
+                encrypted: false,
+                client_id: Some("ws_a954e".into()),
+                rev: next_rev,
+                prev_sha256: None,
+            },
+        );
+
+        // 2) record_safe_delete_tombstones clears the stale tombstone for live `p_a`
+        //    and records a monotonic tombstone for `p_b`
+        let mut next_tombstones = stale_shard_b.tombstones.clone();
+        record_safe_delete_tombstones(&stale_shard_b.files, &new_files, &mut next_tombstones, "ws_a954e");
+        assert!(
+            !next_tombstones.contains_key(p_a),
+            "pushed manifest must not retain stale tombstone for live resurrected path"
+        );
+        assert_eq!(next_tombstones.get(p_b).map(|t| t.deleted_rev), Some(2));
+
+        let shard_a = SyncFolderManifest {
+            version: 2,
+            updated_at: 1_796_878_323,
+            files: new_files,
+            tombstones: next_tombstones,
+            ..Default::default()
+        };
+
+        // 3) Merging PC A's new shard with PC B's stale shard (which still has deleted_rev = 3)
+        //    MUST keep `p_a` alive and prune the stale tombstone so PC B downloads all files
+        //    (#845) and PC A's subsequent edits never delete untouched siblings (#839)!
+        let merged = merge_sharded_manifests_detailed(&[shard_a, stale_shard_b]).manifest;
+        assert!(
+            merged.files.contains_key(p_a),
+            "resurrected file under renamed-back directory must survive shard merge"
+        );
+        assert!(!merged.tombstones.contains_key(p_a));
+        assert!(!merged.files.contains_key(p_b));
+    }
+
+    #[test]
+    fn issue_845_backwards_heal_same_client_legacy_tombstone() {
+        // Legacy v5.5.4 cloud manifest where same client_id wrote rev=1 after its own deleted_rev=2
+        let entry = SyncFileManifestEntry {
+            local_rel: "dir/a.md".into(),
+            remote_rel: "dir/a.md".into(),
+            sha256: "same-sha".into(),
+            size: 100,
+            updated_at: 1_796_878_318,
+            encrypted: false,
+            client_id: Some("ws_a954e".into()),
+            rev: 1,
+            prev_sha256: None,
+        };
+        let older_same_client_tomb = ManifestTombstone {
+            deleted_at: 1_796_878_242,
+            deleted_sha256: "same-sha".into(),
+            deleted_rev: 2,
+            client_id: Some("ws_a954e".into()),
+        };
+        assert!(
+            !tombstone_suppresses_entry(&older_same_client_tomb, &entry),
+            "same-client older tombstone must not suppress a newer resurrection from the same device"
+        );
+
+        // A genuinely newer deletion from the same client MUST still suppress the older entry
+        let newer_same_client_tomb = ManifestTombstone {
+            deleted_at: 1_796_878_500,
+            deleted_sha256: "same-sha".into(),
+            deleted_rev: 2,
+            client_id: Some("ws_a954e".into()),
+        };
+        assert!(tombstone_suppresses_entry(&newer_same_client_tomb, &entry));
+    }
+
+    #[test]
+    fn issue_843_all_edited_files_in_renamed_dir_report_dir_rename() {
+        let old1 = "01/02 同步目录2/同步测试文件_2-1.md";
+        let old2 = "01/02 同步目录2/同步测试文件_2-2.md";
+        let new1 = "01/02 同步目录-2/同步测试文件_2-1.md";
+        let new2 = "01/02 同步目录-2/同步测试文件_2-2.md";
+
+        let mut base = SyncFolderManifest::default();
+        for (rel, sha) in [(old1, "sha1"), (old2, "sha2")] {
+            base.files.insert(
+                rel.into(),
+                SyncFileManifestEntry {
+                    local_rel: rel.into(),
+                    remote_rel: rel.into(),
+                    sha256: sha.into(),
+                    size: 50,
+                    updated_at: 100,
+                    encrypted: false,
+                    client_id: Some("ws_a".into()),
+                    rev: 1,
+                    prev_sha256: None,
+                },
+            );
+        }
+
+        let mut remote = SyncFolderManifest::default();
+        for (rel, sha) in [(new1, "sha1"), (new2, "sha2")] {
+            remote.files.insert(
+                rel.into(),
+                SyncFileManifestEntry {
+                    local_rel: rel.into(),
+                    remote_rel: rel.into(),
+                    sha256: sha.into(),
+                    size: 50,
+                    updated_at: 200,
+                    encrypted: false,
+                    client_id: Some("ws_a".into()),
+                    rev: 1,
+                    prev_sha256: None,
+                },
+            );
+        }
+
+        let blocked = vec![old1.to_string(), old2.to_string()];
+        let infos = analyze_push_rename_conflicts(&blocked, &remote, Some(&base), &BTreeMap::new());
+        assert_eq!(infos.len(), 2, "both edited files under the renamed dir must be classified");
+        assert!(infos.iter().all(|i| i.kind == "dir_rename"));
+
+        let err = format_push_conflict_error_detailed(&blocked, &infos, 0);
+        assert_eq!(
+            err.matches("冲突类型：目录更名").count(),
+            2,
+            "both 2-1.md and 2-2.md must report 目录更名, got:\n{err}"
+        );
+        assert!(
+            !err.contains("冲突类型：云端版本较新"),
+            "second file must NOT fall through to 云端版本较新, got:\n{err}"
+        );
+    }
+
+    #[test]
+    fn issue_865_interrupted_dir_rename_preserves_local_rename_and_rejects_corrupt_pull() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let pc_a = dir_a.path();
+
+        let old_dir = "01 测试文件夹/04 笔记同步测试/02 同步目录-2";
+        let new_dir = "01 测试文件夹/04 笔记同步测试/02 同步目录2";
+        let old_rel = format!("{old_dir}/同步测试文件_2-1.md");
+        let new_rel = format!("{new_dir}/同步测试文件_2-1.md");
+        let content = b"# Sync test 2-1\n";
+        let sha = sha256_hex(content);
+
+        // Simulate baseline where `02 同步目录2` was previously renamed to `02 同步目录-2`
+        // (so `new_rel` and `new_dir` exist in historical tombstones of BOTH `local_base` and `remote`).
+        let mut local_base = SyncFolderManifest::default();
+        local_base.dirs.push(old_dir.to_string());
+        local_base.files.insert(
+            old_rel.clone(),
+            SyncFileManifestEntry {
+                local_rel: old_rel.clone(),
+                remote_rel: old_rel.clone(),
+                sha256: sha.clone(),
+                size: content.len() as u64,
+                updated_at: 1000,
+                encrypted: false,
+                client_id: Some("ws_a".into()),
+                rev: 2,
+                prev_sha256: None,
+            },
+        );
+        local_base.tombstones.insert(
+            new_rel.clone(),
+            ManifestTombstone {
+                deleted_at: 900,
+                deleted_sha256: sha.clone(),
+                deleted_rev: 2,
+                client_id: Some("ws_a".into()),
+            },
+        );
+        local_base.dir_tombstones.insert(new_dir.to_string(), 900);
+        let remote_manifest = local_base.clone();
+
+        // Now PC A renames `02 同步目录-2` -> `02 同步目录2` locally, marks pending push,
+        // and network disconnects before push finishes!
+        std::fs::create_dir_all(pc_a.join(new_dir)).unwrap();
+        std::fs::write(pc_a.join(&new_rel), content).unwrap();
+        mark_pending_local_push(pc_a, Some("文件夹改名触发自动上传"));
+        assert!(has_pending_local_push(pc_a));
+
+        // Even if a pull runs BEFORE the pending push resumes:
+        // 1) `should_skip_pull_for_local_delete` must skip re-downloading `old_rel` because
+        //    `remote_sha == local_base.sha` and `pending-push` is active.
+        assert!(should_skip_pull_for_local_delete(
+            pc_a,
+            &pc_a.join(&old_rel),
+            &old_rel,
+            Some(sha.as_str()),
+            Some(&local_base),
+        ));
+        //    Whereas if PC B genuinely modified `old_rel` on cloud (`sha_b != sha`), it MUST NOT skip!
+        assert!(!should_skip_pull_for_local_delete(
+            pc_a,
+            &pc_a.join(&old_rel),
+            &old_rel,
+            Some("newer_remote_sha_from_pc_b"),
+            Some(&local_base),
+        ));
+
+        // 2) `reconcile_remotely_deleted_local_files` MUST NOT delete `new_rel` due to the
+        //    already-synced historical tombstone in `local_base.tombstones`!
+        let (removed_files, conflicts) =
+            reconcile_remotely_deleted_local_files(pc_a, &remote_manifest, Some(&local_base), 5, "cloud_api");
+        assert_eq!(removed_files, 0, "locally renamed folder files must NOT be wiped by historical tombstone");
+        assert_eq!(conflicts, 0);
+        assert!(pc_a.join(&new_rel).is_file());
+
+        // 3) `sync_local_dirs_from_manifest` MUST NOT recreate empty `old_dir` while push is pending!
+        let (created_dirs, removed_dirs) =
+            sync_local_dirs_from_manifest(pc_a, &remote_manifest, Some(&local_base), "cloud_api");
+        assert_eq!(created_dirs, 0, "locally renamed-away old_dir must NOT be resurrected during pending push");
+        assert_eq!(removed_dirs, 0);
+        assert!(!pc_a.join(old_dir).exists());
+
+        // 4) Incomplete / corrupt remote download MUST be rejected without overwriting intact local copy!
+        let intact_path = pc_a.join(&new_rel);
+        let corrupt_bytes = b"# Sync te"; // truncated mid-transfer
+        let wrote = verify_and_write_pulled_file(
+            &new_rel,
+            &intact_path,
+            corrupt_bytes,
+            corrupt_bytes,
+            Some(sha.as_str()),
+            "cloud_api",
+        )
+        .unwrap();
+        assert!(!wrote, "truncated/corrupt download must be rejected");
+        assert_eq!(std::fs::read(&intact_path).unwrap(), content, "local copy must stay intact");
+
+        // Once push completes cleanly, `clear_pending_local_push` clears the marker.
+        clear_pending_local_push(pc_a);
+        assert!(!has_pending_local_push(pc_a));
     }
 }

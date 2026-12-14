@@ -131,6 +131,8 @@ export default defineConfig(async () => ({
   },
 
   build: {
+    // #770 — Keep production bundles compatible with macOS Monterey 12.x WKWebView (Safari 15).
+    target: ['es2020', 'safari14', 'chrome87', 'edge88'],
     // Vite's 500 kB default answers a web question — "how much does the user
     // wait for over the network". Everything above it here is a single
     // *on-demand* library that cannot be divided further and loads only when
