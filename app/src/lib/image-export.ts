@@ -14,6 +14,7 @@ import { sanitizeModernColors } from './export-colors';
 import { renderMarkdown, extractImageRoot } from './markdown';
 import { loadRenderDeps } from './render-deps';
 import { inlineLocalImages, rewriteImageUrls } from './image-resolve';
+import { inlineTldrawInHtml } from './diagram-export';
 
 export interface ImageExportOptions {
   /** When true, append a "Created with SoloMD · solomd.app" footer.
@@ -128,6 +129,8 @@ const IMAGE_CSS = `
   .img-page img { max-width: 100%; border-radius: 6px; margin: 1em 0; }
   .img-page .mermaid-block { display: flex; justify-content: center; margin: 1.5em 0; }
   .img-page .mermaid-block svg { max-width: 100%; height: auto; }
+  .img-page .whiteboard-block { display: flex; justify-content: center; margin: 1.5em 0; padding: 8px; border: 1px solid #d0d7de; border-radius: 8px; }
+  .img-page .whiteboard-block svg, .img-page .whiteboard-block img { max-width: 100%; height: auto; }
   .img-page .katex-display { overflow-x: auto; overflow-y: hidden; padding: 0.5em 0; margin: 0.5em 0; }
 
   /* Watermark / branding — rendered when settings.imageExportBranding
@@ -219,6 +222,7 @@ export async function markdownToImageBlob(
   document.body.appendChild(root);
 
   try {
+    page.innerHTML = await inlineTldrawInHtml(page.innerHTML, { asPng: true });
     await processMermaidBlocks(page);
     await new Promise((r) => setTimeout(r, 60));
     // html2canvas throws on color()/oklch()/color-mix() computed colors —

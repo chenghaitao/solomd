@@ -38,6 +38,7 @@ export const de: I18n = {
     copy: 'Kopieren',
     paste: 'Einfügen',
     selectAll: 'Alles auswählen',
+    selectTable: 'Tabelle auswählen',
     toggleTheme: 'Design umschalten',
     toggleFileTree: 'Dateibaum umschalten',
     toggleOutline: 'Gliederung umschalten',

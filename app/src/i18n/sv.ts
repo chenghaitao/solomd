@@ -38,6 +38,7 @@ export const sv: I18n = {
     copy: 'Kopiera',
     paste: 'Klistra in',
     selectAll: 'Markera allt',
+    selectTable: 'Markera tabell',
     toggleTheme: 'Växla tema',
     toggleFileTree: 'Växla filträd',
     toggleOutline: 'Växla disposition',

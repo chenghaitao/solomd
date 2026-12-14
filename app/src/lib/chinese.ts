@@ -8,7 +8,7 @@
  *
  * Deliberately dependency-free: this module is on the startup path (status
  * bar, pomodoro, writing goals). Simplified/Traditional conversion and pinyin
- * live in `chinese-convert.ts`, which is loaded on demand.
+ * live in separate command-specific modules, loaded on demand.
  */
 
 /**

@@ -38,6 +38,7 @@ export const uk: I18n = {
     copy: 'Копіювати',
     paste: 'Вставити',
     selectAll: 'Вибрати все',
+    selectTable: 'Вибрати таблицю',
     toggleTheme: 'Перемкнути тему',
     toggleFileTree: 'Перемкнути дерево файлів',
     toggleOutline: 'Перемкнути зміст',

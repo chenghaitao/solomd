@@ -38,6 +38,7 @@ export const pl: I18n = {
     copy: 'Kopiuj',
     paste: 'Wklej',
     selectAll: 'Zaznacz wszystko',
+    selectTable: 'Zaznacz tabelę',
     toggleTheme: 'Przełącz motyw',
     toggleFileTree: 'Przełącz drzewo plików',
     toggleOutline: 'Przełącz konspekt',

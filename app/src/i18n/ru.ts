@@ -38,6 +38,7 @@ export const ru: I18n = {
     copy: 'Копировать',
     paste: 'Вставить',
     selectAll: 'Выделить всё',
+    selectTable: 'Выделить таблицу',
     toggleTheme: 'Сменить тему',
     toggleFileTree: 'Показать/скрыть дерево файлов',
     toggleOutline: 'Показать/скрыть оглавление',

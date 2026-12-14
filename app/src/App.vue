@@ -594,7 +594,6 @@ function onEsc(e: KeyboardEvent) {
   else if (cjkProofreadOpen.value) cjkProofreadOpen.value = false;
   else if (ragSearchOpen.value) ragSearchOpen.value = false;
   else if (fileChangedOpen.value) fileChangedOpen.value = false;
-  else if (searchOpen.value) searchOpen.value = false;
   else if (helpOpen.value) helpOpen.value = false;
   else if (quickSwitcherOpen.value) quickSwitcherOpen.value = false;
   else if (paletteOpen.value) paletteOpen.value = false;

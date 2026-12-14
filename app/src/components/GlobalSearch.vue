@@ -275,10 +275,7 @@ function escapeRe(s: string) {
 
 function onKey(e: KeyboardEvent) {
   if (e.isComposing || e.keyCode === 229) return;
-  if (e.key === 'Escape') {
-    e.preventDefault();
-    emit('close');
-  } else if (e.key === 'ArrowDown') {
+  if (e.key === 'ArrowDown') {
     e.preventDefault();
     selectedIdx.value = Math.min(selectedIdx.value + 1, hits.value.length - 1);
   } else if (e.key === 'ArrowUp') {
@@ -351,6 +348,7 @@ function onKey(e: KeyboardEvent) {
           :key="item.idx"
           class="sp__hit"
           :class="{ 'sp__hit--active': item.idx === selectedIdx }"
+          :aria-current="item.idx === selectedIdx ? 'true' : undefined"
           @click="openHit(item.hit)"
           @mouseenter="selectedIdx = item.idx"
         >
@@ -511,6 +509,10 @@ function onKey(e: KeyboardEvent) {
 .sp__hit:hover,
 .sp__hit--active {
   background: var(--bg-hover, rgba(255, 159, 64, 0.12));
+}
+.sp__hit--active {
+  background: color-mix(in srgb, var(--accent) 18%, var(--bg));
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 .sp__lineno {
   color: var(--text-faint);

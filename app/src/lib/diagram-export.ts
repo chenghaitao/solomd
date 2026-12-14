@@ -18,6 +18,7 @@
  */
 import { renderMermaidCached } from './mermaid-lazy.ts';
 import { isPlantumlLang, plantumlSvgUrl } from './plantuml.ts';
+import { findTldrawFences, type BoardThemeTokens } from './tldraw-board';
 
 export interface DiagramExportOptions {
   /** PlantUML server, only when the user has turned PlantUML on. */
@@ -32,23 +33,72 @@ export interface DiagramExportOptions {
    * document it is pasted into.
    */
   asPng?: boolean;
+  whiteboardTheme?: BoardThemeTokens;
+}
+
+/** Replace rendered tldraw fences with static SVGs (or PNGs for clipboard use). */
+export async function inlineTldrawInHtml(
+  html: string,
+  opts: Pick<DiagramExportOptions, 'asPng' | 'whiteboardTheme'> = {},
+): Promise<string> {
+  if (!html.includes('language-tldraw')) return html;
+
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  const blocks = Array.from(template.content.querySelectorAll('pre > code.language-tldraw'));
+  if (!blocks.length) return html;
+
+  const { boardToSvg } = await import('./tldraw-runtime');
+  const theme: BoardThemeTokens = opts.whiteboardTheme ?? { colorScheme: 'light', locale: 'en' };
+  for (const code of blocks) {
+    const pre = code.parentElement;
+    if (!pre) continue;
+    const snapshot = (code.textContent || '').trim();
+    const wrapper = document.createElement('div');
+    wrapper.className = 'whiteboard-block';
+    try {
+      const svg = await boardToSvg(snapshot, theme);
+      if (!svg) {
+        wrapper.classList.add('whiteboard-block--empty');
+        wrapper.textContent = snapshot && snapshot !== '{}' ? 'Whiteboard could not be rendered.' : 'Empty whiteboard';
+      } else if (opts.asPng) {
+        const png = await svgToPng(svg);
+        if (!png) throw new Error('could not rasterize the whiteboard');
+        const image = document.createElement('img');
+        image.alt = '';
+        image.src = await pngDataUrl(png);
+        wrapper.appendChild(image);
+      } else {
+        wrapper.innerHTML = svg;
+      }
+    } catch (error) {
+      wrapper.classList.add('whiteboard-block--empty');
+      wrapper.textContent = `Whiteboard export failed: ${error instanceof Error ? error.message : String(error)}`;
+    }
+    pre.replaceWith(wrapper);
+  }
+
+  const out = document.createElement('div');
+  out.appendChild(template.content);
+  return out.innerHTML;
 }
 
 /**
  * Replace every mermaid (and, if enabled, PlantUML) fence in rendered HTML
- * with the diagram as inline SVG. Documents without diagrams are returned
- * unchanged and never load the mermaid bundle.
+ * and tldraw fence with a static image. Documents without diagrams are returned
+ * unchanged and never load the corresponding renderer.
  */
 export async function inlineDiagramsInHtml(
   html: string,
   opts: DiagramExportOptions = {},
 ): Promise<string> {
-  const hasMermaid = html.includes('language-mermaid');
-  const hasPuml = !!opts.plantumlServer && /language-(plantuml|puml)/.test(html);
-  if (!hasMermaid && !hasPuml) return html;
+  const withWhiteboards = await inlineTldrawInHtml(html, opts);
+  const hasMermaid = withWhiteboards.includes('language-mermaid');
+  const hasPuml = !!opts.plantumlServer && /language-(plantuml|puml)/.test(withWhiteboards);
+  if (!hasMermaid && !hasPuml) return withWhiteboards;
 
   const tpl = document.createElement('template');
-  tpl.innerHTML = html;
+  tpl.innerHTML = withWhiteboards;
   const root = tpl.content;
 
   if (hasMermaid) {
@@ -399,4 +449,35 @@ export async function renderMermaidFencesInMarkdown(
     i = closeIdx + 1;
   }
   return out.join('\n');
+}
+
+/** Render non-empty tldraw fences to PNG data URIs for Pandoc/DOCX exports. */
+export async function renderTldrawFencesInMarkdown(
+  markdown: string,
+  renderer?: (snapshot: string) => Promise<DiagramPng | null>,
+): Promise<string> {
+  const fences = findTldrawFences(markdown);
+  if (!fences.length) return markdown;
+  let renderBoard = renderer;
+  if (!renderBoard) {
+    const { boardToSvg } = await import('./tldraw-runtime');
+    const theme: BoardThemeTokens = { colorScheme: 'light', locale: 'en' };
+    renderBoard = async (snapshot) => {
+      const svg = await boardToSvg(snapshot, theme);
+      return svg ? svgToPng(svg) : null;
+    };
+  }
+  let out = markdown;
+  for (const fence of [...fences].reverse()) {
+    if (!fence.snapshot || fence.snapshot === '{}') {
+      out = out.slice(0, fence.from) + out.slice(fence.to);
+      continue;
+    }
+    const png = await renderBoard(fence.snapshot);
+    if (!png) throw new Error('Could not render a tldraw whiteboard for export.');
+    const prefix = markdown.slice(fence.from, fence.to).match(/^[ \t]*/)?.[0] ?? '';
+    const image = `${prefix}![](data:image/png;base64,${bytesToBase64(png.data)})`;
+    out = out.slice(0, fence.from) + image + out.slice(fence.to);
+  }
+  return out;
 }

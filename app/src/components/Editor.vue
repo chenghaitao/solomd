@@ -98,6 +98,7 @@ import {
   extractImageRoot,
   findTableCellOffsetInLine,
   bindDomTableCellEditor,
+  getActiveTableCellRangeSession,
   getActiveTableCellSession,
   requestTableCellFocus,
   resetBlockFoldOverridesEffect,
@@ -393,49 +394,70 @@ function baseKeymap() {
   if (!settings.dailyNotesEnabled && overrides['daily.openToday'] === undefined) {
     overrides['daily.openToday'] = null;
   }
-  return keymap.of(
-    [...defaultKeymap, ...searchKeymap]
-      .filter(
-        // #296 — Mod-i is CodeMirror's selectParentSyntax; it would widen the
-        // selection to the whole paragraph before Italic ran.
-        (b) => b.key !== 'Mod-i' && !cmKeyOwnedByApp(b, overrides),
-      )
-      .map((b) => {
-        if (b.key === 'Mod-a') {
-          return {
-            ...b,
-            run: (v: EditorView) => {
-              if (props.tab.language === 'markdown' && v.state.selection.ranges.length === 1) {
-                const sel = v.state.selection.main;
-                const r = selectCodeBlockBody(v.state.doc.toString(), sel.from, sel.to);
-                if (r) {
-                  v.dispatch({ selection: { anchor: r.from, head: r.to }, userEvent: 'select' });
-                  return true;
-                }
-              }
-              return b.run ? b.run(v) : false;
-            },
-          };
-        }
-        if (b.key === 'Mod-f') {
-          return {
-            ...b,
-            run: (v: EditorView) => {
-              const panelOpen = !!v.dom.querySelector('.cm-search');
+  const underlineUsesModU = Array.from(resolveBindings(overrides).entries()).some(
+    ([combo, actionId]) => actionId === 'fmt.underline' && toCodeMirrorKey(combo) === 'Mod-u',
+  );
+  const appKeymap = [
+    ...defaultKeymap,
+    ...searchKeymap,
+    ...historyKeymap,
+  ]
+    .filter(
+      // #296 — Mod-i is CodeMirror's selectParentSyntax; it would widen the
+      // selection to the whole paragraph before Italic ran.
+      (b) => b.key !== 'Mod-i' && !cmKeyOwnedByApp(b, overrides),
+    )
+    .map((b) => {
+      if (b.key === 'Mod-a') {
+        return {
+          ...b,
+          run: (v: EditorView) => {
+            if (props.tab.language === 'markdown' && v.state.selection.ranges.length === 1) {
               const sel = v.state.selection.main;
-              const selectedText = sel.empty ? '' : v.state.sliceDoc(sel.from, sel.to);
-              const curSearch = getSearchQuery(v.state).search;
-              if (panelOpen && (!selectedText || selectedText.includes('\n') || selectedText === curSearch)) {
-                closeSearchPanel(v);
-                v.focus();
+              const r = selectCodeBlockBody(v.state.doc.toString(), sel.from, sel.to);
+              if (r) {
+                v.dispatch({ selection: { anchor: r.from, head: r.to }, userEvent: 'select' });
                 return true;
               }
-              return openSearchPanel(v);
-            },
-          };
-        }
-        return b;
-      }),
+            }
+            return b.run ? b.run(v) : false;
+          },
+        };
+      }
+      if (b.key === 'Mod-f') {
+        return {
+          ...b,
+          run: (v: EditorView) => {
+            const panelOpen = !!v.dom.querySelector('.cm-search');
+            const sel = v.state.selection.main;
+            const selectedText = sel.empty ? '' : v.state.sliceDoc(sel.from, sel.to);
+            const curSearch = getSearchQuery(v.state).search;
+            if (panelOpen && (!selectedText || selectedText.includes('\n') || selectedText === curSearch)) {
+              closeSearchPanel(v);
+              v.focus();
+              return true;
+            }
+            return openSearchPanel(v);
+          },
+        };
+      }
+      return b;
+    });
+  if (underlineUsesModU) {
+    // CodeMirror's history keymap is filtered above when the app owns Mod+U.
+    // Keep this handler conditional so rebinding Underline restores undo-line.
+    appKeymap.push({
+      key: 'Mod-u',
+      run: (v: EditorView) => {
+        if (props.tab.language !== 'markdown' || v.state.readOnly) return false;
+        applyFormatKind('underline');
+        return true;
+      },
+      preventDefault: true,
+    });
+  }
+  return keymap.of(
+    appKeymap,
   );
 }
 const richCompartment = new Compartment();
@@ -4694,6 +4716,7 @@ const editorCtx = ref<{
   x: number;
   y: number;
   hasSelection: boolean;
+  selectTable: boolean;
   hasImage: boolean;
   imageDims?: { width: number; height: number; naturalWidth: number; naturalHeight: number } | null;
   spell: EditorMenuSpell | null;
@@ -4710,6 +4733,11 @@ let ctxTextarea: HTMLTextAreaElement | null = null;
 // widgets and the Windows live blocks alike), for "Copy image".
 let ctxImage: HTMLImageElement | null = null;
 let ctxSavedRange: { el: HTMLTextAreaElement; start: number; end: number } | null = null;
+let ctxTableSession:
+  | { kind: 'range'; session: NonNullable<ReturnType<typeof getActiveTableCellRangeSession>> }
+  | { kind: 'cell'; session: NonNullable<ReturnType<typeof getActiveTableCellSession>> }
+  | null = null;
+let ctxTableTextRange: { from: number; to: number } | null = null;
 
 /** Right mousedown: remember the textarea selection before anything can
  *  collapse it (on WebView2 a textarea selection is mirrored into the page
@@ -4736,6 +4764,27 @@ async function onEditorContextMenu(event: MouseEvent) {
   if (!isWindowsEditorRuntime() && !clickedImage) return;
   event.preventDefault();
   let hasSelection = false;
+  const own = usePlainWindowsEditor ? plainHostEl.value : view?.dom ?? null;
+  const tableRangeSession = getActiveTableCellRangeSession(own);
+  const tableCellSession = getActiveTableCellSession(own);
+  const targetInRange = !!target && !!tableRangeSession?.wrapEl.contains(target);
+  const targetInCell = !!target && !!tableCellSession?.wrapEl.contains(target);
+  ctxTableSession =
+    targetInRange && tableRangeSession
+      ? { kind: 'range', session: tableRangeSession }
+      : targetInCell && tableCellSession
+        ? { kind: 'cell', session: tableCellSession }
+        : null;
+  ctxTableTextRange = null;
+  let selectTable = !!ctxTableSession;
+  if (!selectTable) {
+    const ed = editorTextAndCaret();
+    const hit = ed ? tableAt(ed.text, ed.caret) : null;
+    if (hit) {
+      selectTable = true;
+      ctxTableTextRange = { from: hit.from, to: hit.to };
+    }
+  }
   // #376 — where to look for a misspelled word: the line under the pointer,
   // the pointer's offset in it, and where that line starts in the editor.
   let spellProbe: { el: HTMLTextAreaElement | null; line: string; offset: number; base: number; selFrom: number; selTo: number } | null = null;
@@ -4834,7 +4883,15 @@ async function onEditorContextMenu(event: MouseEvent) {
         };
       })()
     : null;
-  editorCtx.value = { x: event.clientX, y: event.clientY, hasSelection, hasImage: !!ctxImage, imageDims, spell };
+  editorCtx.value = {
+    x: event.clientX,
+    y: event.clientY,
+    hasSelection: hasSelection || !!ctxTableSession,
+    selectTable,
+    hasImage: !!ctxImage,
+    imageDims,
+    spell,
+  };
 }
 
 /** Replace the right-clicked misspelling with `word` (#376) — one undoable
@@ -4968,6 +5025,9 @@ function onEditorMenuResizeImage(size: string) {
 }
 
 async function onEditorMenuAction(id: EditorMenuAction) {
+  const tableSession = ctxTableSession;
+  const tableTextRange = ctxTableTextRange;
+  const selectTable = editorCtx.value?.selectTable ?? false;
   editorCtx.value = null;
   ctxSpell = null;
   if (id === 'copyImage') {
@@ -4977,6 +5037,42 @@ async function onEditorMenuAction(id: EditorMenuAction) {
     return;
   }
   ctxImage = null;
+  ctxTableSession = null;
+  ctxTableTextRange = null;
+  if (selectTable && id === 'selectAll') {
+    if (tableSession) {
+      if (tableSession.kind === 'range') tableSession.session.selectAll();
+      else tableSession.session.selectTable();
+    } else if (tableTextRange) {
+      if (!usePlainWindowsEditor && view) {
+        view.dispatch({
+          selection: { anchor: tableTextRange.from, head: tableTextRange.to },
+          userEvent: 'select',
+        });
+        view.focus();
+      } else {
+        const el = ctxTextarea ?? plainActiveTextarea();
+        if (el) {
+          const base = plainLiveEnabled.value ? plainBlocks.value[plainActiveBlock.value]?.start ?? 0 : 0;
+          el.focus();
+          el.setSelectionRange(tableTextRange.from - base, tableTextRange.to - base);
+        }
+      }
+    }
+    ctxTextarea = null;
+    return;
+  }
+  if (tableSession && (id === 'copy' || id === 'cut' || id === 'paste')) {
+    const session = tableSession.session;
+    if (id === 'paste') {
+      const text = await readClipboard();
+      if (text) session.pasteText(text);
+    } else {
+      const text = id === 'cut' ? session.cut() : session.copyText();
+      await writeClipboard(text);
+    }
+    return;
+  }
   if (!usePlainWindowsEditor) {
     const v = view;
     if (!v) return;
@@ -5611,27 +5707,12 @@ function buildExtensions() {
         shift: safeSelectLineBoundaryForward,
         preventDefault: true,
       },
-      ...historyKeymap,
       // CodeMirror redoes on Ctrl+Y only on Windows (Ctrl+Shift+Z is Linux's,
       // ⌘⇧Z the Mac's); people type Ctrl+Shift+Z there too, and the plain
       // editor already takes both.
       { win: 'Ctrl-Shift-z', run: cmRedo, preventDefault: true },
       { key: 'Tab', run: (v) => listIndentCommand(v, false) },
       { key: 'Shift-Tab', run: (v) => listIndentCommand(v, true) },
-      // #855 — the Underline chord (Mod+U) reached neither the menu nor the
-      // app shortcut in the CodeMirror pane on Windows; the webview's own
-      // edit-command default moved the caret to the line end instead. Handle
-      // it in the editor keymap and swallow the default. Vim sits at
-      // Prec.highest, so Ctrl-U keeps its Vim meaning in Normal mode.
-      {
-        key: 'Mod-u',
-        run: (v) => {
-          if (props.tab.language !== 'markdown' || v.state.readOnly) return false;
-          applyFormatKind('underline');
-          return true;
-        },
-        preventDefault: true,
-      },
       indentWithTab,
     ]),
     lineNumCompartment.of(effectiveShowLineNumbers.value ? lineNumbers() : []),
@@ -6538,6 +6619,21 @@ function readTableToolbar(): TableToolbarState | null {
   // that lost focus would be offering edits to a document nobody is in.
   const own = usePlainWindowsEditor ? plainHostEl.value : view?.dom ?? null;
   if (!own || !own.contains(document.activeElement)) return null;
+  const rangeSession = getActiveTableCellRangeSession(own);
+  if (rangeSession) {
+    const model = rangeSession.getCurrentModel();
+    if (!model) return null;
+    const { r1, r2, c1, c2 } = rangeSession.range;
+    const row = Math.min(r1, r2);
+    const col = Math.min(c1, c2);
+    return {
+      model,
+      row,
+      col,
+      selection: rangeSession.range,
+      key: `range:${rangeSession.from}:${rangeSession.to}:${r1}:${c1}:${r2}:${c2}`,
+    };
+  }
   const session = getActiveTableCellSession(own);
   if (session) {
     const model = session.getCurrentModel();
@@ -6566,6 +6662,11 @@ function readTableToolbar(): TableToolbarState | null {
  *  no room, and follows it while the document scrolls. */
 function readTableToolbarRect(): Box | null {
   const own = usePlainWindowsEditor ? plainHostEl.value : view?.dom ?? null;
+  const rangeSession = getActiveTableCellRangeSession(own);
+  if (rangeSession) {
+    const r = rangeSession.tableEl.getBoundingClientRect();
+    return { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+  }
   const session = getActiveTableCellSession(own);
   if (session) {
     const r = session.tableEl.getBoundingClientRect();
@@ -6615,6 +6716,36 @@ function readTableToolbarRect(): Box | null {
  */
 function onTableToolbarAction(action: TableAction): void {
   const own = usePlainWindowsEditor ? plainHostEl.value : view?.dom ?? null;
+  const rangeSession = getActiveTableCellRangeSession(own);
+  if (rangeSession) {
+    const model = rangeSession.getCurrentModel();
+    if (!model) return;
+    if (action === 'table-delete') {
+      const docText = usePlainWindowsEditor ? plainText.value || '' : view?.state.doc.toString() ?? '';
+      const del = tableDeleteRange(docText, rangeSession.from, rangeSession.to);
+      replaceDocRange(del.from, del.to, '', del.caret);
+      return;
+    }
+    const row = Math.min(rangeSession.range.r1, rangeSession.range.r2);
+    const col = Math.min(rangeSession.range.c1, rangeSession.range.c2);
+    const next = applyTableAction(model, action, row, col, rangeSession.range);
+    if (next === model) return;
+    const docText = usePlainWindowsEditor ? plainText.value || '' : view?.state.doc.toString() ?? '';
+    const indent = commonIndent(docText.slice(rangeSession.from, rangeSession.to));
+    const markdown = serializeTable(next)
+      .split('\n')
+      .map((line) => indent + line)
+      .join('\n');
+    const nextRow = rowAfterAction(action, row, next);
+    const nextCol = colAfterAction(action, col, next);
+    replaceDocRange(
+      rangeSession.from,
+      rangeSession.to,
+      markdown,
+      rangeSession.from + cellStart(markdown, nextRow, nextCol),
+    );
+    return;
+  }
   const session = getActiveTableCellSession(own);
   if (session) {
     if (action === 'table-delete') {
@@ -9070,6 +9201,7 @@ const cls = computed(() => ({
       :x="editorCtx.x"
       :y="editorCtx.y"
       :has-selection="editorCtx.hasSelection"
+      :select-table="editorCtx.selectTable"
       :has-image="editorCtx.hasImage"
       :image-dims="editorCtx.imageDims"
       :spell="editorCtx.spell"

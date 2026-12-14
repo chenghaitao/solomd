@@ -38,6 +38,7 @@ export const en = {
     copy: 'Copy',
     paste: 'Paste',
     selectAll: 'Select All',
+    selectTable: 'Select Table',
     toggleTheme: 'Toggle Theme',
     toggleFileTree: 'Toggle File Tree',
     toggleOutline: 'Toggle Outline',

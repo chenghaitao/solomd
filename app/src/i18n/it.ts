@@ -38,6 +38,7 @@ export const it: I18n = {
     copy: 'Copia',
     paste: 'Incolla',
     selectAll: 'Seleziona tutto',
+    selectTable: 'Seleziona tabella',
     toggleTheme: 'Alterna tema',
     toggleFileTree: 'Attiva/disattiva albero file',
     toggleOutline: 'Attiva/disattiva sommario',

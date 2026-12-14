@@ -566,20 +566,221 @@ fn save_config(workspace: &Path, cfg: &SyncConfig) -> Result<(), String> {
 /// every pull. Idempotent — safe to call before every push.
 fn ensure_gitignore_excludes_solomd(workspace: &Path) -> Result<(), String> {
     let gitignore = workspace.join(".gitignore");
-    let existing = fs::read_to_string(&gitignore).unwrap_or_default();
-    if existing
-        .lines()
-        .any(|l| l.trim() == ".solomd/" || l.trim() == ".solomd")
-    {
+    let existing = match fs::read_to_string(&gitignore) {
+        Ok(existing) => existing,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(format!("could not read {}: {error}", gitignore.display())),
+    };
+    let updated = merge_gitignore_contents(&existing, "");
+    if updated == existing {
         return Ok(());
     }
-    let mut new = existing;
-    if !new.is_empty() && !new.ends_with('\n') {
-        new.push('\n');
+    fs::write(&gitignore, updated).map_err(|e| e.to_string())
+}
+
+fn merge_gitignore_contents(primary: &str, secondary: &str) -> String {
+    let mut lines = Vec::<String>::new();
+    for line in primary.lines().chain(secondary.lines()) {
+        if !lines.iter().any(|existing| existing == line) {
+            lines.push(line.to_string());
+        }
     }
-    new.push_str("# SoloMD workspace metadata — per-device, do not sync.\n");
-    new.push_str(".solomd/\n");
-    fs::write(&gitignore, new).map_err(|e| e.to_string())
+    if !lines
+        .iter()
+        .any(|line| matches!(line.trim(), ".solomd" | ".solomd/"))
+    {
+        if !lines
+            .iter()
+            .any(|line| line.trim() == "# SoloMD workspace metadata — per-device, do not sync.")
+        {
+            lines.push("# SoloMD workspace metadata — per-device, do not sync.".into());
+        }
+        lines.push(".solomd/".into());
+    }
+    if !lines
+        .iter()
+        .any(|line| matches!(line.trim(), ".solomd-sync" | ".solomd-sync/"))
+    {
+        lines.push(".solomd-sync/".into());
+    }
+    let mut merged = lines.join("\n");
+    if !merged.is_empty() {
+        merged.push('\n');
+    }
+    merged
+}
+
+fn bootstrap_backup_path(repo: &Repository, filename: &str) -> Result<PathBuf, String> {
+    let backup_dir = repo.path().join("solomd-bootstrap-backup");
+    fs::create_dir_all(&backup_dir).map_err(|e| e.to_string())?;
+    let base = backup_dir.join(filename);
+    if !base.exists() {
+        return Ok(base);
+    }
+    for suffix in 1.. {
+        let candidate = backup_dir.join(format!("{filename}.{suffix}"));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    unreachable!()
+}
+
+fn bootstrap_unborn_branch(
+    repo: &Repository,
+    token: &str,
+    exclude_workspace_metadata: bool,
+) -> Result<String, String> {
+    let workdir = repo
+        .workdir()
+        .ok_or_else(|| "cannot initialize a remote branch in a bare repository".to_string())?;
+    let mut origin = repo.find_remote("origin").map_err(|e| e.to_string())?;
+    let branch_name = {
+        let connection = origin
+            .connect_auth(
+                git2::Direction::Fetch,
+                Some(make_callbacks(token.to_string())),
+                Some(make_proxy_options()),
+            )
+            .map_err(|e| format!("could not read the remote default branch: {e}"))?;
+        let target = connection
+            .default_branch()
+            .map_err(|e| format!("could not read the remote default branch: {e}"))?;
+        let target = target
+            .as_str()
+            .ok_or_else(|| "remote default branch is not valid UTF-8".to_string())?;
+        target
+            .strip_prefix("refs/heads/")
+            .filter(|name| !name.is_empty() && git2::Reference::is_valid_name(target))
+            .ok_or_else(|| format!("remote advertised an invalid default branch: {target}"))?
+            .to_string()
+    };
+
+    if repo
+        .find_branch(&branch_name, git2::BranchType::Local)
+        .is_ok()
+    {
+        return Err(format!(
+            "cannot bootstrap remote branch '{branch_name}': a local branch with that name already exists"
+        ));
+    }
+
+    let mut fetch_opts = FetchOptions::new();
+    fetch_opts.remote_callbacks(make_callbacks(token.to_string()));
+    fetch_opts.proxy_options(make_proxy_options());
+    fetch_opts.download_tags(AutotagOption::All);
+    origin
+        .fetch(&[&branch_name], Some(&mut fetch_opts), None)
+        .map_err(|e| format!("fetch of remote default branch '{branch_name}' failed: {e}"))?;
+
+    let upstream_ref = repo
+        .find_reference(&format!("refs/remotes/origin/{branch_name}"))
+        .map_err(|e| format!("remote default branch '{branch_name}' was not fetched: {e}"))?;
+    let upstream_commit = repo
+        .find_commit(upstream_ref.target().ok_or("remote branch has no target")?)
+        .map_err(|e| e.to_string())?;
+    let upstream_tree = upstream_commit.tree().map_err(|e| e.to_string())?;
+    let tracks_gitignore = upstream_tree.get_path(Path::new(".gitignore")).is_ok();
+    let tracks_client_id = exclude_workspace_metadata
+        && upstream_tree
+            .get_path(Path::new(".solomd-sync/client_id"))
+            .is_ok();
+
+    let gitignore_path = workdir.join(".gitignore");
+    let local_gitignore = if tracks_gitignore && gitignore_path.is_file() {
+        Some(fs::read_to_string(&gitignore_path).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let gitignore_backup = if local_gitignore.is_some() {
+        let backup = bootstrap_backup_path(repo, "gitignore.local")?;
+        fs::copy(&gitignore_path, &backup).map_err(|e| e.to_string())?;
+        fs::remove_file(&gitignore_path).map_err(|e| e.to_string())?;
+        Some(backup)
+    } else {
+        None
+    };
+
+    let client_id_path = workdir.join(".solomd-sync").join("client_id");
+    let client_id_backup = if tracks_client_id && client_id_path.is_file() {
+        let backup = bootstrap_backup_path(repo, "client_id.local")?;
+        fs::copy(&client_id_path, &backup).map_err(|e| e.to_string())?;
+        fs::remove_file(&client_id_path).map_err(|e| e.to_string())?;
+        Some(backup)
+    } else {
+        None
+    };
+
+    let mut checkout = git2::build::CheckoutBuilder::new();
+    checkout.safe();
+    if let Err(error) = repo.checkout_tree(upstream_commit.as_object(), Some(&mut checkout)) {
+        if let Some(local) = local_gitignore.as_deref() {
+            let current = match fs::read_to_string(&gitignore_path) {
+                Ok(current) => current,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(restore) => {
+                    return Err(format!(
+                        "checkout failed: {error}; reading .gitignore for restoration failed: {restore}"
+                    ));
+                }
+            };
+            fs::write(&gitignore_path, merge_gitignore_contents(&current, local)).map_err(
+                |restore| {
+                    format!("checkout failed: {error}; restoring .gitignore failed: {restore}")
+                },
+            )?;
+        }
+        if let Some(backup) = client_id_backup.as_ref() {
+            if !client_id_path.exists() {
+                fs::copy(backup, &client_id_path).map_err(|restore| {
+                    format!(
+                        "checkout failed: {error}; restoring the local client ID failed: {restore}; backup: {}",
+                        backup.display()
+                    )
+                })?;
+            }
+        }
+        return Err(format!(
+            "checkout of remote branch '{branch_name}' stopped to protect local files: {error}"
+        ));
+    }
+
+    if let Some(local) = local_gitignore.as_deref() {
+        let remote = if gitignore_path.exists() {
+            fs::read_to_string(&gitignore_path).map_err(|e| e.to_string())?
+        } else {
+            String::new()
+        };
+        fs::write(&gitignore_path, merge_gitignore_contents(&remote, local))
+            .map_err(|e| e.to_string())?;
+    }
+    if exclude_workspace_metadata {
+        ensure_gitignore_excludes_solomd(workdir)?;
+    }
+    if let Some(backup) = gitignore_backup {
+        fs::remove_file(backup).map_err(|e| e.to_string())?;
+    }
+
+    repo.branch(&branch_name, &upstream_commit, false)
+        .map_err(|e| e.to_string())?;
+    repo.set_head(&format!("refs/heads/{branch_name}"))
+        .map_err(|e| e.to_string())?;
+    let mut branch = repo
+        .find_branch(&branch_name, git2::BranchType::Local)
+        .map_err(|e| e.to_string())?;
+    branch
+        .set_upstream(Some(&format!("origin/{branch_name}")))
+        .map_err(|e| e.to_string())?;
+
+    Ok(branch_name)
+}
+
+fn head_is_unborn(repo: &Repository) -> Result<bool, String> {
+    match repo.head() {
+        Ok(_) => Ok(false),
+        Err(error) if error.code() == git2::ErrorCode::UnbornBranch => Ok(true),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 fn open_or_init_repo(workspace: &Path) -> Result<Repository, String> {
@@ -620,7 +821,8 @@ pub async fn github_link_workspace(
         if repo.find_remote("origin").is_ok() {
             repo.remote_delete("origin").map_err(|e| e.to_string())?;
         }
-        repo.remote("origin", &remote_url).map_err(|e| e.to_string())?;
+        repo.remote("origin", &remote_url)
+            .map_err(|e| e.to_string())?;
 
         let cfg = SyncConfig {
             remote_url: remote_url.clone(),
@@ -1475,6 +1677,15 @@ pub fn github_pull_inner(folder: String, token: String) -> Result<PullResult, St
         // repo is still on libgit2's default `master` fetches the nonexistent
         // `origin/master` forever while every other device pushes to `main`.
         normalize_master_to_main(&repo);
+        if head_is_unborn(&repo)? {
+            bootstrap_unborn_branch(&repo, &token, !cfg.encrypted)?;
+            stamp_pull(&workspace);
+            finalize_decrypt(&cfg, &workspace)?;
+            return Ok(PullResult {
+                kind: "fast_forward".into(),
+                conflicts: vec![],
+            });
+        }
         let head = repo.head().map_err(|e| e.to_string())?;
         let branch_name = head
             .shorthand()
@@ -1551,7 +1762,16 @@ pub fn github_pull_inner(folder: String, token: String) -> Result<PullResult, St
         }
 
         if analysis.0.is_fast_forward() {
-            // FF: move HEAD to the upstream commit and check out the tree.
+            // Check out safely before moving HEAD: an untracked local file
+            // must never be overwritten by a remote fast-forward.
+            let mut checkout = git2::build::CheckoutBuilder::new();
+            checkout.safe();
+            let upstream_tree_commit = repo
+                .find_commit(upstream_commit.id())
+                .map_err(|e| e.to_string())?;
+            repo.checkout_tree(upstream_tree_commit.as_object(), Some(&mut checkout))
+                .map_err(|e| format!("fast-forward stopped to protect local files: {e}"))?;
+
             let mut head_ref = repo
                 .find_reference(&format!("refs/heads/{}", branch_name))
                 .map_err(|e| e.to_string())?;
@@ -1560,8 +1780,6 @@ pub fn github_pull_inner(folder: String, token: String) -> Result<PullResult, St
                 .set_target(upstream_oid, "fast-forward via SoloMD GitHub sync")
                 .map_err(|e| e.to_string())?;
             repo.set_head(&format!("refs/heads/{}", branch_name))
-                .map_err(|e| e.to_string())?;
-            repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
                 .map_err(|e| e.to_string())?;
             stamp_pull(&workspace);
             finalize_decrypt(&cfg, &workspace)?;

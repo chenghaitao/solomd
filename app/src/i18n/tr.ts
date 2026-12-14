@@ -38,6 +38,7 @@ export const tr: I18n = {
     copy: 'Kopyala',
     paste: 'Yapıştır',
     selectAll: 'Tümünü Seç',
+    selectTable: 'Tabloyu Seç',
     toggleTheme: 'Temayı değiştir',
     toggleFileTree: 'Dosya ağacını aç/kapat',
     toggleOutline: 'Anahattı aç/kapat',

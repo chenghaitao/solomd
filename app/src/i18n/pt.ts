@@ -40,6 +40,7 @@ export const pt: I18n = {
     copy: 'Copiar',
     paste: 'Colar',
     selectAll: 'Selecionar tudo',
+    selectTable: 'Selecionar tabela',
     toggleTheme: 'Alternar tema',
     toggleFileTree: 'Alternar árvore de arquivos',
     toggleOutline: 'Alternar sumário',

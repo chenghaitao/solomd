@@ -38,6 +38,7 @@ export const ko: I18n = {
     copy: '복사',
     paste: '붙여넣기',
     selectAll: '모두 선택',
+    selectTable: '표 선택',
     toggleTheme: '테마 전환',
     toggleFileTree: '파일 트리 토글',
     toggleOutline: '개요 토글',

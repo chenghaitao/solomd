@@ -959,6 +959,7 @@ function onPreviewSearchEvent(e: Event) {
     ref="contentEl"
     class="pane-content"
     :class="{
+      'pane-content--split': isSplit,
       'pane-content--distinct': settings.distinctSplitPanes && showEditor && showPreview,
     }"
   >
@@ -1064,10 +1065,11 @@ function onPreviewSearchEvent(e: Event) {
 .pane--preview :deep(.split-hover-block) {
   background: color-mix(in srgb, var(--accent) 8%, transparent);
   border-radius: 4px;
-  box-shadow: -3px 0 0 0 color-mix(in srgb, var(--accent) 45%, transparent);
+  background-clip: padding-box;
+  box-shadow: inset 3px 0 0 0 color-mix(in srgb, var(--accent) 45%, transparent);
   transition: background 0.1s ease-out;
 }
-.pane--editor + .pane--preview {
+.pane-content--split > .pane--editor + .pane--preview {
   border-left: var(--bd-hair);
 }
 /* The divider is the line between the panes now; without this the preview

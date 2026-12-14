@@ -39,6 +39,7 @@ export const zh: I18n = {
     copy: '复制',
     paste: '粘贴',
     selectAll: '全选',
+    selectTable: '全选表格',
     toggleTheme: '切换主题',
     toggleFileTree: '切换文件树',
     toggleOutline: '切换大纲',

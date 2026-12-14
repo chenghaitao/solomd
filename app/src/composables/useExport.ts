@@ -49,7 +49,7 @@ import { useSettingsStore, themeFamily } from '../stores/settings';
 import { useToastsStore } from '../stores/toasts';
 // Fork addition: rasterizes ```mermaid fences for the clipboard path below —
 // see lib/diagram-export.ts.
-import { inlineDiagramsInHtml } from '../lib/diagram-export';
+import { inlineDiagramsInHtml, inlineTldrawInHtml } from '../lib/diagram-export';
 import { useWorkspaceIndexStore } from '../stores/workspaceIndex';
 import { expandNoteEmbedsInMarkdown, type EmbedIndexEntry } from '../lib/note-embed';
 import {
@@ -633,10 +633,15 @@ export function useExport() {
       imageRoot,
       ctx.filePath,
     );
+    const printTheme = settings.printTheme || 'light';
+    const bodyWithWhiteboards = await inlineTldrawInHtml(body, {
+      whiteboardTheme: {
+        colorScheme: printTheme === 'dark' ? 'dark' : 'light',
+        locale: settings.language || 'en',
+      },
+    });
 
     // Print palette, independent of the app theme (see mountPrintOverlay).
-    const printTheme = settings.printTheme || 'light';
-
     // v2.5 F3: inject @page / @media print stylesheet derived from
     // Settings → PDF defaults + per-doc `pdf:` front matter override.
     // When the user has never touched Settings AND the doc has no
@@ -655,7 +660,7 @@ export function useExport() {
       isWindowsDesktop() && !directPath ? buildWindowsPrintFrameStyle(pdfOpts) : '',
     ].filter(Boolean).join('\n');
     const { overlay: printOverlay, content: printContent, cleanup } = mountPrintOverlay(
-      body,
+      bodyWithWhiteboards,
       printTheme,
       printCss,
       undefined,
@@ -829,7 +834,8 @@ export function useExport() {
     if (!src) return;
     await loadRenderDeps();
     const { buildWordClipboardHtml } = await import('../lib/word-clipboard');
-    const wordHtml = buildWordClipboardHtml(renderMarkdown(src.source));
+    const rendered = await inlineTldrawInHtml(renderMarkdown(src.source), { asPng: true });
+    const wordHtml = buildWordClipboardHtml(rendered);
     const plain = stripMarkdown(src.source);
     const okMsg = t(src.isSelection ? 'toast.copiedSelectionAsWord' : 'toast.copiedAsWord');
     if (hasNativeClipboardWrite()) {
@@ -1194,6 +1200,10 @@ export function useExport() {
       if (format === 'epub' || format === 'odt' || format === 'rtf') {
         const { renderMermaidFencesInMarkdown } = await import('../lib/diagram-export');
         cleanedMarkdown = await renderMermaidFencesInMarkdown(cleanedMarkdown);
+      }
+      if (format === 'epub' || format === 'odt' || format === 'latex' || format === 'rtf') {
+        const { renderTldrawFencesInMarkdown } = await import('../lib/diagram-export');
+        cleanedMarkdown = await renderTldrawFencesInMarkdown(cleanedMarkdown);
       }
       const extraArgs: string[] = [
         buildPandocFromArg(settings.markdownHardBreaks),

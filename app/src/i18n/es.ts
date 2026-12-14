@@ -38,6 +38,7 @@ export const es: I18n = {
     copy: 'Copiar',
     paste: 'Pegar',
     selectAll: 'Seleccionar todo',
+    selectTable: 'Seleccionar tabla',
     toggleTheme: 'Alternar tema',
     toggleFileTree: 'Alternar árbol de archivos',
     toggleOutline: 'Alternar esquema',

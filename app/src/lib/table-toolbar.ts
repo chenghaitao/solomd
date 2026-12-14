@@ -66,9 +66,17 @@ export interface TableToolbarState {
   model: TableModel;
   row: number;
   col: number;
+  selection?: TableCellSelection;
   /** Identifies the caret position, so a re-render that did not move it does
    *  not count as a change (see TableToolbar.vue's dismissal). */
   key: string;
+}
+
+export interface TableCellSelection {
+  r1: number;
+  c1: number;
+  r2: number;
+  c2: number;
 }
 
 /** A line that could be part of a pipe table — same test as
@@ -178,6 +186,7 @@ export function applyTableAction(
   action: TableAction,
   row: number,
   col: number,
+  selection?: TableCellSelection,
 ): TableModel {
   const at = bodyRow(row, model);
   switch (action) {
@@ -188,6 +197,13 @@ export function applyTableAction(
     case 'row-delete':
       // The header is not a row the user can delete: there is no reasonable
       // answer to "which one", so the button is off there rather than guessing.
+      if (selection) {
+        const first = Math.max(0, Math.min(selection.r1, selection.r2));
+        const last = Math.min(model.rows.length - 1, Math.max(selection.r1, selection.r2));
+        if (last < first) return model;
+        const rows = model.rows.filter((_, index) => index < first || index > last);
+        return { ...model, rows };
+      }
       return row < 0 ? model : deleteRow(model, row);
     case 'row-up':
       return row < 0 ? model : moveRow(model, row, row - 1);
@@ -198,6 +214,14 @@ export function applyTableAction(
     case 'col-right':
       return insertColumn(model, col + 1);
     case 'col-delete':
+      if (selection) {
+        const first = Math.max(0, Math.min(selection.c1, selection.c2));
+        const last = Math.min(model.header.length - 1, Math.max(selection.c1, selection.c2));
+        if (last < first || last - first + 1 >= model.header.length) return model;
+        let next = model;
+        for (let index = last; index >= first; index--) next = deleteColumn(next, index);
+        return next;
+      }
       return deleteColumn(model, col);
     case 'col-move-left':
       return moveColumn(model, col, col - 1);
@@ -248,17 +272,28 @@ export function tableActionEnabled(
   action: TableAction,
   row: number,
   col: number,
+  selection?: TableCellSelection,
 ): boolean {
   const rows = model.rows.length;
   const cols = model.header.length;
   switch (action) {
     case 'row-delete':
+      if (selection) {
+        return Math.max(selection.r1, selection.r2) >= 0 &&
+          Math.min(rows - 1, Math.max(selection.r1, selection.r2)) >=
+            Math.max(0, Math.min(selection.r1, selection.r2));
+      }
       return row >= 0 && rows > 0;
     case 'row-up':
       return row > 0;
     case 'row-down':
       return row >= 0 && row < rows - 1;
     case 'col-delete':
+      if (selection) {
+        const first = Math.max(0, Math.min(selection.c1, selection.c2));
+        const last = Math.min(cols - 1, Math.max(selection.c1, selection.c2));
+        return last >= first && last - first + 1 < cols;
+      }
       return cols > 1;
     case 'col-move-left':
       return col > 0;

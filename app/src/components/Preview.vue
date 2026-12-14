@@ -2052,6 +2052,7 @@ defineExpose({ scrollToLine, openSearch });
 :where(.preview-content) .preview-split-hover {
   background: color-mix(in srgb, var(--accent-soft) 32%, transparent);
   border-radius: 4px;
+  background-clip: padding-box;
   transition: background 0.12s ease;
 }
 </style>

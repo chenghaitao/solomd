@@ -114,6 +114,21 @@ test('row operations act on the caret row', () => {
   assert.equal(applyTableAction(model, 'row-delete', -1, 0), model);
 });
 
+test('row and column delete use the selected cell range', () => {
+  const model = parseTable(
+    '| a | b | c |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n| 7 | 8 | 9 |',
+  );
+  assert.ok(model);
+  const rowSelection = { r1: 0, c1: 0, r2: 1, c2: 2 };
+  assert.deepEqual(applyTableAction(model, 'row-delete', 0, 0, rowSelection).rows, [['7', '8', '9']]);
+  assert.equal(tableActionEnabled(model, 'row-delete', 0, 0, { r1: -1, c1: 0, r2: -1, c2: 2 }), false);
+
+  const colSelection = { r1: -1, c1: 1, r2: 2, c2: 2 };
+  assert.deepEqual(applyTableAction(model, 'col-delete', 0, 0, colSelection).header, ['a']);
+  assert.deepEqual(applyTableAction(model, 'col-delete', 0, 0, colSelection).rows, [['1'], ['4'], ['7']]);
+  assert.equal(tableActionEnabled(model, 'col-delete', 0, 0, { r1: 0, c1: 0, r2: 2, c2: 2 }), false);
+});
+
 test('column operations act on the caret column', () => {
   const model = parseTable('| a | b |\n| --- | --- |\n| 1 | 2 |');
   assert.ok(model);

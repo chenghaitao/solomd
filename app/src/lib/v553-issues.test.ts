@@ -28,6 +28,7 @@ import {
 } from './obsidian-wikilinks.ts';
 import { renderMarkdown } from './markdown.ts';
 import { findHtmlBlockEnd } from './html-live-render.ts';
+import { renderTldrawFencesInMarkdown } from './diagram-export.ts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const appSrc = resolve(__dirname, '..');
@@ -636,6 +637,57 @@ describe('#855 — Mod+U underlines inside the CodeMirror pane', () => {
     const editor = readFileSync(resolve(appSrc, 'components/Editor.vue'), 'utf8');
     assert.match(editor, /key:\s*'Mod-u'/);
     assert.match(editor, /applyFormatKind\('underline'\)/);
-    assert.match(editor, /key:\s*'Mod-u',[\s\S]{0,200}?preventDefault:\s*true/);
+    assert.match(editor, /key:\s*'Mod-u',[\s\S]{0,300}?preventDefault:\s*true/);
+    assert.match(editor, /\.\.\.historyKeymap/);
+    assert.match(editor, /underlineUsesModU/);
+  });
+});
+
+describe('#868 — the selected global-search result is visibly highlighted', () => {
+  it('marks the active result semantically and visually', () => {
+    const search = readFileSync(resolve(appSrc, 'components/GlobalSearch.vue'), 'utf8');
+    assert.match(search, /aria-current="item\.idx === selectedIdx \? 'true' : undefined"/);
+    assert.match(search, /\.sp__hit--active\s*\{[\s\S]*?box-shadow:\s*inset 3px 0/);
+  });
+});
+
+describe('#869 — Escape leaves the persistent global-search pane open', () => {
+  it('does not close the pane from its own input or the app-wide Escape handler', () => {
+    const search = readFileSync(resolve(appSrc, 'components/GlobalSearch.vue'), 'utf8');
+    const app = readFileSync(resolve(appSrc, 'App.vue'), 'utf8');
+    assert.doesNotMatch(search, /e\.key === 'Escape'[\s\S]{0,100}?emit\('close'\)/);
+    assert.doesNotMatch(app, /else if \(searchOpen\.value\) searchOpen\.value = false/);
+  });
+});
+
+describe('#871 — split hover highlight and preview divider', () => {
+  it('keeps the editor divider for split view only and clips the accent rail to the rounded highlight', () => {
+    const pane = readFileSync(resolve(appSrc, 'components/PaneContent.vue'), 'utf8');
+    assert.match(pane, /'pane-content--split': isSplit/);
+    assert.match(pane, /\.pane-content--split > \.pane--editor \+ \.pane--preview/);
+    assert.match(pane, /box-shadow:\s*inset 3px 0 0 0/);
+  });
+});
+
+describe('#870 — tldraw whiteboards are rendered in document exports', () => {
+  it('converts non-empty board fences to PNG data URIs and preserves surrounding Markdown', async () => {
+    const source = 'before\n\n```tldraw id="board-1"\n{"snapshot":"test"}\n```\n\nafter';
+    const converted = await renderTldrawFencesInMarkdown(source, async (snapshot) => {
+      assert.equal(snapshot, '{"snapshot":"test"}');
+      return { data: Uint8Array.of(1, 2, 3), width: 1, height: 1 };
+    });
+    assert.equal(converted, 'before\n\n![](data:image/png;base64,AQID)\n\nafter');
+
+    const diagram = readFileSync(resolve(appSrc, 'lib/diagram-export.ts'), 'utf8');
+    const htmlExport = readFileSync(resolve(appSrc, 'lib/html-export.ts'), 'utf8');
+    const docxExport = readFileSync(resolve(appSrc, 'lib/docx-export.ts'), 'utf8');
+    const pdfExport = readFileSync(resolve(appSrc, 'lib/pdf-export.ts'), 'utf8');
+    const imageExport = readFileSync(resolve(appSrc, 'lib/image-export.ts'), 'utf8');
+    assert.match(diagram, /inlineTldrawInHtml/);
+    assert.match(htmlExport, /inlineDiagramsInHtml\(withImages/);
+    assert.match(docxExport, /renderTldrawFencesInMarkdown/);
+    assert.match(pdfExport, /inlineTldrawInHtml/);
+    assert.match(imageExport, /inlineTldrawInHtml/);
+    assert.match(imageExport, /inlineTldrawInHtml\(page\.innerHTML,\s*\{\s*asPng:\s*true/);
   });
 });

@@ -38,6 +38,7 @@ export const ja: I18n = {
     copy: 'コピー',
     paste: '貼り付け',
     selectAll: 'すべて選択',
+    selectTable: '表を選択',
     toggleTheme: 'テーマ切替',
     toggleFileTree: 'ファイルツリー切替',
     toggleOutline: 'アウトライン切替',

@@ -230,7 +230,7 @@ function toggleMore() {
 function enabled(action: TableAction): boolean {
   const s = state.value;
   if (!s) return false;
-  return tableActionEnabled(s.model, action, s.row, s.col);
+  return tableActionEnabled(s.model, action, s.row, s.col, s.selection);
 }
 
 /** Alignment currently on the caret's column, so the buttons show pressed. */

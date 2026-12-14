@@ -38,6 +38,7 @@ export const nl: I18n = {
     copy: 'Kopiëren',
     paste: 'Plakken',
     selectAll: 'Alles selecteren',
+    selectTable: 'Tabel selecteren',
     toggleTheme: 'Thema wisselen',
     toggleFileTree: 'Bestandsboom aan/uit',
     toggleOutline: 'Overzicht aan/uit',

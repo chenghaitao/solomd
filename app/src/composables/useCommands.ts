@@ -20,9 +20,12 @@ import {
   reportSyncAuthIssue,
   type SyncIssueChannel,
 } from '../lib/sync-auth-guide';
-// opencc-js + pinyin-pro are dictionaries, not code; loading them at startup
-// cost every launch for a command most users never run.
-const loadChineseConvert = () => import('../lib/chinese-convert');
+// Large conversion dictionaries are loaded only for the command that needs them.
+const loadSimplifiedToTraditional = async () =>
+  (await import('../lib/chinese-s2t')).simplifiedToTraditional;
+const loadTraditionalToSimplified = async () =>
+  (await import('../lib/chinese-t2s')).traditionalToSimplified;
+const loadPinyin = () => import('../lib/chinese-pinyin');
 import { cleanAIArtifacts, stripMarkdownToPlain } from '../lib/clean-ai';
 import { openWelcomeTour, openWelcomeTourDoc } from '../lib/welcome-tour';
 import { formatMarkdown } from '../lib/markdown-format';
@@ -194,10 +197,10 @@ export function useCommands(): Command[] {
 
   /** Same, for the transforms whose dictionaries are loaded on demand. */
   async function transformActiveLazy(
-    pick: (m: typeof import('../lib/chinese-convert')) => (s: string) => string,
+    loadTransform: () => Promise<(s: string) => string>,
     successMsg: string,
   ) {
-    transformActive(pick(await loadChineseConvert()), successMsg);
+    transformActive(await loadTransform(), successMsg);
   }
 
   function buildUserPluginCommands(): Command[] {
@@ -444,12 +447,12 @@ export function useCommands(): Command[] {
       id: 'cn.s2t',
       title: 'Chinese: Simplified → Traditional',
       hint: 'Convert document content',
-      run: () => transformActiveLazy((m) => m.simplifiedToTraditional, 'Converted to Traditional'),
+      run: () => transformActiveLazy(loadSimplifiedToTraditional, 'Converted to Traditional'),
     },
     {
       id: 'cn.t2s',
       title: 'Chinese: Traditional → Simplified',
-      run: () => transformActiveLazy((m) => m.traditionalToSimplified, 'Converted to Simplified'),
+      run: () => transformActiveLazy(loadTraditionalToSimplified, 'Converted to Simplified'),
     },
     {
       id: 'cn.copyPinyin',
@@ -459,7 +462,7 @@ export function useCommands(): Command[] {
           toasts.warning('No active document');
           return;
         }
-        const { pinyin } = await loadChineseConvert();
+        const { pinyin } = await loadPinyin();
         const t = freshActiveTab();
         if (!t) return;
         await writeText(pinyin(t.content));

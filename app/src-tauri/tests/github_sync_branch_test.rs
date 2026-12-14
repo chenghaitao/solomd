@@ -50,6 +50,10 @@ fn file_url(path: &Path) -> String {
     format!("file://{p}")
 }
 
+fn read_text(path: impl AsRef<Path>) -> String {
+    fs::read_to_string(path).unwrap().replace("\r\n", "\n")
+}
+
 fn write_sync_json(folder: &Path, remote_url: &str) {
     let cfg_dir = folder.join(".solomd");
     fs::create_dir_all(&cfg_dir).unwrap();
@@ -105,6 +109,33 @@ fn seed_remote(bare_url: &str, remote_branch: &str) -> git2::Oid {
     x
 }
 
+fn seed_bootstrap_remote(remote_branch: &str) -> (PathBuf, String) {
+    let bare = fresh("bootstrap-bare");
+    let bare_repo = Repository::init_bare(&bare).unwrap();
+    let seeder = fresh("bootstrap-seeder");
+    let repo = Repository::init(&seeder).unwrap();
+    let mut cfg = repo.config().unwrap();
+    cfg.set_str("user.name", "Test").ok();
+    cfg.set_str("user.email", "test@local").ok();
+    fs::create_dir_all(seeder.join(".solomd-sync")).unwrap();
+    fs::write(seeder.join(".gitignore"), ".remote-ignore\n").unwrap();
+    fs::write(seeder.join(".solomd-sync/client_id"), "remote-id").unwrap();
+    commit_file(&repo, &seeder, "note.md", "remote note\n", "remote");
+    let url = file_url(&bare);
+    repo.remote("origin", &url).unwrap();
+    repo.find_remote("origin")
+        .unwrap()
+        .push(
+            &[format!("refs/heads/master:refs/heads/{remote_branch}").as_str()],
+            None,
+        )
+        .unwrap();
+    bare_repo
+        .set_head(&format!("refs/heads/{remote_branch}"))
+        .unwrap();
+    (bare, url)
+}
+
 /// Create a device workspace whose local repo sits on `local_branch` at
 /// commit X (one commit behind the remote), the way a second linked device
 /// looks after the first device pushed an update.
@@ -149,7 +180,7 @@ fn pull_normalizes_local_master_when_remote_has_main() {
     let r = github_pull_inner(dev.to_string_lossy().into_owned(), "ignored".into())
         .expect("pull from a master-stuck device must succeed against a main remote");
     assert_eq!(r.kind, "fast_forward");
-    assert_eq!(fs::read_to_string(dev.join("note.md")).unwrap(), "version Y\n");
+    assert_eq!(read_text(dev.join("note.md")), "version Y\n");
 
     // The local branch converged on `main`, same as push would have done.
     let repo = Repository::open(&dev).unwrap();
@@ -168,8 +199,68 @@ fn pull_falls_back_to_remote_master_for_legacy_repos() {
     let r = github_pull_inner(dev.to_string_lossy().into_owned(), "ignored".into())
         .expect("pull must fall back to origin/master when the remote has no main");
     assert_eq!(r.kind, "fast_forward");
-    assert_eq!(fs::read_to_string(dev.join("note.md")).unwrap(), "version Y\n");
+    assert_eq!(read_text(dev.join("note.md")), "version Y\n");
 
     let repo = Repository::open(&dev).unwrap();
     assert_eq!(repo.head().unwrap().shorthand(), Some("main"));
+}
+
+#[test]
+fn pull_bootstraps_an_unborn_workspace_from_the_remote_default_branch() {
+    let (_bare, bare_url) = seed_bootstrap_remote("main");
+    let dev = fresh("unborn");
+    let repo = Repository::init(&dev).unwrap();
+    repo.remote("origin", &bare_url).unwrap();
+    fs::create_dir_all(dev.join(".solomd-sync")).unwrap();
+    fs::write(dev.join(".solomd-sync/client_id"), "local-id").unwrap();
+    write_sync_json(&dev, &bare_url);
+    fs::write(dev.join(".gitignore"), ".local-ignore\n.solomd/\n").unwrap();
+
+    let result = github_pull_inner(dev.to_string_lossy().into_owned(), "ignored".into())
+        .expect("an unborn workspace should adopt the remote default branch");
+    assert_eq!(result.kind, "fast_forward");
+    assert_eq!(read_text(dev.join("note.md")), "remote note\n");
+    assert_eq!(
+        fs::read_to_string(dev.join(".solomd-sync/client_id")).unwrap(),
+        "remote-id"
+    );
+
+    let merged_gitignore = fs::read_to_string(dev.join(".gitignore")).unwrap();
+    assert!(merged_gitignore.contains(".remote-ignore"));
+    assert!(merged_gitignore.contains(".local-ignore"));
+    assert!(merged_gitignore.contains(".solomd/"));
+    assert!(merged_gitignore.contains(".solomd-sync/"));
+
+    let repo = Repository::open(&dev).unwrap();
+    assert_eq!(repo.head().unwrap().shorthand(), Some("main"));
+    assert_eq!(
+        fs::read_to_string(repo.path().join("solomd-bootstrap-backup/client_id.local")).unwrap(),
+        "local-id"
+    );
+}
+
+#[test]
+fn pull_does_not_overwrite_untracked_user_files_during_bootstrap() {
+    let (_bare, bare_url) = seed_bootstrap_remote("main");
+    let dev = fresh("unborn-conflict");
+    let repo = Repository::init(&dev).unwrap();
+    repo.remote("origin", &bare_url).unwrap();
+    write_sync_json(&dev, &bare_url);
+    fs::write(dev.join("note.md"), "local note\n").unwrap();
+
+    let result = github_pull_inner(dev.to_string_lossy().into_owned(), "ignored".into());
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("pull should not overwrite an untracked note"),
+    };
+    assert!(error.contains("protect local files"));
+    assert_eq!(
+        fs::read_to_string(dev.join("note.md")).unwrap(),
+        "local note\n"
+    );
+    let head_error = match Repository::open(&dev).unwrap().head() {
+        Err(error) => error,
+        Ok(_) => panic!("the remote branch must not be assigned after a failed checkout"),
+    };
+    assert_eq!(head_error.code(), git2::ErrorCode::UnbornBranch);
 }

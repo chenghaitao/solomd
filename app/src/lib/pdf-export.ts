@@ -13,6 +13,7 @@
 
 // @ts-ignore — html2pdf.js ships no types
 import { renderMermaidCached } from './mermaid-lazy';
+import { inlineTldrawInHtml } from './diagram-export';
 import { sanitizeModernColors } from './export-colors';
 import { renderMarkdown, extractImageRoot } from './markdown';
 import { loadRenderDeps } from './render-deps';
@@ -325,6 +326,19 @@ const PDF_CSS = `
   .pdf-page .katex:not(.katex-display .katex):has(.mfrac) {
     display: inline-block;
     margin: 0.2em 0;
+  }
+  .pdf-page .whiteboard-block {
+    display: flex;
+    justify-content: center;
+    margin: 1.5em 0;
+    padding: 8px;
+    border: 1px solid #d0d7de;
+    border-radius: 8px;
+  }
+  .pdf-page .whiteboard-block svg,
+  .pdf-page .whiteboard-block img {
+    max-width: 100%;
+    height: auto;
   }
 `;
 
@@ -1040,6 +1054,7 @@ export async function capturePdfRaster(
   try {
     // Render any Mermaid blocks before capture.
     await processMermaidBlocks(page);
+    page.innerHTML = await inlineTldrawInHtml(page.innerHTML);
     // PlantUML diagrams (#163) — before inlining, so their server SVGs get
     // the same treatment as any other remote image.
     await renderPlantumlForExport(page, plantumlServer);

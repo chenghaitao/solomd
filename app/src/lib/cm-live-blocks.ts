@@ -453,7 +453,14 @@ import {
   type EmbedIndexEntry,
   type ResolvedNoteEmbed,
 } from './note-embed';
-import { parseTable, type TableModel } from './markdown-table';
+import {
+  insertColumn,
+  insertRow,
+  parseTable,
+  serializeTable,
+  setCell,
+  type TableModel,
+} from './markdown-table';
 import {
   HEADER_ROW,
   applyCellEdit,
@@ -1004,11 +1011,31 @@ export interface ActiveTableCellSession {
   wrapEl: HTMLElement;
   /** Returns the up-to-date TableModel including any un-flushed edits in the active cell. */
   getCurrentModel: () => TableModel | null;
+  copyText: () => string;
+  cut: () => string;
+  pasteText: (text: string) => boolean;
+  /** Selects every cell in this table, committing an active cell edit first. */
+  selectTable: () => void;
   /** Cancels pending blur commit (e.g. when a TableToolbar button is about to replace the whole table). */
   cancelCommit: () => void;
 }
 
+export interface ActiveTableCellRangeSession {
+  from: number;
+  to: number;
+  range: { r1: number; c1: number; r2: number; c2: number };
+  tableEl: HTMLTableElement;
+  wrapEl: HTMLElement;
+  getCurrentModel: () => TableModel | null;
+  selectAll: () => void;
+  copyText: () => string;
+  cut: () => string;
+  pasteText: (text: string) => boolean;
+}
+
 let activeTableCellSession: ActiveTableCellSession | null = null;
+let activeTableCellRangeSession: ActiveTableCellRangeSession | null = null;
+let pendingTableRangeSelection: { from: number; at: number } | null = null;
 
 export function getActiveTableCellSession(
   root?: HTMLElement | null,
@@ -1021,6 +1048,17 @@ export function getActiveTableCellSession(
     return null;
   }
   return activeTableCellSession;
+}
+
+export function getActiveTableCellRangeSession(
+  root?: HTMLElement | null,
+): ActiveTableCellRangeSession | null {
+  if (!activeTableCellRangeSession || !activeTableCellRangeSession.wrapEl.isConnected) {
+    activeTableCellRangeSession = null;
+    return null;
+  }
+  if (root && !root.contains(activeTableCellRangeSession.wrapEl)) return null;
+  return activeTableCellRangeSession;
 }
 
 export function requestTableCellFocus(from: number, row: number, col: number): void {
@@ -1155,6 +1193,9 @@ export function bindDomTableCellEditor(
 
   const syncSession = () => {
     if (active) {
+      if (activeTableCellRangeSession?.wrapEl === wrap) {
+        activeTableCellRangeSession = null;
+      }
       activeTableCellSession = {
         from: adapter.from,
         to: adapter.to,
@@ -1164,6 +1205,58 @@ export function bindDomTableCellEditor(
         tableEl: table,
         wrapEl: wrap,
         getCurrentModel,
+        copyText: () => {
+          const m = getCurrentModel();
+          if (!m || !active) return '';
+          const selection = window.getSelection();
+          if (selection && !selection.isCollapsed && selection.rangeCount > 0) {
+            const range = selection.getRangeAt(0);
+            if (active.cell.contains(range.commonAncestorContainer)) return selection.toString();
+          }
+          return cellText(m, active.row, active.col);
+        },
+        cut: () => {
+          const m = getCurrentModel();
+          const current = active;
+          if (!m || !current || adapter.isReadOnly()) return '';
+          const selection = window.getSelection();
+          if (selection && !selection.isCollapsed && selection.rangeCount > 0) {
+            const range = selection.getRangeAt(0);
+            if (current.cell.contains(range.commonAncestorContainer)) {
+              const copied = selection.toString();
+              range.deleteContents();
+              commit({ row: current.row, col: current.col });
+              return copied;
+            }
+          }
+          const copied = cellText(m, current.row, current.col);
+          current.cell.textContent = '';
+          commit({ row: current.row, col: current.col });
+          return copied;
+        },
+        pasteText: (text: string) => {
+          const current = active;
+          if (!getCurrentModel() || !current || adapter.isReadOnly() || !text) return false;
+          const selection = window.getSelection();
+          if (selection && selection.rangeCount > 0) {
+            const range = selection.getRangeAt(0);
+            if (current.cell.contains(range.commonAncestorContainer)) {
+              range.deleteContents();
+              const inserted = document.createTextNode(text.replace(/\r\n?/g, '\n'));
+              range.insertNode(inserted);
+              range.setStartAfter(inserted);
+              range.collapse(true);
+              selection.removeAllRanges();
+              selection.addRange(range);
+              commit({ row: current.row, col: current.col });
+              return true;
+            }
+          }
+          current.cell.textContent = text;
+          commit({ row: current.row, col: current.col });
+          return true;
+        },
+        selectTable: selectAllCells,
         cancelCommit: () => {
           suppressCommit = true;
           leave();
@@ -1310,6 +1403,10 @@ export function bindDomTableCellEditor(
     for (const el of Array.from(wrap.querySelectorAll('.cm-live-table__cell--selected'))) {
       el.classList.remove('cm-live-table__cell--selected');
     }
+    if (activeTableCellRangeSession?.wrapEl === wrap) {
+      activeTableCellRangeSession = null;
+      notifySession();
+    }
   };
 
   const applyCellRangeHighlight = () => {
@@ -1334,6 +1431,133 @@ export function bindDomTableCellEditor(
     wrap.focus({ preventScroll: true });
   };
 
+  const syncCellRangeSession = () => {
+    if (!cellRange) {
+      if (activeTableCellRangeSession?.wrapEl === wrap) {
+        activeTableCellRangeSession = null;
+        notifySession();
+      }
+      return;
+    }
+    const copyRangeText = () => {
+      const m = getCurrentModel();
+      if (!m || !cellRange) return '';
+      const rMin = Math.min(cellRange.r1, cellRange.r2);
+      const rMax = Math.max(cellRange.r1, cellRange.r2);
+      const cMin = Math.min(cellRange.c1, cellRange.c2);
+      const cMax = Math.max(cellRange.c1, cellRange.c2);
+      const lines: string[] = [];
+      for (let r = rMin; r <= rMax; r++) {
+        const values: string[] = [];
+        for (let c = cMin; c <= cMax; c++) values.push(cellText(m, r, c));
+        lines.push(values.join('\t'));
+      }
+      return lines.join('\n');
+    };
+    activeTableCellRangeSession = {
+      from: adapter.from,
+      to: adapter.to,
+      range: { ...cellRange },
+      tableEl: table,
+      wrapEl: wrap,
+      getCurrentModel,
+      selectAll: selectAllCells,
+      copyText: copyRangeText,
+      cut: () => {
+        const copied = copyRangeText();
+        const m = getCurrentModel();
+        if (!m || !cellRange || adapter.isReadOnly()) return copied;
+        let next = m;
+        const rMin = Math.min(cellRange.r1, cellRange.r2);
+        const rMax = Math.max(cellRange.r1, cellRange.r2);
+        const cMin = Math.min(cellRange.c1, cellRange.c2);
+        const cMax = Math.max(cellRange.c1, cellRange.c2);
+        for (let r = rMin; r <= rMax; r++) {
+          for (let c = cMin; c <= cMax; c++) next = setCell(next, r, c, '');
+        }
+        if (next !== m) {
+          clearCellRange();
+          written = true;
+          const indent = /^[ \t]*/.exec(adapter.source)?.[0] ?? '';
+          const markdown = serializeTable(next)
+            .split('\n')
+            .map((line) => indent + line)
+            .join('\n');
+          const focus = { row: rMin, col: cMin };
+          pendingCellFocus = { from: adapter.from, ...focus, at: Date.now() };
+          adapter.commitMarkdown(markdown, focus);
+        }
+        return copied;
+      },
+      pasteText: (text: string) => {
+        const m = getCurrentModel();
+        if (!m || !cellRange || adapter.isReadOnly() || !text) return false;
+        const rows = text.replace(/\r\n?/g, '\n').split('\n');
+        if (rows[rows.length - 1] === '') rows.pop();
+        const matrix = rows.map((line) => line.split('\t'));
+        if (matrix.length === 0) return false;
+        const startRow = Math.min(cellRange.r1, cellRange.r2);
+        const startCol = Math.min(cellRange.c1, cellRange.c2);
+        let next = m;
+        for (let r = 0; r < matrix.length; r++) {
+          const targetRow = startRow + r;
+          while (targetRow >= 0 && targetRow >= next.rows.length) {
+            next = insertRow(next, next.rows.length);
+          }
+          for (let c = 0; c < matrix[r].length; c++) {
+            const targetCol = startCol + c;
+            while (targetCol >= next.header.length) next = insertColumn(next, next.header.length);
+            next = setCell(next, targetRow, targetCol, matrix[r][c]);
+          }
+        }
+        if (next === m) return false;
+        clearCellRange();
+        written = true;
+        const indent = /^[ \t]*/.exec(adapter.source)?.[0] ?? '';
+        const markdown = serializeTable(next)
+          .split('\n')
+          .map((line) => indent + line)
+          .join('\n');
+        const focus = { row: startRow, col: startCol };
+        pendingCellFocus = { from: adapter.from, ...focus, at: Date.now() };
+        adapter.commitMarkdown(markdown, focus);
+        return true;
+      },
+    };
+    notifySession();
+  };
+
+  const selectRange = (range: { r1: number; c1: number; r2: number; c2: number }) => {
+    cellRange = range;
+    applyCellRangeHighlight();
+    focusWrapForRange();
+    syncCellRangeSession();
+  };
+
+  const selectAllCells = () => {
+    if (active) {
+      pendingTableRangeSelection = { from: adapter.from, at: Date.now() };
+      if (commit(null)) return;
+      pendingTableRangeSelection = null;
+    }
+    const m = getCurrentModel();
+    if (!m) return;
+    selectRange({
+      r1: HEADER_ROW,
+      c1: 0,
+      r2: m.rows.length > 0 ? m.rows.length - 1 : HEADER_ROW,
+      c2: Math.max(0, m.header.length - 1),
+    });
+  };
+
+  const pendingRange = pendingTableRangeSelection;
+  if (pendingRange?.from === adapter.from) {
+    pendingTableRangeSelection = null;
+    if (Date.now() - pendingRange.at < 1500) selectAllCells();
+  } else if (pendingRange && Date.now() - pendingRange.at >= 1500) {
+    pendingTableRangeSelection = null;
+  }
+
   const begin = (ev: MouseEvent, cell: HTMLTableCellElement): DomTableBeginState => {
     if (adapter.isReadOnly()) return false;
     const row = Number(cell.dataset.row ?? HEADER_ROW);
@@ -1346,9 +1570,7 @@ export function bindDomTableCellEditor(
       if (active) commit(null);
       if (written) return 'started';
       window.getSelection?.()?.removeAllRanges();
-      cellRange = { r1: lastAnchor.row, c1: lastAnchor.col, r2: row, c2: col };
-      applyCellRangeHighlight();
-      focusWrapForRange();
+      selectRange({ r1: lastAnchor.row, c1: lastAnchor.col, r2: row, c2: col });
       return 'started';
     }
 
@@ -1420,8 +1642,7 @@ export function bindDomTableCellEditor(
               sel?.removeAllRanges();
               focusWrapForRange();
             }
-            cellRange = { r1: row, c1: col, r2: hitRow, c2: hitCol };
-            applyCellRangeHighlight();
+            selectRange({ r1: row, c1: col, r2: hitRow, c2: hitCol });
             return;
           }
         }
@@ -1475,6 +1696,7 @@ export function bindDomTableCellEditor(
               c2: Math.max(0, m.header.length - 1),
             };
             applyCellRangeHighlight();
+            syncCellRangeSession();
           }
           return;
         }

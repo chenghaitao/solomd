@@ -31,7 +31,7 @@ import {
   LineRuleType,
   Bookmark,
 } from 'docx';
-import { mermaidToPng } from './diagram-export';
+import { mermaidToPng, renderTldrawFencesInMarkdown } from './diagram-export';
 import { md, extractImageRoot, preprocessMarkdown } from './markdown';
 import { parseImageAltSize } from './md-image-url';
 import {
@@ -1971,7 +1971,9 @@ export async function markdownToDocxBlob(
   // Apply the same leniency preprocessors the HTML render path uses (malformed
   // table delimiters, list re-indent, inline-HTML blocks) so DOCX export
   // doesn't silently drop tables/lists the preview shows correctly.
-  const cleanedSource = (source ?? '').replace(/^[ \t]*\[toc\][ \t]*\r?\n?/gim, '');
+  const cleanedSource = await renderTldrawFencesInMarkdown(
+    (source ?? '').replace(/^[ \t]*\[toc\][ \t]*\r?\n?/gim, ''),
+  );
   const tokens = md.parse(preprocessMarkdown(cleanedSource), {});
   const imageRoot = extractImageRoot(source || '');
   await prefetchImages(tokens, imageRoot, filePath);

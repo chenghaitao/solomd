@@ -266,6 +266,10 @@ export function usePandocExport() {
         const { renderMermaidFencesInMarkdown } = await import('../lib/diagram-export');
         preparedInput = await renderMermaidFencesInMarkdown(preparedInput);
       }
+      if (format === 'epub' || format === 'odt' || format === 'latex' || format === 'rtf') {
+        const { renderTldrawFencesInMarkdown } = await import('../lib/diagram-export');
+        preparedInput = await renderTldrawFencesInMarkdown(preparedInput);
+      }
       let cssContent: string | null = null;
       if (format === 'epub') {
         const [{ SOLOMD_EPUB_CSS }, { exportMediaAlignCss }] = await Promise.all([
