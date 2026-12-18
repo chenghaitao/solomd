@@ -191,7 +191,7 @@ async function startDownload(): Promise<void> {
   });
   downloading.value = false;
   // 'portable' (in-place replace) also counts as a completed download.
-  downloaded.value = ok !== false;
+  downloaded.value = ok === true || ok === 'portable';
 }
 
 async function cancelDownload(): Promise<void> {

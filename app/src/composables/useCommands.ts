@@ -414,7 +414,45 @@ export function useCommands(): Command[] {
       title: 'Search in Folder…',
       shortcut: kb('search.global'),
       hint: 'Search across all .md / .txt files in the open folder',
-      run: () => window.dispatchEvent(new CustomEvent('solomd:open-global-search')),
+      run: () => window.dispatchEvent(new CustomEvent('solomd:open-global-search', { detail: { showOnly: true } })),
+    },
+    {
+      id: 'editor.findNext',
+      title: 'Find Next',
+      shortcut: kb('editor.findNext'),
+      run: () => {
+        if (
+          (settings.viewMode === 'preview' || settings.viewMode === 'reading') &&
+          tabs.activeTab?.language === 'markdown'
+        ) {
+          window.dispatchEvent(
+            new CustomEvent('solomd:preview-search', { detail: { paneId: tiles.focusedPaneId, step: 1 } }),
+          );
+          return;
+        }
+        window.dispatchEvent(
+          new CustomEvent('solomd:editor-find', { detail: { paneId: tiles.focusedPaneId, step: 1 } }),
+        );
+      },
+    },
+    {
+      id: 'editor.findPrev',
+      title: 'Find Previous',
+      shortcut: kb('editor.findPrev'),
+      run: () => {
+        if (
+          (settings.viewMode === 'preview' || settings.viewMode === 'reading') &&
+          tabs.activeTab?.language === 'markdown'
+        ) {
+          window.dispatchEvent(
+            new CustomEvent('solomd:preview-search', { detail: { paneId: tiles.focusedPaneId, step: -1 } }),
+          );
+          return;
+        }
+        window.dispatchEvent(
+          new CustomEvent('solomd:editor-find', { detail: { paneId: tiles.focusedPaneId, step: -1 } }),
+        );
+      },
     },
 
     {
@@ -545,6 +583,16 @@ export function useCommands(): Command[] {
           new CustomEvent('solomd:edit-formula', { detail: { paneId: tiles.focusedPaneId } }),
         ),
     },
+    {
+        id: 'editor.tableEditor',
+        title: 'Edit Table…',
+        shortcut: kb('editor.tableEditor'),
+        hint: 'Edit the table under the cursor as a grid — add / move / delete rows and columns, set alignment',
+        run: () =>
+          window.dispatchEvent(
+            new CustomEvent('solomd:edit-table', { detail: { paneId: tiles.focusedPaneId } }),
+          ),
+    },
 
     {
       id: 'fold.toggle',
@@ -649,6 +697,13 @@ export function useCommands(): Command[] {
       shortcut: kb('editor.caseCycle'),
       run: () => window.dispatchEvent(new CustomEvent('solomd:transform-case', { detail: { mode: 'cycle' } })),
     },
+    {
+      id: 'editor.convertPunctuation',
+      title: 'Convert Punctuation of Selection',
+      hint: 'Convert selected text to the Chinese / English punctuation style configured in Settings',
+      shortcut: kb('editor.convertPunctuation'),
+      run: () => window.dispatchEvent(new CustomEvent('solomd:editor-command', { detail: { cmd: 'convertPunctuation' } })),
+    },
     // B4 — Typora-style selection and heading commands. Editor.vue applies
     // them on whichever of its three editors the active pane runs.
     ...(
@@ -696,6 +751,13 @@ export function useCommands(): Command[] {
       title: 'Image from URL…',
       hint: 'Insert a Markdown image link for an external image URL (image host / 图床)',
       run: () => window.dispatchEvent(new CustomEvent('solomd:open-image-url-dialog')),
+    },
+
+    {
+      id: 'editor.drawing',
+      title: 'Draw image…',
+      hint: 'Open a drawing canvas (freehand + rectangle / square / circle) and insert the result as an image',
+      run: () => window.dispatchEvent(new CustomEvent('solomd:open-drawing-dialog')),
     },
 
     {

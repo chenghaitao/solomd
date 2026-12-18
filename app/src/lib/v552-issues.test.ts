@@ -221,7 +221,7 @@ describe('Discussion #816 — Auto-relaunch and one-shot session restore after u
     assert.match(appVue, /consumeUpgradeRestorePending\(\)/);
     assert.match(updateCheck, /flushAndPersistUpgradeSession/);
     assert.match(updateCheck, /autoRelaunch:\s*settings\.autoRelaunchAfterUpdate !== false|const autoRelaunch = settings\.autoRelaunchAfterUpdate !== false/);
-    assert.match(checkUpdate, /autoRelaunch:\s*opts\?\.autoRelaunch \?\? true/);
+    assert.match(checkUpdate, /autoRelaunch:\s*opts(?:\?\.|\.)autoRelaunch\s*\?\?\s*true/);
     assert.match(commandsRs, /fn build_windows_msi_update_script/);
     assert.match(commandsRs, /auto_relaunch:\s*Option<bool>/);
   });

@@ -231,6 +231,7 @@ pub fn run() {
             commands::write_binary_file,
             commands::write_binary_file_chunk_raw,
             commands::get_temp_dir,
+            commands::get_os_version,
             commands::cleanup_temp_dir,
             commands::extract_textpack,
             commands::repack_textpack,
@@ -245,6 +246,7 @@ pub fn run() {
             // Desktop registers this in runner.rs; the mobile handler needs its
             // own entry so iOS/Android get the `failedUnsupported` outcome
             // instead of a hard "Command not found" error.
+            commands::take_update_outcome,
             set_default::set_as_default_markdown_editor,
             convert::convert_file_to_markdown,
             storage_android::android_has_all_files_access,
@@ -533,6 +535,7 @@ pub fn run() {
             commands::convert_image_format,
             commands::read_snippets_file,
             commands::write_snippets_file,
+            commands::append_script_log,
             html_preview::html_preview_register,
             html_preview::html_preview_release,
         ])

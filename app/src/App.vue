@@ -26,6 +26,7 @@ const RelationshipsPanel = defineAsyncComponent(() => import('./components/Relat
 const TagsPanel = defineAsyncComponent(() => import('./components/TagsPanel.vue'));
 const TasksPanel = defineAsyncComponent(() => import('./components/TasksPanel.vue'));
 const SnippetsPanel = defineAsyncComponent(() => import('./components/SnippetsPanel.vue'));
+const TableEditor = defineAsyncComponent(() => import('./components/TableEditor.vue'));
 const FormulaEditor = defineAsyncComponent(() => import('./components/FormulaEditor.vue'));
 const TypesPanel = defineAsyncComponent(() => import('./components/TypesPanel.vue'));
 const HistoryPanel = defineAsyncComponent(() => import('./components/HistoryPanel.vue'));
@@ -43,6 +44,7 @@ import { useSessionRestore } from './composables/useSessionRestore';
 import SessionRestoreDialog from './components/SessionRestoreDialog.vue';
 import WhiteboardOverlay from './components/WhiteboardOverlay.vue';
 import ExcalidrawOverlay from './components/ExcalidrawOverlay.vue';
+import MindmapEditorOverlay from './components/MindmapEditorOverlay.vue';
 import AIRewriteOverlay from './components/AIRewriteOverlay.vue';
 const BasesView = defineAsyncComponent(() => import('./components/BasesView.vue'));
 import { BASES_OPEN_EVENT, BASES_CLOSE_EVENT } from './composables/useBasesView';
@@ -82,6 +84,7 @@ import { isIOS, isMacOS, isAndroid, isMobile, isWindowsDesktop } from './lib/pla
 import { systemInsetPadding, type SystemInsetsPx } from './lib/android-insets';
 import { useViewport, useTabletOverlay } from './composables/useViewport';
 import { toNativeSpec } from './lib/app-menu';
+import { parseAiRewriteCommandId } from './lib/ai-rewrite-shortcuts';
 import { themeFamily } from './lib/themes';
 import type { Theme, ViewMode } from './types';
 import { useAppMenu } from './composables/useAppMenu';
@@ -91,6 +94,7 @@ import { consumeUpgradeRestorePending } from './lib/upgrade-restore';
 import { useCommands } from './composables/useCommands';
 import { useI18n } from './i18n';
 import { quickCaptureError } from './lib/quick-capture-status';
+import { tableEditor, closeTableEditor } from './lib/table-editor-bus';
 import { formulaEditor, closeFormulaEditor } from './lib/formula-editor-bus';
 import { openWelcomeTour } from './lib/welcome-tour';
 import { useWorkspaceStore } from './stores/workspace';
@@ -220,6 +224,19 @@ const insertTableDialogOpen = ref(false);
 function onOpenInsertTableDialog() {
   insertTableDialogOpen.value = true;
 }
+// Hand-drawn / shape image dialog (Insert menu / command palette).
+const drawingDialogOpen = ref(false);
+function onOpenDrawingDialog() {
+  drawingDialogOpen.value = true;
+}
+function onDrawingInsert(bytes: Uint8Array) {
+  drawingDialogOpen.value = false;
+  window.dispatchEvent(
+    new CustomEvent('solomd:insert-image-bytes', {
+      detail: { bytes, paneId: tiles.focusedPaneId },
+    }),
+  );
+}
 // #535 & #359 & #572 — "Custom / Batch Export" dialog
 const customExportDialogOpen = ref(false);
 const customExportPreset = ref<{
@@ -315,6 +332,7 @@ function rsPaneSnapshot() {
     showRelationships: settings.showRelationships,
     showTagsPanel: settings.showTagsPanel,
     showTasksPanel: settings.showTasksPanel,
+    showSnippetsPanel: settings.showSnippetsPanel,
     showNeighborhood: settings.showNeighborhood,
     showTypesPanel: settings.showTypesPanel,
     showHistoryPanel: settings.showHistoryPanel,
@@ -336,6 +354,7 @@ function ctxToggle(toggleFn: () => void) {
     !settings.showRelationships &&
     !settings.showTagsPanel &&
     !settings.showTasksPanel &&
+    !settings.showSnippetsPanel &&
     !showNeighborhoodPane.value &&
     !settings.showTypesPanel &&
     !showHistoryPane.value &&
@@ -398,6 +417,17 @@ function openGlobalSearchPane() {
   });
 }
 
+/** #868 — Show and focus the right-sidebar Search Panel (used by Ctrl+Shift+F,
+ *  menu "Search in Folder", and command palette so search entry points converge
+ *  on the persistent right-sidebar panel rather than popping up a modal). */
+function openAndFocusGlobalSearchPane() {
+  searchPrefill.value = undefined;
+  openGlobalSearchPane();
+  void nextTick(() => {
+    window.dispatchEvent(new CustomEvent('solomd:focus-global-search'));
+  });
+}
+
 const ragSearchOpen = ref(false);
 const cjkProofreadOpen = ref(false);
 const aboutOpen = ref(false);
@@ -429,6 +459,8 @@ const { component: ImageUrlDialogC, open: imageUrlLazyOpen } = useLazyComponent(
   () => import('./components/ImageUrlDialog.vue'), () => imageUrlDialogOpen.value);
 const { component: InsertTableDialogC, open: insertTableLazyOpen } = useLazyComponent(
   () => import('./components/InsertTableDialog.vue'), () => insertTableDialogOpen.value);
+const { component: DrawingCanvasC, open: drawingLazyOpen } = useLazyComponent(
+  () => import('./components/DrawingCanvas.vue'), () => drawingDialogOpen.value);
 const { component: CustomExportDialogC, open: customExportLazyOpen } = useLazyComponent(
   () => import('./components/CustomExportDialog.vue'), () => customExportDialogOpen.value);
 const { component: AndroidFolderPickerC, open: androidPickerLazyOpen } = useLazyComponent(
@@ -517,8 +549,8 @@ const shortcuts = useShortcuts({
   openPalette: () => (paletteOpen.value = true),
   openSettings: () => (settingsOpen.value = true),
   openHelp: () => openHelpAt('syntax'),
-  openGlobalSearch: () => toggleGlobalSearch(),
-  openRagSearch: () => (ragSearchOpen.value = true),
+  openGlobalSearch: () => openAndFocusGlobalSearchPane(),
+  openRagSearch: () => openAndFocusGlobalSearchPane(),
   openQuickSwitcher: () => (quickSwitcherOpen.value = true),
   openCjkProofread: () => (cjkProofreadOpen.value = true),
 });
@@ -932,7 +964,7 @@ watchEffect(() => {
   const customCodeBg = (dark ? settings.customCodeBgDark : settings.customCodeBgLight)?.trim() || '';
   const customQuoteBg = (dark ? settings.customQuoteBgDark : settings.customQuoteBgLight)?.trim() || '';
   const rootStyle = document.documentElement.style;
-  if (customBg && !settings.customCssPath) {
+  if (customBg) {
     rootStyle.setProperty('--bg', customBg);
     rootStyle.setProperty('--custom-bg', customBg);
     rootStyle.setProperty('--bg-elev', `color-mix(in srgb, ${customBg} 94%, ${dark ? '#ffffff' : '#000000'})`);
@@ -943,7 +975,7 @@ watchEffect(() => {
     rootStyle.removeProperty('--bg-elev');
     rootStyle.removeProperty('--bg-sidebar');
   }
-  if (customText && !settings.customCssPath) {
+  if (customText) {
     rootStyle.setProperty('--text', customText);
     rootStyle.setProperty('--custom-text', customText);
   } else {
@@ -964,15 +996,46 @@ watchEffect(() => {
     rootStyle.removeProperty('--custom-active-line');
     rootStyle.removeProperty('--active-line-bg');
   }
-  if (customCodeBg && !settings.customCssPath) {
+  if (customCodeBg) {
     rootStyle.setProperty('--md-code-bg', customCodeBg);
   } else {
     rootStyle.removeProperty('--md-code-bg');
   }
-  if (customQuoteBg && !settings.customCssPath) {
+  if (customQuoteBg) {
     rootStyle.setProperty('--md-quote-bg', customQuoteBg);
   } else {
     rootStyle.removeProperty('--md-quote-bg');
+  }
+  // Ensure explicit UI color picker choices win even if a custom CSS file
+  // hard-coded `blockquote { background: ... }` or `pre { background: ... }`
+  // instead of reading `--md-quote-bg` / `--md-code-bg`.
+  if (typeof document !== 'undefined') {
+    const OVERRIDE_STYLE_ID = 'solomd-ui-color-overrides';
+    const rules: string[] = [];
+    if (customQuoteBg) {
+      rules.push(
+        `.cm-editor .cm-md-quote-line:not(.cm-md-callout-line), .md-preview blockquote:not(.md-callout), .plain-block--quote { background-color: ${customQuoteBg} !important; background: ${customQuoteBg} !important; }`,
+      );
+    }
+    if (customCodeBg) {
+      rules.push(
+        `.cm-editor .cm-md-fenced-line, .md-preview pre, .plain-block--code { background-color: ${customCodeBg} !important; background: ${customCodeBg} !important; }`,
+      );
+    }
+    let overrideEl = document.getElementById(OVERRIDE_STYLE_ID) as HTMLStyleElement | null;
+    if (rules.length > 0) {
+      if (!overrideEl) {
+        overrideEl = document.createElement('style');
+        overrideEl.id = OVERRIDE_STYLE_ID;
+      }
+      overrideEl.textContent = rules.join('\n');
+      // Keep appended last in <head> so it stays after #solomd-custom-theme
+      if (document.head.lastElementChild !== overrideEl) {
+        document.head.appendChild(overrideEl);
+      }
+    } else if (overrideEl) {
+      overrideEl.remove();
+    }
   }
   if (isIOS()) {
     invoke('ios_set_appearance', { dark }).catch(() => {});
@@ -1025,7 +1088,9 @@ watchEffect(() => {
 });
 
 // #850 — tidy legacy flat daily notes into the year/month folders the
-// configured format asks for, once per workspace after it opens.
+// configured format asks for, once per workspace AFTER the initial startup
+// cloud sync pull settles so we never race a live cloud pull and re-download
+// moved-away flat files back into `Daily/`.
 const dailyNotesOrganized = new Set<string>();
 watchEffect(() => {
   const folder = workspace.currentFolder;
@@ -1033,9 +1098,22 @@ watchEffect(() => {
   if (folder.startsWith('saf:') || folder.startsWith('content://')) return;
   if (dailyNotesOrganized.has(folder)) return;
   dailyNotesOrganized.add(folder);
-  void import('./composables/useDailyNotes').then(({ useDailyNotes }) => {
-    useDailyNotes().organizeDailyNotes().catch(() => {});
-  });
+
+  let ran = false;
+  const runTidy = () => {
+    if (ran) return;
+    ran = true;
+    window.removeEventListener('solomd:startup-sync-settled', onSettled);
+    clearTimeout(fallbackTimer);
+    if (workspace.currentFolder !== folder || !settings.dailyNotesEnabled) return;
+    void import('./composables/useDailyNotes').then(({ useDailyNotes }) => {
+      useDailyNotes().organizeDailyNotes().catch(() => {});
+    });
+  };
+  const onSettled = () => runTidy();
+  window.addEventListener('solomd:startup-sync-settled', onSettled);
+  // Fallback if startup pull didn't run or is taking long on offline network.
+  const fallbackTimer = setTimeout(runTidy, 8000);
 });
 
 // v2.4: push the active folder into the capture endpoint's view of the
@@ -1146,8 +1224,10 @@ watch(
 function onOpenHelpEvent() {
   openHelpAt('syntax');
 }
-function onOpenSearchEvent() {
-  toggleGlobalSearch();
+function onOpenSearchEvent(e?: Event) {
+  const showOnly = Boolean((e as CustomEvent | undefined)?.detail?.showOnly);
+  if (showOnly) openAndFocusGlobalSearchPane();
+  else toggleGlobalSearch();
 }
 function onOpenCjkProofreadEvent() {
   cjkProofreadOpen.value = true;
@@ -1248,6 +1328,12 @@ async function runEditHistory(kind: 'undo' | 'redo') {
  * menu-only entries below.
  */
 function dispatchMenuAction(id: string) {
+  if (tableEditor.session) {
+    if (id === 'file.closeTab' || id === 'file.exit') {
+      window.dispatchEvent(new Event('solomd:table-close-request'));
+    }
+    return;
+  }
   if (id.startsWith('recent.open:')) {
     const path = workspace.recentFiles[Number(id.slice('recent.open:'.length))];
     if (path) void files.openPath(path);
@@ -1355,6 +1441,16 @@ function dispatchMenuAction(id: string) {
     case 'editor.aiRewrite':
       window.dispatchEvent(new CustomEvent('solomd:toolbar-ai-rewrite'));
       return;
+    // #884 — submenu commands of 编辑 → AI 改写选中文字. The toolbar owns
+    // selection capture and turns the detail into an overlay open event.
+    default:
+      if (parseAiRewriteCommandId(id)) {
+        window.dispatchEvent(
+          new CustomEvent('solomd:toolbar-ai-rewrite', { detail: { commandId: id } }),
+        );
+        return;
+      }
+      break;
     // Same routing as the Ctrl+F shortcut: preview / reading has its own find,
     // every editor mode opens the editor's find/replace bar.
     case 'edit.find':
@@ -1829,6 +1925,7 @@ onMounted(async () => {
   // #387 — the bindable action / palette / toolbar all ask for the dialog
   // through this one event.
   window.addEventListener('solomd:open-insert-table-dialog', onOpenInsertTableDialog);
+  window.addEventListener('solomd:open-drawing-dialog', onOpenDrawingDialog);
   window.addEventListener('solomd:open-custom-export', onOpenCustomExportDialog);
 
   // Initialize tile layout: validate persisted state or create default
@@ -1845,6 +1942,10 @@ onMounted(async () => {
     unlistenCloseRequested = await listen<string>('solomd://close-requested', async (e) => {
       const me = getCurrentWindow().label;
       if (e.payload && e.payload !== me) return;
+      if (tableEditor.session) {
+        window.dispatchEvent(new Event('solomd:table-close-request'));
+        return;
+      }
       // Editors sync their document into the store on a debounce; text typed
       // just before the close would otherwise miss the persist below.
       flushPendingEdits();
@@ -1932,6 +2033,11 @@ onMounted(async () => {
     console.warn('drag-drop not available', e);
   }
 
+  // #896 — The Windows update helper logs the installer outcome and relaunches
+  // the app. Surface failure/cancel/success here so an update never appears as
+  // a silent restart.
+  if (!isIOS()) void notifyPreviousUpdateOutcome();
+
   // Auto-check for updates — once startup has settled; nobody waits on it,
   // and it shouldn't share the main thread with the first keystrokes.
   // Mobile ships through the app stores and is updated by the OS, so the
@@ -1948,6 +2054,43 @@ onMounted(async () => {
   // #824 — Mark UI boot ready in the unified daily log.
   appendLocalLog('SoloMD启动就绪');
 });
+
+async function notifyPreviousUpdateOutcome(): Promise<void> {
+  try {
+    const { takeUpdateOutcome } = await import('./lib/check-update');
+    const outcome = await takeUpdateOutcome();
+    if (!outcome) return;
+    const { useToastsStore } = await import('./stores/toasts');
+    const { useI18n } = await import('./i18n');
+    const { lang } = useI18n();
+    const toastsStore = useToastsStore();
+    const isZh = lang.value === 'zh';
+    const ver = outcome.version ? ` v${outcome.version}` : '';
+    if (outcome.status === 'failed') {
+      const detail = outcome.detail ? ` (${outcome.detail})` : '';
+      toastsStore.error(
+        isZh
+          ? `更新${ver}失败：安装程序返回错误代码 ${outcome.exit_code}${detail}，当前仍为旧版本`
+          : `Update${ver} failed: installer exited with code ${outcome.exit_code}${detail}. You are still on the previous version.`,
+        12000,
+      );
+    } else if (outcome.status === 'cancelled') {
+      toastsStore.warning(
+        isZh
+          ? `更新${ver}已取消（代码 ${outcome.exit_code}），当前版本未变`
+          : `Update${ver} cancelled (code ${outcome.exit_code}); your current version is unchanged.`,
+        9000,
+      );
+    } else if (outcome.status === 'success') {
+      toastsStore.success(
+        isZh ? `已完成更新${ver}` : `Update${ver} completed`,
+        5000,
+      );
+    }
+  } catch {
+    /* non-Tauri host */
+  }
+}
 
 async function checkForUpdatesNow(): Promise<void> {
   try {
@@ -2211,6 +2354,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('solomd:open-agent-wizard', onOpenAgentWizard);
   window.removeEventListener('solomd:open-image-url-dialog', onOpenImageUrlDialog);
   window.removeEventListener('solomd:open-insert-table-dialog', onOpenInsertTableDialog);
+  window.removeEventListener('solomd:open-drawing-dialog', onOpenDrawingDialog);
   window.removeEventListener('solomd:open-custom-export', onOpenCustomExportDialog);
   if (unlistenOpened) {
     unlistenOpened();
@@ -3103,6 +3247,12 @@ watchEffect(() => { void settings.aiEnabled; void settings.aiProvider; refreshAi
       </div>
         </div>
       </div>
+      <TableEditor
+        v-if="tableEditor.session"
+        :source="tableEditor.session.source"
+        @apply="(md: string) => tableEditor.session?.apply(md)"
+        @close="closeTableEditor()"
+      />
       <FormulaEditor
         v-if="formulaEditor.session"
         :latex="formulaEditor.session.latex"
@@ -3121,7 +3271,7 @@ watchEffect(() => { void settings.aiEnabled; void settings.aiProvider; refreshAi
           :style="{ left: sidebarCtx.x + 'px', top: sidebarCtx.y + 'px' }"
           @click.stop
         >
-          <label class="sidebar-ctx__item" @click="ctxToggle(() => { searchOpen = !searchOpen })">
+          <label class="sidebar-ctx__item" @click="ctxToggle(() => { searchOpen = !searchOpen; if (searchOpen) settings.setActiveRightTab('search'); })">
             <span class="sidebar-ctx__check">{{ searchOpen ? '✓' : '' }}</span>
             {{ t('rsPane.search') }}
           </label>
@@ -3238,6 +3388,13 @@ watchEffect(() => { void settings.aiEnabled; void settings.aiProvider; refreshAi
       @cancel="insertTableDialogOpen = false"
     />
     <component
+      :is="DrawingCanvasC"
+      v-if="DrawingCanvasC"
+      :open="drawingLazyOpen"
+      @insert="onDrawingInsert"
+      @cancel="drawingDialogOpen = false"
+    />
+    <component
       :is="CustomExportDialogC"
       v-if="CustomExportDialogC"
       :open="customExportLazyOpen"
@@ -3250,6 +3407,7 @@ watchEffect(() => { void settings.aiEnabled; void settings.aiProvider; refreshAi
     <TemplatePickerDialog />
     <WhiteboardOverlay />
     <ExcalidrawOverlay />
+    <MindmapEditorOverlay />
     <FileChangedDialog
       :open="fileChangedOpen"
       :file-name="fileChangedFileName"

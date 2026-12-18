@@ -1040,17 +1040,18 @@ ${headCss ? `<style>${headCss}</style>\n` : ''}<style>
   :root {
     --solomd-content-max-width: ${resolvedMaxWidth};
     --accent-rule: var(--md-h1, var(--accent, #3d444d));
-    --link: var(--accent-text, var(--md-link, #0b5cad));
+    --link: var(--md-link, var(--accent-text, #0b5cad));
     --link-soft: #c9dcf0;
     --ink: var(--text, #1f2328);
     --ink-muted: var(--text-muted, #59636e);
     --rule: var(--border, #e4e6e9);
     --paper: var(--bg, #ffffff);
-    --code-bg: var(--fill-1, var(--md-code-bg, #f6f8fa));
+    --code-bg: var(--md-code-bg, var(--fill-1, #f6f8fa));
     --code-key: var(--syn-keyword, #cf222e);
     --row-alt: #f9fafb;
     --thead-bg: #f3f4f6;
-    --quote-bg: #f9fafb;
+    --quote-bg: var(--md-quote-bg, #f9fafb);
+    --quote-border: var(--md-quote-border, var(--md-h1, var(--accent, #3d444d)));
   }
   html, body { background: var(--paper); }
   body {
@@ -1101,6 +1102,7 @@ ${headCss ? `<style>${headCss}</style>\n` : ''}<style>
     border-bottom: 1px solid var(--link-soft);
   }
   a:hover { border-bottom-color: var(--link); }
+  a.md-url { color: var(--md-url, var(--link)); }
   strong { color: var(--md-strong, var(--ink)); }
   em { color: var(--md-em, var(--ink)); }
   code {
@@ -1160,7 +1162,7 @@ ${headCss ? `<style>${headCss}</style>\n` : ''}<style>
   pre code .hljs-tag { color: var(--syn-variable, var(--code-key, #383a42)); }
   pre code .hljs-deletion { color: #d64545; }
   blockquote {
-    border-left: 4px solid var(--accent-rule);
+    border-left: 4px solid var(--quote-border);
     background: var(--quote-bg);
     margin: 1.4em 0;
     padding: .5em 1.2em;
@@ -1193,6 +1195,7 @@ ${headCss ? `<style>${headCss}</style>\n` : ''}<style>
     vertical-align: middle;
   }
   li { margin: .3em 0; }
+  li::marker { color: var(--md-list, var(--ink-muted)); }
   li > p { margin: .3em 0; }
   table {
     border-collapse: collapse;
@@ -1235,8 +1238,8 @@ ${headCss ? `<style>${headCss}</style>\n` : ''}<style>
   }
   .katex-display { overflow-x: auto; overflow-y: hidden; padding: 0.5em 0; margin: 0.7em 0; }
   .katex:not(.katex-display .katex):has(.mfrac) { display: inline-block; margin: 0.2em 0; }
-  .mermaid-block, .plantuml-block, .whiteboard-block { display: flex; justify-content: center; margin: 1.5em 0; }
-  .mermaid-block svg, .plantuml-block svg, .whiteboard-block svg,
+  .mermaid-block, .plantuml-block, .whiteboard-block, .markmap-block, .excalidraw-block { display: flex; justify-content: center; margin: 1.5em 0; }
+  .mermaid-block svg, .plantuml-block svg, .whiteboard-block svg, .markmap-block svg, .excalidraw-block svg,
   .whiteboard-block img { max-width: 100%; height: auto; }
   .plantuml-block img { box-shadow: none; border-radius: 0; margin: 0; }
   .whiteboard-block { padding: 8px; border: 1px solid #d0d7de; border-radius: 8px; background: #fff; }
@@ -1746,6 +1749,8 @@ figure,
 .mermaid-block,
 .plantuml-block,
 .whiteboard-block,
+.markmap-block,
+.excalidraw-block,
 .katex-display,
 .katex-display > .katex {
   text-align: ${a} !important;
@@ -1785,7 +1790,9 @@ body > img {
 .md-diagram,
 .mermaid-block,
 .plantuml-block,
-.whiteboard-block {
+.whiteboard-block,
+.markmap-block,
+.excalidraw-block {
   display: flex !important;
   justify-content: ${justify} !important;
   margin: 1.5em 0;
@@ -1797,7 +1804,9 @@ body > img {
 .mermaid-block > svg,
 .plantuml-block > img,
 .whiteboard-block > svg,
-.whiteboard-block > img {
+.whiteboard-block > img,
+.markmap-block > svg,
+.excalidraw-block > svg {
   max-width: 100%;
   height: auto;
   margin-left: ${mLeft} !important;

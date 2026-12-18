@@ -19,6 +19,7 @@
 import { computed, ref, onMounted, onBeforeUnmount } from 'vue';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import Preview from './Preview.vue';
+import Minimap from './Minimap.vue';
 import HtmlPreview from './HtmlPreview.vue';
 import ExcalidrawFileView from './ExcalidrawFileView.vue';
 import Icon from './Icons.vue';
@@ -41,7 +42,12 @@ const tab = computed(() => tabs.activeTab);
 const isMac = isMacOS();
 const previewRef = ref<InstanceType<typeof Preview> | null>(null);
 
-function onReadingSearchEvent() {
+function onReadingSearchEvent(e?: Event) {
+  const step = (e as CustomEvent | undefined)?.detail?.step;
+  if (step === 1 || step === -1) {
+    previewRef.value?.stepSearch?.(step);
+    return;
+  }
   previewRef.value?.openSearch?.();
 }
 
@@ -192,14 +198,24 @@ onBeforeUnmount(() => {
         :tab="tab"
         read-only
       />
-      <Preview
-        v-else
-        ref="previewRef"
-        :source="tab.content"
-        :file-path="tab.filePath"
-        :tab-id="tab.id"
-        skin="reading"
-      />
+      <div v-else class="reading-view__stage">
+        <Preview
+          ref="previewRef"
+          :source="tab.content"
+          :file-path="tab.filePath"
+          :tab-id="tab.id"
+          skin="reading"
+        />
+        <Minimap
+          v-if="settings.showPreviewMinimap"
+          variant="preview"
+          :text="tab.content"
+          scroller-selector=".preview-host"
+          content-selector=".preview-content"
+          :width="settings.minimapWidth"
+          :label="(settings.language || '').toLowerCase().startsWith('zh') ? '预览缩略图（点击或拖动跳转，滚轮滚动）' : 'Preview minimap (click or drag to jump, wheel to scroll)'"
+        />
+      </div>
     </div>
     <div v-else class="reading-view__empty">
       {{ t('reading.empty') }}
@@ -282,11 +298,20 @@ onBeforeUnmount(() => {
 .reading-view__doc {
   flex: 1;
   display: flex;
+  min-width: 0;
   min-height: 0;
 }
-.reading-view__doc > :deep(.preview-host) {
+.reading-view__stage {
   flex: 1;
+  display: flex;
+  min-width: 0;
   min-height: 0;
+}
+.reading-view__stage > :deep(.preview-host) {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
 }
 .reading-view__controls {
   position: absolute;

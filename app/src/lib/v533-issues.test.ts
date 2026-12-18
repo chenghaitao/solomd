@@ -531,7 +531,9 @@ describe('v5.3.6 feedback: table drag-select, Mermaid zoom, non-MD highlighting 
     // #713: Custom CSS Theme sits right below Theme in SettingsPanel.vue
     const themeIdx = settingsPanel.indexOf("t('settings.theme')");
     const customCssIdx = settingsPanel.indexOf("t('settings.customCss')");
-    const supporterIdx = settingsPanel.indexOf('settings__supporter-guide');
+    const styleStart = settingsPanel.indexOf('<style');
+    assert.ok(styleStart > 0, 'SettingsPanel.vue should contain a style block');
+    const supporterIdx = settingsPanel.slice(0, styleStart).indexOf('settings__supporter-guide');
     assert.ok(themeIdx > 0 && customCssIdx > themeIdx, 'Custom CSS sits directly below Theme');
     // This fork ships no supporter card / tip flow in Settings, so the upstream
     // ordering assertion against `settings__supporter-guide` does not apply.

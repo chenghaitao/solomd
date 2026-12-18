@@ -45,6 +45,22 @@ export interface UpdateProgressPayload {
   source: string;
 }
 
+/** #896 — Outcome written by the Windows update helper before relaunching. */
+export interface UpdateOutcome {
+  status: 'success' | 'cancelled' | 'failed' | string;
+  exit_code: number;
+  version?: string | null;
+  detail?: string | null;
+}
+
+export async function takeUpdateOutcome(): Promise<UpdateOutcome | null> {
+  try {
+    return await invoke<UpdateOutcome | null>('take_update_outcome');
+  } catch {
+    return null;
+  }
+}
+
 /** Returns semver comparison: 1 if a > b, -1 if a < b, 0 if equal */
 export function compareSemver(a: string, b: string): number {
   const pa = a.replace(/^v/, '').split('.').map(Number);
@@ -243,7 +259,7 @@ export interface DownloadUpdateOptions {
 export async function downloadAndInstallUpdate(
   version: string,
   opts: DownloadUpdateOptions = {},
-): Promise<boolean | 'portable'> {
+): Promise<boolean | 'portable' | 'cancelled'> {
   if (activeUpdateDownload) return false;
   activeUpdateDownload = true;
   let unlisten: (() => void) | null = null;
@@ -263,8 +279,9 @@ export async function downloadAndInstallUpdate(
     });
     return typeof res === 'string' && res.startsWith('portable:') ? 'portable' : true;
   } catch (e) {
-    // A user-initiated cancel is not a failure: no release page, no error.
-    if (String(e).toLowerCase().includes('cancelled')) return false;
+    const msg = String((e as Error)?.message ?? e);
+    // #896 — An explicit cancel is not a failure: don't launch a browser tab.
+    if (/cancelled/i.test(msg)) return 'cancelled';
     await openReleaseUrl('', version);
     return false;
   } finally {

@@ -182,10 +182,13 @@ export const KEY_ACTIONS: KeyActionDef[] = [
   // replace field. Ctrl+H is browser History inside WebView2 — release builds
   // turn the browser accelerators off (runner.rs), which is what frees it.
   { id: 'editor.find', label: 'Find…', category: 'edit', defaults: ['Mod+F'] },
+  { id: 'editor.findNext', label: 'Find Next', category: 'edit', defaults: ['F3'] },
+  { id: 'editor.findPrev', label: 'Find Previous', category: 'edit', defaults: ['Shift+F3'] },
   { id: 'editor.replace', label: 'Replace…', category: 'edit', defaults: ['Mod+H'], platforms: ['windows', 'linux'] },
   // ⌘H hides the app on a Mac; ⌥⌘F is where Mac editors keep Replace.
   { id: 'editor.replace', label: 'Replace…', category: 'edit', defaults: ['Mod+Alt+F'], platforms: ['mac'] },
-  { id: 'editor.caseCycle', label: 'Cycle Case of Selection', category: 'edit', defaults: ['Shift+F3'] },
+  { id: 'editor.caseCycle', label: 'Cycle Case of Selection', category: 'edit', defaults: [] },
+  { id: 'editor.convertPunctuation', label: 'Convert Punctuation of Selection', category: 'edit', defaults: ['Mod+Alt+Semicolon'] },
   // ---- Typora-style selection commands (B4) ----
   // Each one works in all three editors (lib/editor-commands.ts decides the
   // range; Editor.vue applies it). Bound by default only where the chord was
@@ -225,6 +228,7 @@ export const KEY_ACTIONS: KeyActionDef[] = [
   { id: 'fmt.task', label: 'Task List', category: 'paragraph', defaults: ['Mod+Alt+9'] },
   { id: 'fmt.quote', label: 'Blockquote', category: 'paragraph', defaults: ['Mod+Alt+Q'] },
   { id: 'fmt.codeblock', label: 'Code Block', category: 'paragraph', defaults: ['Mod+Alt+K'] },
+  { id: 'editor.tableEditor', label: 'Edit Current Table…', category: 'paragraph', defaults: ['Mod+Alt+T'] },
   { id: 'editor.formulaEditor', label: 'Edit Current Formula…', category: 'paragraph', defaults: ['Mod+Alt+M'] },
   // #387 (this fork) — the Insert menu's table entry became a dialog that asks
   // for the size, and it needed a chord of its own. Every ⌘/Ctrl[+Alt][+Shift]+T

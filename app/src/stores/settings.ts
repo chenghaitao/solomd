@@ -8,6 +8,12 @@ import {
   QUICK_CAPTURE_DEFAULT_SHORTCUT,
   migrateQuickCaptureShortcut,
 } from '../lib/quick-capture-shortcut';
+import {
+  addAiRewriteShortcut,
+  normalizeAiRewriteShortcuts,
+  removeAiRewriteShortcut,
+  type AiRewriteShortcut,
+} from '../lib/ai-rewrite-shortcuts';
 
 const LS_KEY = 'solomd.settings.v1';
 const DEVICE_ID_KEY = 'solomd.deviceId.v1';
@@ -88,8 +94,65 @@ export interface SyncVaultEntry {
   enabled: boolean;
 }
 
+/** #877 — Per-folder Git sync targets inside one workspace root. Each entry
+ *  points at a main folder linked to its own Git remote (`.solomd/sync.json`
+ *  inside that folder stores the remote URL / provider / auto flags). */
+export interface GitSyncTarget {
+  id: string;
+  name: string;
+  localPath: string;
+  enabled: boolean;
+}
+
 function normalizeVaultPath(p: string): string {
   return p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+/** #877 — Pick the most specific enabled Git sync target that contains
+ *  `fileOrFolderPath`. Returns the target's localPath or null when no
+ *  registered target owns the path. */
+export function resolveGitSyncTargetFolder(
+  fileOrFolderPath: string | null | undefined,
+  targets: GitSyncTarget[] = [],
+): string | null {
+  if (!fileOrFolderPath) return null;
+  const matches = (targets || [])
+    .filter(
+      (t) =>
+        t &&
+        t.enabled !== false &&
+        Boolean(t.localPath?.trim()) &&
+        isPathInsideFolder(fileOrFolderPath, t.localPath),
+    )
+    .sort((a, b) => normalizeVaultPath(b.localPath).length - normalizeVaultPath(a.localPath).length);
+  return matches.length > 0 ? matches[0].localPath : null;
+}
+
+function normalizeGitSyncTargets(raw: unknown): GitSyncTarget[] {
+  if (!Array.isArray(raw)) return [];
+  const out: GitSyncTarget[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Partial<GitSyncTarget>;
+    const localPath = typeof rec.localPath === 'string' ? rec.localPath.trim() : '';
+    if (!localPath) continue;
+    const norm = normalizeVaultPath(localPath);
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    const fallbackName =
+      localPath.replace(/\\/g, '/').replace(/\/+$/, '').split('/').pop() || localPath;
+    out.push({
+      id:
+        typeof rec.id === 'string' && rec.id.trim()
+          ? rec.id.trim()
+          : `git-target-${out.length + 1}-${Date.now()}`,
+      name: typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : fallbackName,
+      localPath,
+      enabled: rec.enabled !== false,
+    });
+  }
+  return out;
 }
 
 export function isPathInsideFolder(fileOrDirPath: string, folderPath: string): boolean {
@@ -185,6 +248,12 @@ interface Settings {
   paragraphSpacing: number;
   wordWrap: boolean;
   showLineNumbers: boolean;
+  /** #892 — document minimap beside the editor (desktop default on). */
+  showEditorMinimap: boolean;
+  /** #892 — block minimap beside the preview pane (default off). */
+  showPreviewMinimap: boolean;
+  /** #892 — minimap width in CSS pixels (48–140). */
+  minimapWidth: number;
   // #753 — Show line numbers automatically in Source & Split modes so users
   // collaborating with AI agents can jump directly to reported line numbers
   // without cluttering Live/WYSIWYG writing views. Default ON.
@@ -389,6 +458,19 @@ interface Settings {
   // links only (file-tree double-click keeps converting). Default on — a
   // link click reads as "open this file". Turn off to convert instead.
   openLinkedFilesExternally: boolean;
+  // #894 — Float the table toolbar over the active cell instead of the table
+  // center, so editing cells at the edges doesn't require a long mouse trip.
+  // Default off because a bar that jumps with fast keyboard navigation can
+  // distract some writers.
+  tableToolbarFollowCell: boolean;
+  // #889 — Clicking a rendered chart opens the lightbox zoom overlay.
+  // Default off: accidental clicks were interrupting reading; zoom is still
+  // reachable from the chart context menu.
+  chartClickToZoom: boolean;
+  // 自动转换中英文标点 — when on, pasting text converts punctuation to the
+  // configured style (`punctuationTarget`). Default off.
+  punctuationAutoConvert: boolean;
+  punctuationTarget: 'zh' | 'en';
   // First-launch welcome tour: opened automatically once. Don't reopen.
   welcomeShown: boolean;
   // v4.0 first-run agent setup wizard. Shown once after the welcome tour to
@@ -465,6 +547,9 @@ interface Settings {
   aiActiveProfileId: string;
   aiThinkingEffort: ThinkingEffort;
   aiAssistantMode: AiAssistantMode;
+  // #884 — user-added quick commands (命令标题 + 提示词) shown in the AI
+  // rewrite submenus and the custom-prompt dialog.
+  aiRewriteShortcuts: AiRewriteShortcut[];
   // #327: Optional custom background, text, highlight & active-line color overrides for light and dark theme families.
   customBgLight: string;
   customTextLight: string;
@@ -561,6 +646,9 @@ interface Settings {
   // designated vault folders and saving an external file never triggers sync.
   syncVaults: SyncVaultEntry[];
   syncOnlyRegisteredVaults: boolean;
+  /** #877 — Per-folder Git sync targets under the workspace root; each main
+   *  folder can be bound to a different Git remote/provider. */
+  gitSyncTargets: GitSyncTarget[];
   // #535 / #359 / #505 / #798 — Custom export dialog remembered directory & format.
   lastCustomExportDir: string;
   lastCustomExportFormat: 'pdf' | 'pdf-image' | 'html' | 'docx' | 'epub' | 'odt' | 'latex' | 'rtf' | 'png' | 'textpack' | 'mdz';
@@ -973,6 +1061,9 @@ function defaults(): Settings {
     paragraphSpacing: 0.9,
     wordWrap: true,
     showLineNumbers: false,
+    showEditorMinimap: !isMobile(),
+    showPreviewMinimap: false,
+    minimapWidth: 72,
     sourceLineNumbers: true,
     renderStyle: 'default',
     solidCursor: false,
@@ -1075,6 +1166,10 @@ function defaults(): Settings {
     openFileInNewWindow: false,
     revealInFileTreeOnOpen: false,
     openLinkedFilesExternally: true,
+    tableToolbarFollowCell: false,
+    chartClickToZoom: false,
+    punctuationAutoConvert: false,
+    punctuationTarget: 'zh',
     welcomeShown: false,
     agentWizardSeen: false,
     showBacklinks: true,
@@ -1112,6 +1207,7 @@ function defaults(): Settings {
     aiActiveProfileId: '',
     aiThinkingEffort: 'default',
     aiAssistantMode: 'agent',
+    aiRewriteShortcuts: [],
     customBgLight: '',
     customTextLight: '',
     customBgDark: '',
@@ -1178,6 +1274,7 @@ function defaults(): Settings {
     autoSnapshotOnSave: true,
     syncVaults: [],
     syncOnlyRegisteredVaults: false,
+    gitSyncTargets: [],
     lastCustomExportDir: '',
     lastCustomExportFormat: 'pdf',
     showWritingStats: true,
@@ -1416,7 +1513,12 @@ function load(): Settings {
       if (typeof parsed.aiActiveProfileId !== 'string') {
         merged.aiActiveProfileId = '';
       }
+      merged.aiRewriteShortcuts = normalizeAiRewriteShortcuts(parsed.aiRewriteShortcuts);
       merged.splitRatio = clampSplitRatio(merged.splitRatio);
+      merged.minimapWidth = Number.isFinite(merged.minimapWidth)
+        ? Math.max(48, Math.min(140, Math.round(merged.minimapWidth)))
+        : 72;
+      merged.gitSyncTargets = normalizeGitSyncTargets(parsed.gitSyncTargets);
       if (!LT_MODES.includes(merged.ltMode)) merged.ltMode = 'off';
       if (merged.ltLevel !== 'picky') merged.ltLevel = 'default';
       merged.ltDisabledRules = stringList(parsed.ltDisabledRules);
@@ -1781,6 +1883,19 @@ export const useSettingsStore = defineStore('settings', {
       this.showLineNumbers = !this.showLineNumbers;
       this.persist();
     },
+    toggleEditorMinimap() {
+      this.showEditorMinimap = !this.showEditorMinimap;
+      this.persist();
+    },
+    togglePreviewMinimap() {
+      this.showPreviewMinimap = !this.showPreviewMinimap;
+      this.persist();
+    },
+    setMinimapWidth(n: number) {
+      if (!Number.isFinite(n)) return;
+      this.minimapWidth = Math.max(48, Math.min(140, Math.round(n)));
+      this.persist();
+    },
     toggleSourceLineNumbers() {
       this.sourceLineNumbers = !this.sourceLineNumbers;
       this.persist();
@@ -2080,7 +2195,7 @@ export const useSettingsStore = defineStore('settings', {
       this.persist();
     },
     toggleSnippetsPanel() {
-      if (this.rightSidebarLayout === 'tabs' && this.showSnippetsPanel && !this.rightSidebarHidden && this.activeRightTab !== 'snippets') {
+      if (this.rightSidebarHidden && this.showSnippetsPanel) {
         this.activeRightTab = 'snippets';
         this.ensureRightSidebarVisible();
         this.persist();
@@ -2163,6 +2278,22 @@ export const useSettingsStore = defineStore('settings', {
       this.openLinkedFilesExternally = !this.openLinkedFilesExternally;
       this.persist();
     },
+    toggleTableToolbarFollowCell() {
+      this.tableToolbarFollowCell = !this.tableToolbarFollowCell;
+      this.persist();
+    },
+    toggleChartClickToZoom() {
+      this.chartClickToZoom = !this.chartClickToZoom;
+      this.persist();
+    },
+    togglePunctuationAutoConvert() {
+      this.punctuationAutoConvert = !this.punctuationAutoConvert;
+      this.persist();
+    },
+    setPunctuationTarget(target: 'zh' | 'en') {
+      this.punctuationTarget = target === 'en' ? 'en' : 'zh';
+      this.persist();
+    },
     markWelcomeShown() {
       this.welcomeShown = true;
       this.persist();
@@ -2176,7 +2307,7 @@ export const useSettingsStore = defineStore('settings', {
       this.persist();
     },
     toggleBacklinks() {
-      if (this.rightSidebarLayout === 'tabs' && this.showBacklinks && !this.rightSidebarHidden && this.activeRightTab !== 'backlinks') {
+      if (this.rightSidebarHidden && this.showBacklinks) {
         this.activeRightTab = 'backlinks';
         this.ensureRightSidebarVisible();
         this.persist();
@@ -2190,7 +2321,7 @@ export const useSettingsStore = defineStore('settings', {
       this.persist();
     },
     toggleRelationships() {
-      if (this.rightSidebarLayout === 'tabs' && this.showRelationships && !this.rightSidebarHidden && this.activeRightTab !== 'relationships') {
+      if (this.rightSidebarHidden && this.showRelationships) {
         this.activeRightTab = 'relationships';
         this.ensureRightSidebarVisible();
         this.persist();
@@ -2208,7 +2339,7 @@ export const useSettingsStore = defineStore('settings', {
       this.persist();
     },
     toggleTagsPanel() {
-      if (this.rightSidebarLayout === 'tabs' && this.showTagsPanel && !this.rightSidebarHidden && this.activeRightTab !== 'tags') {
+      if (this.rightSidebarHidden && this.showTagsPanel) {
         this.activeRightTab = 'tags';
         this.ensureRightSidebarVisible();
         this.persist();
@@ -2222,7 +2353,7 @@ export const useSettingsStore = defineStore('settings', {
       this.persist();
     },
     toggleTasksPanel() {
-      if (this.rightSidebarLayout === 'tabs' && this.showTasksPanel && !this.rightSidebarHidden && this.activeRightTab !== 'tasks') {
+      if (this.rightSidebarHidden && this.showTasksPanel) {
         this.activeRightTab = 'tasks';
         this.ensureRightSidebarVisible();
         this.persist();
@@ -2236,7 +2367,7 @@ export const useSettingsStore = defineStore('settings', {
       this.persist();
     },
     toggleNeighborhood() {
-      if (this.rightSidebarLayout === 'tabs' && this.showNeighborhood && !this.rightSidebarHidden && this.activeRightTab !== 'neighborhood') {
+      if (this.rightSidebarHidden && this.showNeighborhood) {
         this.activeRightTab = 'neighborhood';
         this.ensureRightSidebarVisible();
         this.persist();
@@ -2251,7 +2382,7 @@ export const useSettingsStore = defineStore('settings', {
     },
     // v4.6 F2 — toggle the Types (types-as-lenses) sidebar pane.
     toggleTypesPanel() {
-      if (this.rightSidebarLayout === 'tabs' && this.showTypesPanel && !this.rightSidebarHidden && this.activeRightTab !== 'types') {
+      if (this.rightSidebarHidden && this.showTypesPanel) {
         this.activeRightTab = 'types';
         this.ensureRightSidebarVisible();
         this.persist();
@@ -2265,7 +2396,7 @@ export const useSettingsStore = defineStore('settings', {
       this.persist();
     },
     toggleAgentPanel() {
-      if (this.rightSidebarLayout === 'tabs' && this.showAgentPanel && !this.rightSidebarHidden && this.activeRightTab !== 'agent') {
+      if (this.rightSidebarHidden && this.showAgentPanel) {
         this.activeRightTab = 'agent';
         this.ensureRightSidebarVisible();
         this.persist();
@@ -2450,6 +2581,16 @@ export const useSettingsStore = defineStore('settings', {
       this.aiAssistantMode = mode;
       this.persist();
     },
+    addAiRewriteShortcut(title: string, prompt: string): AiRewriteShortcut | null {
+      const { list, added } = addAiRewriteShortcut(this.aiRewriteShortcuts || [], title, prompt);
+      this.aiRewriteShortcuts = list;
+      if (added) this.persist();
+      return added;
+    },
+    removeAiRewriteShortcut(id: string) {
+      this.aiRewriteShortcuts = removeAiRewriteShortcut(this.aiRewriteShortcuts || [], id);
+      this.persist();
+    },
     upsertAiProfile(profile: Omit<SavedAiModelProfile, 'id'> & { id?: string }): SavedAiModelProfile {
       const id =
         profile.id?.trim() ||
@@ -2521,7 +2662,7 @@ export const useSettingsStore = defineStore('settings', {
       this.persist();
     },
     toggleHistoryPanel() {
-      if (this.rightSidebarLayout === 'tabs' && this.showHistoryPanel && !this.rightSidebarHidden && this.activeRightTab !== 'history') {
+      if (this.rightSidebarHidden && this.showHistoryPanel) {
         this.activeRightTab = 'history';
         this.ensureRightSidebarVisible();
         this.persist();
@@ -2536,7 +2677,7 @@ export const useSettingsStore = defineStore('settings', {
     },
     /** v4.6 F1 — toggle the Properties inspector pane (⌘⇧I). */
     toggleInspector() {
-      if (this.rightSidebarLayout === 'tabs' && this.showInspector && !this.rightSidebarHidden && this.activeRightTab !== 'inspector') {
+      if (this.rightSidebarHidden && this.showInspector) {
         this.activeRightTab = 'inspector';
         this.ensureRightSidebarVisible();
         this.persist();
@@ -2634,6 +2775,38 @@ export const useSettingsStore = defineStore('settings', {
     toggleSyncOnlyRegisteredVaults() {
       this.syncOnlyRegisteredVaults = !this.syncOnlyRegisteredVaults;
       this.persist();
+    },
+    addGitSyncTarget(localPath: string, name?: string) {
+      const trimmed = localPath.trim();
+      if (!trimmed) return;
+      const norm = normalizeVaultPath(trimmed);
+      const existing = this.gitSyncTargets.find((t) => normalizeVaultPath(t.localPath) === norm);
+      if (existing) {
+        existing.enabled = true;
+        if (name?.trim()) existing.name = name.trim();
+        this.persist();
+        return;
+      }
+      const fallbackName =
+        trimmed.replace(/\\/g, '/').replace(/\/+$/, '').split('/').pop() || trimmed;
+      this.gitSyncTargets.push({
+        id: `git-target-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        name: (name || fallbackName).trim(),
+        localPath: trimmed,
+        enabled: true,
+      });
+      this.persist();
+    },
+    removeGitSyncTarget(id: string) {
+      this.gitSyncTargets = this.gitSyncTargets.filter((t) => t.id !== id);
+      this.persist();
+    },
+    toggleGitSyncTarget(id: string) {
+      const target = this.gitSyncTargets.find((t) => t.id === id);
+      if (target) {
+        target.enabled = !target.enabled;
+        this.persist();
+      }
     },
     togglePreviewFitWidth() {
       this.previewFitWidth = !this.previewFitWidth;

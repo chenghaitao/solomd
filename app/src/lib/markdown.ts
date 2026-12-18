@@ -10,17 +10,17 @@ import frontMatter from 'markdown-it-front-matter';
 import mark from 'markdown-it-mark';
 import cjkFriendly from 'markdown-it-cjk-friendly';
 import yaml from 'js-yaml';
-import { numberEquations } from './equations.ts';
-import { findMarkdownImagesInLine, parseImageAltSize } from './md-image-url.ts';
-import { sanitizeRenderedHtml } from './sanitize-html.ts';
-import { renderMarkmapSvg } from './markmap-render.ts';
-import { renderExcalidrawSvg } from './excalidraw.ts';
-import { getHljs, getKatex } from './render-deps.ts';
+import { numberEquations } from './equations';
+import { findMarkdownImagesInLine, parseImageAltSize } from './md-image-url';
+import { sanitizeRenderedHtml } from './sanitize-html';
+import { renderMarkmapSvg } from './markmap-render';
+import { renderExcalidrawSvg } from './excalidraw';
+import { getHljs, getKatex } from './render-deps';
 import {
   parseOutlineSegments,
   stripOutlineFormatting,
   type OutlineSegment,
-} from './html-live-render.ts';
+} from './html-live-render';
 import { parseNoteEmbed } from './note-embed';
 
 export { parseOutlineSegments, stripOutlineFormatting, type OutlineSegment };
@@ -136,21 +136,22 @@ export const md = new MarkdownIt({
 // autolinks continue to linkify as expected.
 md.linkify.set({ fuzzyLink: false });
 
-// ---- #380 — allow `file:` link / image destinations -------------------------
-// `[临时记录](file:///F:\缓存目录\临时记录.md)` used to render as its own
-// literal source text: markdown-it's default validator blocks the scheme
-// outright (`BAD_PROTO_RE = /^(vbscript|javascript|file|data):/`), so the
-// `link` rule threw the destination away and emitted plain text. In a local
-// Markdown editor a local-file link is the *point*, so the scheme is allowed
-// back — and so is the inverted case that the fork already relied on:
-// `rewriteLinkUrls()` (./image-resolve.ts) has always rewritten relative links
-// to `file:///…` on export, producing HTML that SoloMD itself could not
-// re-open. The genuinely dangerous schemes stay blocked, exactly as before.
-//
-// The href is left percent-encoded in the DOM on purpose: a bare `C:\…` href
-// is rejected by the sanitizer's URI allow-list, whereas `file:` passes both
-// markdown-it and DOMPurify (see ALLOWED_URI_REGEXP in ./sanitize-html.ts).
-// `openRenderedLink()` decodes it back into a filesystem path.
+// #897 — tag bare URLs and `<...>` autolinks so themes can colour them with
+// `--md-url` independently from `--md-link` (`[label](url)` keeps its label).
+const defaultLinkOpenRenderer = md.renderer.rules.link_open;
+md.renderer.rules.link_open = function (tokens, idx, options, env, self) {
+  const token = tokens[idx];
+  const markup = token.markup || '';
+  if (markup === 'autolink' || markup === 'linkify') {
+    token.attrJoin('class', 'md-url');
+  }
+  if (defaultLinkOpenRenderer) {
+    return defaultLinkOpenRenderer(tokens, idx, options, env, self);
+  }
+  return self.renderToken(tokens, idx, options);
+};
+
+// #380 — allow `file:` link / image destinations
 const stockValidateLink = md.validateLink.bind(md);
 md.validateLink = (url: string): boolean => {
   const str = String(url ?? '').trim().toLowerCase();
@@ -158,8 +159,14 @@ md.validateLink = (url: string): boolean => {
   if (str.startsWith('file:')) return true;
   return stockValidateLink(url);
 };
-// #464 — Allow GFM tables to interrupt blockquotes and lists without requiring
-// a blank line, matching CodeMirror's GFM parser in Live mode (`> quote\n| a | b |`).
+
+// #464 / #793 — Allow GFM tables to interrupt blockquotes and lists without
+// requiring a blank line, matching CodeMirror's GFM parser in Live mode
+// (`> quote\n| a | b |`, `- item\n| a | b |`, `10. item\n| a | b |`).
+// Stock markdown-it's `table` rule rejects `state.sCount[nextLine] < state.blkIndent`
+// even during `silent` terminator checks, so a column-0 table directly below a
+// list item (where `blkIndent >= 2`) never interrupted the list item's lazy
+// paragraph and collapsed into literal `| ... |` text in Split/Preview.
 const tableBlockRule = (md.block.ruler as any).__rules__?.find((r: any) => r.name === 'table');
 if (tableBlockRule) {
   const origTableRule = tableBlockRule.fn;
@@ -207,27 +214,6 @@ if (origParagraphRule) {
   });
 }
 (md.block.ruler as any).__cache__ = null;
-
-// #500 T08-9 — end a pipe table at the first following line that has no `|`.
-// markdown-it keeps consuming body rows until a blank line, so
-//   | a | b |
-//   |---|---|
-//   | 1 | 2 |
-//   prose directly under the table, no blank line
-// swallowed that prose into `<tbody>` (one wide cell). GFM ends the table
-// there. Registered *before* `table` so its silent probe runs while the table
-// rule is still eating rows; it never emits tokens, it only says "stop".
-md.block.ruler.before(
-  'table',
-  'table_no_pipe_terminator',
-  (state, startLine, _endLine, silent) => {
-    if (!silent || (state.parentType as string) !== 'table') return false;
-    const pos = state.bMarks[startLine] + state.tShift[startLine];
-    const max = state.eMarks[startLine];
-    return !state.src.slice(pos, max).includes('|');
-  },
-  { alt: ['blockquote'] },
-);
 
 // ---- Definition List (`Term\n: Definition`, #285) ---------------------------
 // Supports Pandoc / PHP Markdown Extra definition lists (`<dl><dt><dd>`).
@@ -654,16 +640,9 @@ md.inline.ruler.after('image_extended', 'note_embed', (state, silent) => {
 const defaultImageRenderer = md.renderer.rules.image;
 md.renderer.rules.image = function (tokens, idx, options, env, self) {
   const token = tokens[idx];
-  // #493 — Gitee (and a few other domestic image hosts) reject a request whose
-  // `Referer` is `http://tauri.localhost`, which is the origin Tauri 2 gives the
-  // Windows WebView. Every Gitee-hosted image therefore came back 403
-  // (`invalid Referer header`) while the same URL opened fine in a browser or
-  // in Typora. `no-referrer` is the policy a browser applies to a `file://`
-  // page, so it is a well-trodden path, and no host needs the referrer to serve
-  // a plain <img>. Kept per-element rather than a page-wide
-  // `<meta name="referrer">`: that would also drop the referrer on the OAuth
-  // and share links the app opens in the same webview.
-  token.attrSet('referrerpolicy', 'no-referrer');
+  if (!token.attrGet('referrerpolicy')) {
+    token.attrSet('referrerpolicy', 'no-referrer');
+  }
   const rawAlt = token.children
     ? self.renderInlineAsText(token.children, options, env)
     : (token.content || token.attrGet('alt') || '');
@@ -710,6 +689,8 @@ function resolveTokenSourceLine(
   }
   return zeroLine + 1;
 }
+// the 1-indexed source line. App.vue's split-scroll uses these attributes
+// to map editor viewport lines to preview elements for accurate alignment.
 const BLOCK_OPEN_TYPES = new Set([
   'paragraph_open',
   'heading_open',
@@ -742,6 +723,7 @@ function isValidFenceInfoString(rawInfo: string): boolean {
     firstWord === 'mermaid' ||
     firstWord === 'markmap' ||
     firstWord === 'tldraw' ||
+    firstWord === 'excalidraw' ||
     firstWord === 'plantuml' ||
     firstWord === 'puml'
   ) {
@@ -780,7 +762,9 @@ md.renderer.rules.fence = function (tokens, idx, options, env, self) {
   if (!treatInfoAsCodeLine && (lang === 'markmap' || lang === 'mm')) {
     const line = resolveTokenSourceLine(tok.map, env);
     const lineAttr = line ? ` data-source-line="${line}"` : '';
-    return `<div class="markmap-block"${lineAttr}>${renderMarkmapSvg(origContent)}</div>\n`;
+    // #887 — keep the fence body on the wrapper so the Preview pane can open
+    // the graphical mindmap editor and splice edits back into this fence.
+    return `<div class="markmap-block"${lineAttr} data-markmap-source="${encodeURIComponent(origContent)}">${renderMarkmapSvg(origContent)}</div>\n`;
   }
   if (!treatInfoAsCodeLine && lang === 'excalidraw') {
     const line = resolveTokenSourceLine(tok.map, env);
@@ -1197,6 +1181,23 @@ md.renderer.rules.html_block = function (tokens, idx, options, env, self) {
   return `<div data-source-line="${line}">${annotatedHtml}</div>`;
 };
 
+// Terminate a GFM pipe table when a subsequent line contains no pipe (`|`)
+// character (#500 T08-9: prose line immediately following a table without an
+// intervening blank line should render as a `<p>` paragraph, not be swallowed
+// into `<tbody>`).
+md.block.ruler.before(
+  'table',
+  'table_no_pipe_terminator',
+  (state, startLine, _endLine, silent) => {
+    if (!silent || (state.parentType as string) !== 'table') return false;
+    const pos = state.bMarks[startLine] + state.tShift[startLine];
+    const max = state.eMarks[startLine];
+    const lineText = state.src.slice(pos, max);
+    return !lineText.includes('|');
+  },
+  { alt: ['blockquote'] },
+);
+
 // Custom core rule: detect GitHub-style task list items (a leading
 // `[ ]` / `[x]` in the first inline child of a list item) and:
 //   1. add a `task-list-item` class to the <li>
@@ -1568,6 +1569,7 @@ function unwrapInlineHtmlBlocksWithMap(
   if (lastIndex < source.length) {
     segments.push({ text: source.slice(lastIndex), startIdx: lastIndex, isFence: false });
   }
+
   // Precompute 0-based line number at every newline boundary of `source`.
   const lineStarts: number[] = [0];
   for (let i = 0; i < source.length; i++) {
@@ -1729,9 +1731,8 @@ function splitTableRow(line: string): string[] {
 }
 
 /** Cell count as markdown-it sees it: split on `|`, drop the empty leading /
- *  trailing cells produced by an outer `| … |` border. Leading `>` blockquote
- *  markers are stripped first, so a table inside a quote is normalized by its
- *  own columns instead of counting the `>` as cell content. */
+ *  trailing cells produced by an outer `| … |` border. Also strips leading
+ *  `>` blockquote markers so tables inside blockquotes are normalized properly. */
 function tableRowCells(line: string): string[] {
   const stripped = line.replace(/^\s*(?:>\s*)+/, '').trim();
   const cells = splitTableRow(stripped);
@@ -1778,8 +1779,6 @@ function normalizeTableDelimiters(source: string): string {
   const out: string[] = [];
   let inFence = false;
   let fenceChar = '';
-  // `(?:>\s*)*` — a fenced block inside a blockquote (`> ```) is still a fence;
-  // without it the repair pass would treat its contents as table candidates.
   const fenceRe = /^(\s*(?:>\s*)*)(```+|~~~+)/;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -1823,8 +1822,6 @@ function normalizeTableDelimiters(source: string): string {
         for (let k = 0; k < headerCells.length; k++) {
           fixed.push(normalizeDelimiterCell(delimCells[k]));
         }
-        // Keep the quote/indent prefix: a repaired delimiter row inside a
-        // `>` blockquote must stay inside the quote, or the table splits in two.
         const prefix = (next.match(/^\s*(?:>\s*)*/) as RegExpMatchArray)[0];
         out.push(line); // header unchanged
         out.push(`${prefix}| ${fixed.join(' | ')} |`); // corrected delimiter

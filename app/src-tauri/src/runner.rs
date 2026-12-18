@@ -878,6 +878,7 @@ pub fn run_with(initial_file: Option<String>) {
             commands::write_binary_file,
             commands::write_binary_file_chunk_raw,
             commands::get_temp_dir,
+            commands::get_os_version,
             commands::cleanup_temp_dir,
             commands::extract_textpack,
             commands::repack_textpack,
@@ -893,6 +894,7 @@ pub fn run_with(initial_file: Option<String>) {
             // nothing: the click reset the dialog's own progress state while the
             // Rust download kept going and still launched the installer.
             commands::cancel_update_download,
+            commands::take_update_outcome,
             image_upload::upload_image,
             commands::list_dir,
             commands::fs_create_file,
@@ -934,6 +936,7 @@ pub fn run_with(initial_file: Option<String>) {
             commands::convert_image_format,
             commands::read_snippets_file,
             commands::write_snippets_file,
+            commands::append_script_log,
             html_preview::html_preview_register,
             html_preview::html_preview_release,
             spellcheck::spellcheck_init,

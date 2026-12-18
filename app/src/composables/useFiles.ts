@@ -18,6 +18,7 @@ import { useMissingFilesStore } from '../stores/missingFiles';
 import { openImageOverlay, type OverlayStrings } from '../lib/image-overlay';
 import { loadSafImageDataUrl, resolveImageFallbackPaths, resolveImagePath } from '../lib/image-resolve';
 import { openPath as openWithSystemDefault } from '@tauri-apps/plugin-opener';
+import { checkExternalOpenPath } from '../lib/external-open-safety';
 import { useI18n } from '../i18n';
 import type { FileReadResult, Tab } from '../types';
 import { isSafPath, toSafPath, fromSafPath, safList, safCreate, safRead, safWrite, safLaunchPicker } from '../lib/saf-fs';
@@ -792,9 +793,19 @@ export function useFiles() {
     path: string,
     opts: { bypassNewWindow?: boolean } = {},
   ) {
-    const ext = (path.split('.').pop() || '').toLowerCase();
+    // #881 — classify by the Windows-normalized path (trailing dots/spaces and
+    // `::$DATA` stripped) so `payload.bat.` can never slip past the opener
+    // deny list and execute via ShellExecute.
+    const check = checkExternalOpenPath(path);
+    if (check.blocked) {
+      console.warn('[link] refused to open unsafe link target:', path, check.reason);
+      toasts.error(t('toast.openFailed', { error: `${check.reason}: ${path}` }));
+      return;
+    }
+    const ext = check.ext;
+    const safePath = check.path;
     if (ext === 'textpack' || ext === 'textbundle' || ext === 'mdz') {
-      return openPath(path, opts);
+      return openPath(safePath, opts);
     }
     const isImage = IMAGE_EXTENSIONS.has(ext);
     const isTextLike = TEXT_LINK_EXTENSIONS.has(ext);
@@ -802,11 +813,11 @@ export function useFiles() {
       if (import.meta.env.DEV) {
         (window as unknown as { __lastLinkOpen?: unknown }).__lastLinkOpen = {
           mode: 'external',
-          path,
+          path: safePath,
         };
       }
       try {
-        await openWithSystemDefault(path);
+        await openWithSystemDefault(safePath);
       } catch (e) {
         console.error('openWithSystemDefault failed', e);
         toasts.error(t('toast.openFailed', { error: String(e) }));
@@ -816,10 +827,10 @@ export function useFiles() {
     if (import.meta.env.DEV) {
       (window as unknown as { __lastLinkOpen?: unknown }).__lastLinkOpen = {
         mode: isImage ? 'image' : isTextLike ? 'internal' : 'convert',
-        path,
+        path: safePath,
       };
     }
-    return openPath(path, opts);
+    return openPath(safePath, opts);
   }
 
   async function openAndConvert(path: string, ext: string) {

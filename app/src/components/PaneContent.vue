@@ -2,6 +2,7 @@
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue';
 import Editor from './Editor.vue';
 import Preview from './Preview.vue';
+import Minimap from './Minimap.vue';
 import HtmlPreview from './HtmlPreview.vue';
 import ExcalidrawFileView from './ExcalidrawFileView.vue';
 import { isHtmlTab, shouldShowHtmlEditor, shouldShowHtmlPreview } from '../lib/html-preview';
@@ -37,6 +38,7 @@ const settings = useSettingsStore();
 const tiles = useTilesStore();
 const tabs = useTabsStore();
 const { t } = useI18n();
+const isZhLocale = computed(() => (settings.language || '').toLowerCase().startsWith('zh'));
 
 const editorRef = ref<InstanceType<typeof Editor> | null>(null);
 const previewRef = ref<InstanceType<typeof Preview> | null>(null);
@@ -128,14 +130,19 @@ function onSelection(text: string) {
 
 let markScrollDriver: ((which: 'editor' | 'preview', ms?: number) => void) | null = null;
 
-function gotoLine(line: number, highlightQuery?: string) {
+interface HighlightOptions {
+  regex?: boolean;
+  caseSensitive?: boolean;
+}
+
+function gotoLine(line: number, highlightQuery?: string, highlightOpts?: HighlightOptions) {
   if (settings.viewMode === 'preview' || settings.viewMode === 'reading') {
-    previewRef.value?.scrollToLine(line, highlightQuery);
+    previewRef.value?.scrollToLine(line, highlightQuery, highlightOpts);
   } else {
     markScrollDriver?.('editor', 400);
-    editorRef.value?.gotoLine(line, highlightQuery);
+    editorRef.value?.gotoLine(line, highlightQuery, highlightOpts);
     if (settings.viewMode === 'split') {
-      previewRef.value?.scrollToLine(line, highlightQuery);
+      previewRef.value?.scrollToLine(line, highlightQuery, highlightOpts);
     }
   }
 }
@@ -734,12 +741,15 @@ onMounted(() => {
   window.addEventListener('solomd:outline-goto', onOutlineGotoEvent);
   window.addEventListener('solomd:anchor-goto', onAnchorGotoEvent);
   window.addEventListener('solomd:insert-markdown', onInsertMarkdownEvent);
+  window.addEventListener('solomd:script-editor-call', onScriptEditorCallEvent);
   window.addEventListener('solomd:insert-image-path', onInsertImagePathEvent);
   window.addEventListener('solomd:insert-image-url', onInsertImageUrlEvent);
+  window.addEventListener('solomd:insert-image-bytes', onInsertImageBytesEvent);
   window.addEventListener('solomd:upload-local-images', onUploadLocalImagesEvent);
   window.addEventListener('solomd:editor-find', onEditorFindEvent);
   window.addEventListener('solomd:preview-search', onPreviewSearchEvent);
   window.addEventListener('solomd:fold', onFoldEvent);
+  window.addEventListener('solomd:edit-table', onEditTableEvent);
   window.addEventListener('solomd:edit-formula', onEditFormulaEvent);
 });
 
@@ -761,12 +771,15 @@ onBeforeUnmount(() => {
   window.removeEventListener('solomd:outline-goto', onOutlineGotoEvent);
   window.removeEventListener('solomd:anchor-goto', onAnchorGotoEvent);
   window.removeEventListener('solomd:insert-markdown', onInsertMarkdownEvent);
+  window.removeEventListener('solomd:script-editor-call', onScriptEditorCallEvent);
   window.removeEventListener('solomd:insert-image-path', onInsertImagePathEvent);
   window.removeEventListener('solomd:insert-image-url', onInsertImageUrlEvent);
+  window.removeEventListener('solomd:insert-image-bytes', onInsertImageBytesEvent);
   window.removeEventListener('solomd:upload-local-images', onUploadLocalImagesEvent);
   window.removeEventListener('solomd:editor-find', onEditorFindEvent);
   window.removeEventListener('solomd:preview-search', onPreviewSearchEvent);
   window.removeEventListener('solomd:fold', onFoldEvent);
+  window.removeEventListener('solomd:edit-table', onEditTableEvent);
   window.removeEventListener('solomd:edit-formula', onEditFormulaEvent);
 });
 
@@ -782,9 +795,13 @@ function onPreviewTopline(line: number) {
 }
 
 function onOutlineGotoEvent(e: Event) {
-  const { line, paneId, query } = (e as CustomEvent).detail;
+  const { line, paneId, query, regex, caseSensitive } = (e as CustomEvent).detail;
   if (paneId !== props.paneId) return;
-  gotoLine(line, typeof query === 'string' ? query : undefined);
+  gotoLine(
+    line,
+    typeof query === 'string' ? query : undefined,
+    regex || caseSensitive ? { regex: !!regex, caseSensitive: !!caseSensitive } : undefined,
+  );
 }
 
 /** #667 — Resolve `#anchor` intra-document heading/footnote links across
@@ -892,6 +909,32 @@ function onInsertMarkdownEvent(e: Event) {
   }
 }
 
+// #888 — script snippet runtime asks the active editor to read/modify content.
+function onScriptEditorCallEvent(e: Event) {
+  const detail = ((e as CustomEvent).detail ?? {}) as {
+    id?: string;
+    paneId?: string;
+    method?: string;
+    args?: unknown;
+  };
+  const paneId = typeof detail.paneId === 'string' && detail.paneId ? detail.paneId : null;
+  if (paneId ? paneId !== props.paneId : !isFocused.value) return;
+  const id = String(detail.id ?? '');
+  if (!id) return;
+  let response: { id: string; ok: boolean; result?: unknown; error?: string };
+  try {
+    const ed = editorRef.value as unknown as {
+      scriptApi?: (method: string, args?: unknown) => unknown;
+    } | null;
+    if (!ed?.scriptApi) throw new Error('Editor is not ready');
+    const result = ed.scriptApi(String(detail.method ?? ''), detail.args);
+    response = { id, ok: true, result };
+  } catch (err) {
+    response = { id, ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+  window.dispatchEvent(new CustomEvent('solomd:script-editor-response', { detail: response }));
+}
+
 function onInsertImagePathEvent(e: Event) {
   const { path, paneId } = (e as CustomEvent).detail;
   if (paneId !== props.paneId) return;
@@ -906,6 +949,14 @@ function onInsertImageUrlEvent(e: Event) {
   ed?.insertImageUrl?.(url, alt || '');
 }
 
+function onInsertImageBytesEvent(e: Event) {
+  const detail = ((e as CustomEvent).detail ?? {}) as { bytes?: unknown; paneId?: string };
+  if (detail.paneId && detail.paneId !== props.paneId) return;
+  if (!(detail.bytes instanceof Uint8Array)) return;
+  const ed = editorRef.value as unknown as { insertDrawing?: (bytes: Uint8Array) => void } | null;
+  ed?.insertDrawing?.(detail.bytes);
+}
+
 function onUploadLocalImagesEvent(e: Event) {
   const { paneId } = (e as CustomEvent).detail;
   if (paneId !== props.paneId) return;
@@ -914,12 +965,20 @@ function onUploadLocalImagesEvent(e: Event) {
 }
 
 function onEditorFindEvent(e: Event) {
-  const { paneId } = (e as CustomEvent).detail || {};
+  const detail = (e as CustomEvent).detail || {};
+  const { paneId, step } = detail;
   // No paneId → the focused pane handles it.
   if (paneId && paneId !== props.paneId) return;
   if (!paneId && !isFocused.value) return;
-  const ed = editorRef.value as unknown as { openFind?: (replace?: boolean) => void } | null;
-  ed?.openFind?.(!!(e as CustomEvent).detail?.replace);
+  const ed = editorRef.value as unknown as {
+    openFind?: (replace?: boolean) => void;
+    stepFind?: (dir: 1 | -1) => void;
+  } | null;
+  if (step === 1 || step === -1) {
+    ed?.stepFind?.(step);
+    return;
+  }
+  ed?.openFind?.(!!detail.replace);
 }
 
 /** Formula editor — same focused-pane routing as find. */
@@ -929,6 +988,15 @@ function onEditFormulaEvent(e: Event) {
   if (!paneId && !isFocused.value) return;
   const ed = editorRef.value as unknown as { openFormulaAtCursor?: () => void } | null;
   ed?.openFormulaAtCursor?.();
+}
+
+/** Grid table editor — same focused-pane routing as find. */
+function onEditTableEvent(e: Event) {
+  const { paneId } = (e as CustomEvent).detail || {};
+  if (paneId && paneId !== props.paneId) return;
+  if (!paneId && !isFocused.value) return;
+  const ed = editorRef.value as unknown as { openTableAtCursor?: () => void } | null;
+  ed?.openTableAtCursor?.();
 }
 
 /** Heading folding — same focused-pane routing as find (#fold). */
@@ -944,9 +1012,17 @@ function onFoldEvent(e: Event) {
 
 function onPreviewSearchEvent(e: Event) {
   if (settings.viewMode === 'reading') return;
-  const { paneId } = (e as CustomEvent).detail;
+  const { paneId, step } = (e as CustomEvent).detail || {};
   if (paneId !== props.paneId) return;
-  (previewRef.value as unknown as { openSearch?: () => void } | null)?.openSearch?.();
+  const pv = previewRef.value as unknown as {
+    openSearch?: () => void;
+    stepSearch?: (dir: 1 | -1) => void;
+  } | null;
+  if (step === 1 || step === -1) {
+    pv?.stepSearch?.(step);
+    return;
+  }
+  pv?.openSearch?.();
 }
 </script>
 
@@ -980,16 +1056,26 @@ function onPreviewSearchEvent(e: Event) {
         class="split-hover-band"
         :style="{ top: `${editorHoverBand.top}px`, height: `${editorHoverBand.height}px` }"
       />
-      <Editor
-        :key="editorImplementationKey"
-        ref="editorRef"
-        :tab="tab"
-        :focus-mode="settings.focusMode"
-        :typewriter-mode="settings.typewriterMode"
-        :spell-check="settings.spellCheck"
-        @cursor="onCursor"
-        @selection="onSelection"
-      />
+      <div class="editor-stage">
+        <Editor
+          :key="editorImplementationKey"
+          ref="editorRef"
+          :tab="tab"
+          :focus-mode="settings.focusMode"
+          :typewriter-mode="settings.typewriterMode"
+          :spell-check="settings.spellCheck"
+          @cursor="onCursor"
+          @selection="onSelection"
+        />
+        <Minimap
+          v-if="settings.showEditorMinimap"
+          variant="editor"
+          :text="tab.content"
+          scroller-selector=".cm-scroller, .plain-block-editor, .plain-editor"
+          :width="settings.minimapWidth"
+          :label="isZhLocale ? '文档缩略图（点击或拖动跳转，滚轮滚动）' : 'Document minimap (click or drag to jump, wheel to scroll)'"
+        />
+      </div>
     </div>
     <!-- #367 — draggable divider between editor and preview. -->
     <div
@@ -1024,14 +1110,24 @@ function onPreviewSearchEvent(e: Event) {
         v-else-if="isExcalidraw"
         :tab="tab"
       />
-      <Preview
-        v-else
-        ref="previewRef"
-        :source="previewSource"
-        :file-path="tab.filePath"
-        :tab-id="tab.id"
-        @topline="onPreviewTopline"
-      />
+      <div v-else class="preview-stage">
+        <Preview
+          ref="previewRef"
+          :source="previewSource"
+          :file-path="tab.filePath"
+          :tab-id="tab.id"
+          @topline="onPreviewTopline"
+        />
+        <Minimap
+          v-if="settings.showPreviewMinimap"
+          variant="preview"
+          :text="previewSource"
+          scroller-selector=".preview-host"
+          content-selector=".preview-content"
+          :width="settings.minimapWidth"
+          :label="isZhLocale ? '预览缩略图（点击或拖动跳转，滚轮滚动）' : 'Preview minimap (click or drag to jump, wheel to scroll)'"
+        />
+      </div>
     </div>
   </div>
 </template>
@@ -1051,6 +1147,24 @@ function onPreviewSearchEvent(e: Event) {
   min-width: 0;
   height: 100%;
   position: relative;
+}
+/* #892 — editor/preview pane + optional minimap share the pane width. */
+.editor-stage,
+.preview-stage {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.editor-stage > :deep(.cm-host),
+.editor-stage > :deep(.plain-host),
+.preview-stage > :deep(.preview-host) {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: auto;
+  height: 100%;
 }
 .split-hover-band {
   position: absolute;

@@ -22,8 +22,10 @@ import { inlineLocalImages, rewriteImageUrls, rewriteLinkUrls } from './image-re
 import { buildGithubMarkdownCss, type RenderStylePreset } from './github-markdown-style';
 import { blobToPng, loadImageBlob } from './image-clipboard';
 import { renderPlantumlForExport } from './plantuml';
+import { renderTldrawBlocksInContainer } from './diagram-export';
 import { buildPagedCanvas, searchWindowPx } from './pdf-paginate';
 import { buildExportCustomCss, getActiveCustomCss } from './custom-theme';
+import { resolvePdfDocumentTitle } from './pdf-title';
 
 const EXPORT_TIMEOUT_MS = 30_000;
 
@@ -135,21 +137,26 @@ const PDF_CSS = `
   :where(.pdf-page) h5 { font-size: 1em; color: var(--md-h5, #59636e); }
   :where(.pdf-page) h6 { font-size: 1em; color: var(--md-h6, #59636e); }
   :where(.pdf-page) p { margin: .85em 0; }
+  :where(.pdf-page) strong { color: var(--md-strong, var(--text, #1f2328)); }
+  :where(.pdf-page) em { color: var(--md-em, var(--text, #1f2328)); }
   :where(.pdf-page) a {
-    color: var(--accent-text, var(--md-link, #0b5cad));
+    color: var(--md-link, var(--accent-text, #0b5cad));
     text-decoration: none;
     border-bottom: 1px solid #c9dcf0;
+  }
+  :where(.pdf-page) a.md-url {
+    color: var(--md-url, var(--md-link, var(--accent-text, #0b5cad)));
   }
   :where(.pdf-page) code {
     font-family: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
     font-size: .88em;
-    background: var(--fill-1, var(--md-code-bg, #f6f8fa));
+    background: var(--md-code-bg, var(--fill-1, #f6f8fa));
     padding: .15em .45em;
     border-radius: 4px;
     color: var(--md-code, #1f2328);
   }
   :where(.pdf-page) pre {
-    background: var(--fill-1, var(--md-code-bg, #f6f8fa));
+    background: var(--md-code-bg, var(--fill-1, #f6f8fa));
     padding: 14px 18px;
     border-radius: 8px;
     /* #211 — paper can't scroll, so long code lines MUST wrap or they get
@@ -233,12 +240,12 @@ const PDF_CSS = `
     -webkit-user-select: none;
   }
   :where(.pdf-page) blockquote {
-    border-left: 4px solid var(--accent, #3d444d);
+    border-left: 4px solid var(--md-quote-border, var(--accent, #3d444d));
     margin: 1.3em 0;
     padding: .5em 1.1em;
     color: var(--md-quote, #59636e);
     font-style: italic;
-    background: #f9fafb;
+    background: var(--md-quote-bg, #f9fafb);
     border-radius: 0 4px 4px 0;
     page-break-inside: avoid;
     break-inside: avoid;
@@ -264,6 +271,7 @@ const PDF_CSS = `
     vertical-align: middle;
   }
   :where(.pdf-page) li { margin: .3em 0; }
+  :where(.pdf-page) li::marker { color: var(--md-list, var(--text-muted, #59636e)); }
   :where(.pdf-page) table {
     border-collapse: collapse;
     margin: 1.3em 0;
@@ -297,7 +305,7 @@ const PDF_CSS = `
   .pdf-page tbody tr:nth-child(even) { background: #f9fafb; }
   .pdf-page hr {
     border: none;
-    border-top: 1px solid #e4e6e9;
+    border-top: 1px solid var(--md-hr, #e4e6e9);
     margin: 2.2em 0;
   }
   .pdf-page img {
@@ -343,6 +351,7 @@ const PDF_CSS = `
 `;
 
 async function processMermaidBlocks(container: HTMLElement) {
+  await renderTldrawBlocksInContainer(container, false);
   const blocks = container.querySelectorAll('pre > code.language-mermaid');
   if (!blocks.length) return;   // no diagrams: never pay for the renderer
   // #522 — share the preview's serial queue and theme+source cache. Export
@@ -458,6 +467,8 @@ export interface JsPdfLinkTargetOptions {
 export interface JsPdfLinkLike {
   setPage(page: number): unknown;
   link(x: number, y: number, w: number, h: number, options: JsPdfLinkTargetOptions): unknown;
+  setProperties?: (props: { title?: string }) => unknown;
+  setDocumentProperties?: (props: { title?: string }) => unknown;
   internal?: { getNumberOfPages?: () => number };
 }
 
@@ -956,6 +967,8 @@ export interface PdfExportFlags {
   tocTitle?: string;
   /** #597 — Optional cover page title for merged folder books (rendered as a non-heading div so it never enters bookmarks/TOC). */
   coverTitle?: string;
+  /** #876 — PDF document-properties title (defaults to root folder → first H1 → file name). */
+  documentTitle?: string;
   /** #756 — Markdown rendering preset ('default' or 'github'). */
   renderStyle?: RenderStylePreset;
 }
@@ -972,6 +985,9 @@ export async function capturePdfRaster(
   await loadRenderDeps(); // rendered once — no placeholder math / plain code
   const imageRoot = extractImageRoot(source || '');
   const stripped = (source || '').replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
+  const documentTitle =
+    exportFlags?.documentTitle?.trim() ||
+    resolvePdfDocumentTitle({ markdown: stripped, fileName: title });
   const wantToc =
     typeof exportFlags?.includeTocPage === 'boolean'
       ? exportFlags.includeTocPage
@@ -1337,6 +1353,17 @@ export async function capturePdfRaster(
       async finish(): Promise<Blob> {
         await worker.toPdf();
         const pdf = prop?.pdf;
+        if (pdf) {
+          try {
+            if (typeof pdf.setProperties === 'function') {
+              pdf.setProperties({ title: documentTitle });
+            } else if (typeof pdf.setDocumentProperties === 'function') {
+              pdf.setDocumentProperties({ title: documentTitle });
+            }
+          } catch (err) {
+            console.warn('[pdf] title metadata skipped', err);
+          }
+        }
         const totalPages =
           typeof pdf?.internal?.getNumberOfPages === 'function'
             ? pdf.internal.getNumberOfPages()

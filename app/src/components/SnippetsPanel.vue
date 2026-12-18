@@ -60,13 +60,14 @@
         v-for="item in filteredSnippets"
         :key="item.id"
         class="snippets-panel__item"
-        :class="{ 'is-pinned': item.pinned }"
-        :title="t('snippets.dblClickHint')"
-        @dblclick="insertSnippet(item)"
+        :class="{ 'is-pinned': item.pinned, 'is-script': snippetTypeOf(item) === 'script' }"
+        :title="snippetTypeOf(item) === 'script' ? t('snippets.dblClickRunHint') : t('snippets.dblClickHint')"
+        @dblclick="onItemDblClick(item)"
         @contextmenu.prevent.stop="openCtx($event, item)"
       >
         <div class="snippets-panel__item-head">
           <span class="snippets-panel__item-name">{{ item.name }}</span>
+          <span v-if="snippetTypeOf(item) === 'script'" class="snippets-panel__item-script">{{ t('snippets.scriptBadge') }}</span>
           <span v-if="item.pinned" class="snippets-panel__item-pin">{{ t('snippets.pinned') }}</span>
           <span v-if="item.category" class="snippets-panel__item-cat">{{ item.category }}</span>
         </div>
@@ -78,30 +79,52 @@
       </div>
     </div>
 
-    <!-- Right-click context menu (#726, #738 viewport-clamped) -->
+    <!-- Right-click context menu (#726, #738 viewport-clamped, #874 access keys & pin grouping) -->
     <Teleport to="body">
       <div
         v-if="ctxMenu"
         ref="ctxMenuEl"
         class="snippets-panel__ctx"
+        role="menu"
         :style="{ left: ctxMenu.x + 'px', top: ctxMenu.y + 'px' }"
         @click.stop
       >
         <template v-if="ctxMenu.item">
-          <button @click="insertSnippet(ctxMenu.item); ctxMenu = null">{{ t('snippets.insert') }}</button>
-          <button @click="openEdit(ctxMenu.item); ctxMenu = null">{{ t('snippets.edit') }}</button>
-          <button @click="duplicateSnippet(ctxMenu.item); ctxMenu = null">{{ t('snippets.duplicate') }}</button>
-          <button @click="togglePin(ctxMenu.item); ctxMenu = null">
-            {{ ctxMenu.item.pinned ? t('snippets.unpin') : t('snippets.pin') }}
+          <button
+            v-if="snippetTypeOf(ctxMenu.item) === 'script'"
+            data-accesskey="R"
+            :disabled="!!runningScriptId"
+            @click="runScriptSnippet(ctxMenu.item); ctxMenu = null"
+          >
+            <span>{{ t('snippets.runScript') }}<span v-if="!isMobile()" class="ctx-acc">(<u>R</u>)</span></span>
           </button>
-          <button class="danger" @click="removeSnippet(ctxMenu.item); ctxMenu = null">{{ t('snippets.delete') }}</button>
+          <button v-else data-accesskey="I" @click="insertSnippet(ctxMenu.item); ctxMenu = null">
+            <span>{{ t('snippets.insert') }}<span v-if="!isMobile()" class="ctx-acc">(<u>I</u>)</span></span>
+          </button>
+          <button data-accesskey="E" @click="openEdit(ctxMenu.item); ctxMenu = null">
+            <span>{{ t('snippets.edit') }}<span v-if="!isMobile()" class="ctx-acc">(<u>E</u>)</span></span>
+          </button>
+          <button data-accesskey="C" @click="duplicateSnippet(ctxMenu.item); ctxMenu = null">
+            <span>{{ t('snippets.duplicate') }}<span v-if="!isMobile()" class="ctx-acc">(<u>C</u>)</span></span>
+          </button>
+          <button class="danger" data-accesskey="D" @click="removeSnippet(ctxMenu.item); ctxMenu = null">
+            <span>{{ t('snippets.delete') }}<span v-if="!isMobile()" class="ctx-acc">(<u>D</u>)</span></span>
+          </button>
           <div class="snippets-panel__ctx-sep" />
         </template>
-        <button @click="openCreate(); ctxMenu = null">+ {{ t('snippets.add') }}</button>
+        <button data-accesskey="A" @click="openCreate(); ctxMenu = null">
+          <span>+ {{ t('snippets.add') }}<span v-if="!isMobile()" class="ctx-acc">(<u>A</u>)</span></span>
+        </button>
         <div class="snippets-panel__ctx-sep" />
         <button @click="importSnippetsJson(); ctxMenu = null">{{ t('snippets.importJson') }}</button>
         <button @click="exportSnippetsJson(); ctxMenu = null">{{ t('snippets.exportJson') }}</button>
         <button v-if="snippetsFilePath" @click="revealSnippetsConfig(); ctxMenu = null">{{ t('snippets.revealConfigFile') }}</button>
+        <template v-if="ctxMenu.item">
+          <div class="snippets-panel__ctx-sep" />
+          <button data-accesskey="T" @click="togglePin(ctxMenu.item); ctxMenu = null">
+            <span>{{ ctxMenu.item.pinned ? t('snippets.unpin') : t('snippets.pin') }}<span v-if="!isMobile()" class="ctx-acc">(<u>T</u>)</span></span>
+          </button>
+        </template>
       </div>
     </Teleport>
 
@@ -119,24 +142,62 @@
           <button class="snippets-panel__close" @click="editorOpen = false">×</button>
         </header>
         <div class="snippets-panel__modal-body">
+          <div class="snippets-panel__field">
+            <span>{{ t('snippets.typeLabel') }}</span>
+            <div class="snippets-panel__type-toggle" role="radiogroup" :aria-label="t('snippets.typeLabel')">
+              <button
+                type="button"
+                role="radio"
+                :aria-checked="draftType === 'text'"
+                class="snippets-panel__type-btn"
+                :class="{ 'is-active': draftType === 'text' }"
+                @click="draftType = 'text'"
+              >
+                {{ t('snippets.typeText') }}
+              </button>
+              <button
+                type="button"
+                role="radio"
+                :aria-checked="draftType === 'script'"
+                class="snippets-panel__type-btn"
+                :class="{ 'is-active': draftType === 'script' }"
+                @click="draftType = 'script'"
+              >
+                {{ t('snippets.typeScript') }}
+              </button>
+            </div>
+          </div>
           <label class="snippets-panel__field">
             <span>{{ t('snippets.nameLabel') }}</span>
             <input v-model="draftName" type="text" :placeholder="t('snippets.namePlaceholder')" />
           </label>
           <label class="snippets-panel__field">
             <span>{{ t('snippets.categoryLabel') }}</span>
-            <input v-model="draftCategory" type="text" placeholder="Alert / HTML / Meta" />
+            <input v-model="draftCategory" type="text" placeholder="Alert / HTML / Meta / Script" />
           </label>
           <label class="snippets-panel__field">
-            <span>{{ t('snippets.contentLabel') }}</span>
+            <span>{{ draftType === 'script' ? t('snippets.scriptContentLabel') : t('snippets.contentLabel') }}</span>
             <textarea
               ref="draftTextarea"
               v-model="draftContent"
               rows="7"
-              :placeholder="t('snippets.contentPlaceholder')"
+              :class="{ 'is-script': draftType === 'script' }"
+              :placeholder="draftType === 'script' ? t('snippets.scriptPlaceholder') : t('snippets.contentPlaceholder')"
             />
           </label>
-          <div class="snippets-panel__vars">
+          <div v-if="draftType === 'script'" class="snippets-panel__vars snippets-panel__script-help">
+            <div class="snippets-panel__vars-label">{{ t('snippets.scriptDocsHint') }}</div>
+            <div class="snippets-panel__script-actions">
+              <button type="button" class="snippets-panel__var-chip" @click="appendVarToken(SNIPPET_SCRIPT_EXAMPLE)">
+                {{ t('snippets.insertExample') }}
+              </button>
+            </div>
+            <details class="snippets-panel__docs">
+              <summary>{{ t('snippets.apiDocs') }}</summary>
+              <pre class="snippets-panel__docs-body">{{ scriptDocsText }}</pre>
+            </details>
+          </div>
+          <div v-else class="snippets-panel__vars">
             <div class="snippets-panel__vars-label">{{ t('snippets.varsHint') }}</div>
             <div class="snippets-panel__var-chips">
               <button
@@ -166,6 +227,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import { clampContextMenuPosition } from '../lib/context-menu-position';
+import { isMobile } from '../lib/platform';
 import { confirm as tauriConfirm, open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { invoke } from '@tauri-apps/api/core';
 import PanelHeader from './panel/PanelHeader.vue';
@@ -175,7 +237,9 @@ import { useTabsStore } from '../stores/tabs';
 import { useTilesStore } from '../stores/tiles';
 import { useToastsStore } from '../stores/toasts';
 import { useWorkspaceIndexStore } from '../stores/workspaceIndex';
+import { useWorkspaceStore } from '../stores/workspace';
 import { revealInFileManager } from '../lib/reveal-in-file-manager';
+import { getOsVersionString, getSoloMdVersion } from '../lib/app-env';
 import { useI18n } from '../i18n';
 import {
   SNIPPET_VARIABLES,
@@ -188,12 +252,26 @@ import {
   promoteSnippetOnUse,
   saveSnippets,
   serializeSnippetsJson,
+  snippetTypeOf,
   sortSnippets,
   syncSnippetsWithDisk,
   toInsertMarkdownPayload,
   unpinSnippet,
   type SnippetItem,
+  type SnippetType,
 } from '../lib/snippets';
+import {
+  basenameOfPath,
+  buildSnippetScriptContext,
+  createSnippetRuntime,
+  type SnippetScriptHost,
+} from '../lib/snippet-script';
+import { createDomSnippetHost } from '../lib/snippet-host';
+import {
+  SNIPPET_SCRIPT_API_DOCS_EN,
+  SNIPPET_SCRIPT_API_DOCS_ZH,
+  SNIPPET_SCRIPT_EXAMPLE,
+} from '../lib/snippet-script-docs';
 
 const props = defineProps<{
   selectionText?: string;
@@ -204,6 +282,7 @@ const tabs = useTabsStore();
 const tiles = useTilesStore();
 const toasts = useToastsStore();
 const wsIndex = useWorkspaceIndexStore();
+const workspace = useWorkspaceStore();
 const { t } = useI18n();
 
 const snippets = ref<SnippetItem[]>(loadSnippets());
@@ -216,8 +295,13 @@ const editorOpen = ref(false);
 const editingId = ref<string | null>(null);
 const draftName = ref('');
 const draftCategory = ref('');
+const draftType = ref<SnippetType>('text');
 const draftContent = ref('');
 const draftTextarea = ref<HTMLTextAreaElement | null>(null);
+const runningScriptId = ref<string | null>(null);
+const scriptDocsText = computed(() =>
+  settings.language === 'zh' ? SNIPPET_SCRIPT_API_DOCS_ZH : SNIPPET_SCRIPT_API_DOCS_EN,
+);
 
 const filteredSnippets = computed(() => {
   const q = query.value.trim().toLowerCase();
@@ -235,7 +319,10 @@ function previewText(content: string): string {
   return oneLine.length > 90 ? oneLine.slice(0, 90) + '…' : oneLine;
 }
 
-function resolvePrevNextBasenames(activePath: string | undefined): { prev: string; next: string } {
+function resolvePrevNextBasenames(
+  activePath: string | undefined,
+  keepExt = false,
+): { prev: string; next: string } {
   if (!activePath) return { prev: '', next: '' };
   const norm = (p: string) => p.replace(/\\/g, '/');
   const cur = norm(activePath);
@@ -249,14 +336,161 @@ function resolvePrevNextBasenames(activePath: string | undefined): { prev: strin
     .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
   const idx = siblings.findIndex((e) => norm(e.path) === cur);
   if (idx < 0) return { prev: '', next: '' };
-  const stripExt = (n: string) => n.replace(/\.[^.]+$/, '');
+  const stripExt = (n: string) => (keepExt ? n : n.replace(/\.[^.]+$/, ''));
   return {
     prev: idx > 0 ? stripExt(siblings[idx - 1].name) : '',
     next: idx + 1 < siblings.length ? stripExt(siblings[idx + 1].name) : '',
   };
 }
 
-function insertSnippet(item: SnippetItem) {
+function onItemDblClick(item: SnippetItem) {
+  if (snippetTypeOf(item) === 'script') {
+    void runScriptSnippet(item);
+    return;
+  }
+  void insertSnippet(item);
+}
+
+/** #888 — route a script's editor API call to the focused pane's editor. */
+function callEditorFromScript(method: string, args?: unknown): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const id = `s-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    let settled = false;
+    let timer = 0;
+    function cleanup() {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      window.removeEventListener('solomd:script-editor-response', onResponse);
+    }
+    function onResponse(ev: Event) {
+      const detail = ((ev as CustomEvent).detail ?? {}) as {
+        id?: string;
+        ok?: boolean;
+        result?: unknown;
+        error?: string;
+      };
+      if (detail.id !== id) return;
+      cleanup();
+      if (detail.ok) resolve(detail.result);
+      else reject(new Error(String(detail.error || 'Editor call failed')));
+    }
+    window.addEventListener('solomd:script-editor-response', onResponse);
+    timer = window.setTimeout(() => {
+      cleanup();
+      reject(new Error('Editor did not respond'));
+    }, 800);
+    window.dispatchEvent(
+      new CustomEvent('solomd:script-editor-call', {
+        detail: { id, paneId: tiles.focusedPaneId, method, args },
+      }),
+    );
+  });
+}
+
+function scriptVaultName(): string {
+  const folder = workspace.currentFolder || '';
+  if (!folder) return '';
+  if (folder.startsWith('saf:')) {
+    return workspace.safName || workspace.safVaults?.[folder]?.name || '';
+  }
+  return basenameOfPath(folder);
+}
+
+function scriptLanguageOf(fileName: string): string {
+  const dot = fileName.lastIndexOf('.');
+  if (dot < 0) return 'markdown';
+  const ext = fileName.slice(dot + 1).toLowerCase();
+  if (ext === 'md' || ext === 'markdown' || ext === 'mdx') return 'markdown';
+  return ext || 'markdown';
+}
+
+/** #888 — run a `script` snippet against the active note. */
+async function runScriptSnippet(item: SnippetItem) {
+  if (runningScriptId.value) {
+    toasts.info(t('snippets.scriptBusy'));
+    return;
+  }
+  runningScriptId.value = item.id;
+  const active = tabs.activeTab;
+  const fileName = active?.fileName || basenameOfPath(active?.filePath || '');
+  const { prev, next } = resolvePrevNextBasenames(active?.filePath, true);
+  let selection = props.selectionText ?? '';
+  if (!selection) {
+    try {
+      const state = (await callEditorFromScript('getState')) as {
+        selection?: { text?: string };
+      } | null;
+      selection = state?.selection?.text ?? '';
+    } catch {
+      selection = window.getSelection()?.toString() ?? '';
+    }
+  }
+  let deviceId = (settings.deviceId || '').trim();
+  if (!deviceId) {
+    try {
+      deviceId = (await useCloudSyncStore().ensureDeviceId()) || '';
+    } catch {
+      deviceId = '';
+    }
+  }
+  let version = '';
+  let os = '';
+  try {
+    version = await getSoloMdVersion();
+  } catch {
+    version = '';
+  }
+  try {
+    os = await getOsVersionString();
+  } catch {
+    os = '';
+  }
+  const ctx = buildSnippetScriptContext({
+    version,
+    os,
+    fileName,
+    path: active?.filePath || '',
+    title: active ? extractFirstH1Title(active.content) : '',
+    prevFile: prev,
+    nextFile: next,
+    deviceId,
+    vaultName: scriptVaultName(),
+    selection,
+    language: scriptLanguageOf(fileName),
+  });
+  const zh = settings.language === 'zh';
+  const baseHost = createDomSnippetHost({
+    zh,
+    notify: (message, type, duration) => {
+      if (type === 'success') toasts.success(message, duration ?? 2200);
+      else if (type === 'warning') toasts.warning(message, duration ?? 3500);
+      else if (type === 'error') toasts.error(message, duration ?? 5000);
+      else toasts.info(message, duration ?? 2800);
+    },
+  });
+  const host: SnippetScriptHost = {
+    ...baseHost,
+    callEditor: callEditorFromScript,
+    runCommand: (id) => {
+      window.dispatchEvent(new CustomEvent('solomd:menu-action', { detail: id }));
+    },
+  };
+  const runtime = createSnippetRuntime(host, ctx);
+  try {
+    await runtime.run(item.content);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    toasts.error(t('snippets.scriptError', { name: item.name, error: message }));
+    host.log('error', `[${item.name}] ${message}`, false);
+  } finally {
+    runningScriptId.value = null;
+  }
+  snippets.value = promoteSnippetOnUse(snippets.value, item.id);
+  saveSnippets(snippets.value);
+}
+
+async function insertSnippet(item: SnippetItem) {
   const active = tabs.activeTab;
   const fileName = active?.fileName || '';
   const filebase = fileName.replace(/\.[^.]+$/, '');
@@ -264,6 +498,10 @@ function insertSnippet(item: SnippetItem) {
   const { prev, next } = resolvePrevNextBasenames(active?.filePath);
   const sel = props.selectionText ?? window.getSelection()?.toString() ?? '';
 
+  // #890 — resolve `${version}` / `${winver}` only when the template uses
+  // them, so ordinary snippets stay synchronous and never wait on IPC.
+  const version = item.content.includes('${version}') ? await getSoloMdVersion() : '';
+  const winver = item.content.includes('${winver}') ? await getOsVersionString() : '';
   const expanded = expandSnippet(item.content, {
     selection: sel,
     filebase,
@@ -271,6 +509,8 @@ function insertSnippet(item: SnippetItem) {
     filebaseprev: prev,
     filebasenext: next,
     uuid: settings.deviceId,
+    version,
+    winver,
   });
   const payload = toInsertMarkdownPayload(expanded);
   window.dispatchEvent(
@@ -303,6 +543,7 @@ function openCreate() {
   editingId.value = null;
   draftName.value = '';
   draftCategory.value = '';
+  draftType.value = 'text';
   draftContent.value = '';
   editorOpen.value = true;
 }
@@ -311,6 +552,7 @@ function openEdit(item: SnippetItem) {
   editingId.value = item.id;
   draftName.value = item.name;
   draftCategory.value = item.category || '';
+  draftType.value = snippetTypeOf(item);
   draftContent.value = item.content;
   editorOpen.value = true;
 }
@@ -330,23 +572,26 @@ function duplicateSnippet(item: SnippetItem) {
 function saveDraft() {
   const name = draftName.value.trim();
   if (!name || !draftContent.value) return;
+  const nextType = draftType.value === 'script' ? ('script' as const) : undefined;
   if (editingId.value) {
-    snippets.value = snippets.value.map((s) =>
-      s.id === editingId.value
-        ? {
-            ...s,
-            name,
-            category: draftCategory.value.trim() || undefined,
-            content: draftContent.value,
-            updatedAt: Date.now(),
-          }
-        : s,
-    );
+    snippets.value = snippets.value.map((s) => {
+      if (s.id !== editingId.value) return s;
+      const { type: _oldType, ...rest } = s;
+      return {
+        ...rest,
+        ...(nextType ? { type: nextType } : {}),
+        name,
+        category: draftCategory.value.trim() || undefined,
+        content: draftContent.value,
+        updatedAt: Date.now(),
+      };
+    });
   } else {
     const created: SnippetItem = {
       id: `snip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       name,
       category: draftCategory.value.trim() || undefined,
+      ...(nextType ? { type: nextType } : {}),
       content: draftContent.value,
       updatedAt: Date.now(),
     };
@@ -447,6 +692,33 @@ function onGlobalCloseMenus(e: Event) {
   if (except !== 'snippets-ctx') ctxMenu.value = null;
 }
 
+function onCtxMenuKeydown(e: KeyboardEvent) {
+  if (!ctxMenu.value) return;
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopPropagation();
+    ctxMenu.value = null;
+    return;
+  }
+  let key = '';
+  if (e.key && /^[a-zA-Z]$/.test(e.key)) {
+    key = e.key.toUpperCase();
+  } else if (e.code && /^Key[A-Z]$/.test(e.code)) {
+    key = e.code.slice(3);
+  }
+  if (!key) return;
+  const btn = ctxMenuEl.value?.querySelector<HTMLButtonElement>(
+    `button[data-accesskey="${key}"]:not(:disabled)`,
+  );
+  if (btn) {
+    e.preventDefault();
+    e.stopPropagation();
+    btn.click();
+  }
+}
+
 async function exportSnippetsJson() {
   const json = serializeSnippetsJson(snippets.value);
   try {
@@ -514,6 +786,7 @@ onMounted(() => {
     .catch(() => {});
   window.addEventListener('mousedown', onGlobalPointerDown, true);
   window.addEventListener('contextmenu', onGlobalPointerDown, true);
+  window.addEventListener('keydown', onCtxMenuKeydown, true);
   window.addEventListener('click', closeCtx);
   window.addEventListener('solomd:close-menus', onGlobalCloseMenus);
 });
@@ -521,6 +794,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('mousedown', onGlobalPointerDown, true);
   window.removeEventListener('contextmenu', onGlobalPointerDown, true);
+  window.removeEventListener('keydown', onCtxMenuKeydown, true);
   window.removeEventListener('click', closeCtx);
   window.removeEventListener('solomd:close-menus', onGlobalCloseMenus);
 });
@@ -588,6 +862,25 @@ onBeforeUnmount(() => {
 .snippets-panel__item.is-pinned {
   background: color-mix(in srgb, var(--accent) 7%, var(--bg));
   border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+.snippets-panel__item.is-script {
+  background: color-mix(in srgb, #0d9488 9%, var(--bg));
+  border-color: color-mix(in srgb, #0d9488 38%, var(--border));
+}
+.snippets-panel__item.is-script:hover {
+  border-color: #0d9488;
+}
+.snippets-panel__item-script {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: color-mix(in srgb, #0d9488 16%, transparent);
+  color: #0f766e;
+  flex-shrink: 0;
+}
+:root[data-theme='dark'] .snippets-panel__item-script {
+  color: #5eead4;
 }
 .snippets-panel__item-pin {
   font-size: 10px;
@@ -672,6 +965,13 @@ onBeforeUnmount(() => {
 .snippets-panel__ctx button.danger {
   color: var(--danger, #e53935);
 }
+.snippets-panel__ctx .ctx-acc {
+  margin-left: 2px;
+  opacity: 0.85;
+}
+.snippets-panel__ctx .ctx-acc u {
+  text-underline-offset: 2px;
+}
 .snippets-panel__modal-mask {
   position: fixed;
   inset: 0;
@@ -736,6 +1036,62 @@ onBeforeUnmount(() => {
 .snippets-panel__field textarea {
   font-family: var(--font-mono, monospace);
   resize: vertical;
+}
+.snippets-panel__field textarea.is-script {
+  background: color-mix(in srgb, #0d9488 6%, var(--bg-soft));
+  border-color: color-mix(in srgb, #0d9488 35%, var(--border));
+}
+.snippets-panel__type-toggle {
+  display: flex;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-soft);
+  width: fit-content;
+}
+.snippets-panel__type-btn {
+  border: none;
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: 12px;
+  padding: 4px 12px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.snippets-panel__type-btn.is-active {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+.snippets-panel__script-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.snippets-panel__docs {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-soft);
+  padding: 6px 8px;
+  font-size: 12px;
+}
+.snippets-panel__docs summary {
+  cursor: pointer;
+  color: var(--fg);
+  user-select: none;
+}
+.snippets-panel__docs-body {
+  margin: 8px 0 0;
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--fg-muted);
+  font-family: var(--font-mono, monospace);
 }
 .snippets-panel__vars-label {
   font-size: 11px;

@@ -13,7 +13,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { preprocessMarkdown, renderMarkdown } from './markdown.ts';
+import { renderMarkdown } from './markdown.ts';
 
 const FOLDED_TABLE = `<details>
 <summary>展开查看表格</summary>
@@ -34,8 +34,7 @@ test('#T09-4 <details> 内的表格落在折叠容器内', () => {
   assert.match(html, /<details data-source-line="1">/);
   assert.match(html, /<table data-source-line="4">/);
 });
-test('#T09-4 预处理插入的空行不使 data-source-line 偏移', () => {
-  assert.notEqual(preprocessMarkdown(FOLDED_TABLE).replace(/\n$/, ''), FOLDED_TABLE);
+test('#T09-4 data-source-line 不因预处理而偏移', () => {
   const html = renderMarkdown(FOLDED_TABLE);
   const lines = [...html.matchAll(/data-source-line="(\d+)"/g)].map((m) => m[1]);
   assert.deepEqual(lines, ['1', '4']);
