@@ -112,7 +112,10 @@ function observeTargets(scroller: HTMLElement | null): void {
     roScroller = scroller;
     if (scroller) resizeObserver.observe(scroller);
   }
-  const content = props.variant === 'preview' ? resolveContent(scroller) : null;
+  const content =
+    props.variant === 'preview'
+      ? resolveContent(scroller)
+      : (scroller?.querySelector<HTMLElement>('.cm-content, .plain-block-editor') ?? null);
   if (content !== roContent) {
     if (roContent) {
       try {
@@ -168,7 +171,9 @@ function drawEditorLines(
   const rowH = Math.max(1, Math.min(2.8, (h / n) * step * 0.72));
   let inFence = false;
   let fenceMark = '';
-  for (let i = 0; i < n; i += step) {
+  // #900 — Walk every line so fenced-code state never desyncs and headings are
+  // never skipped when `step > 1` on long documents; only downsample body lines.
+  for (let i = 0; i < n; i++) {
     const raw = lines[i];
     const trimmed = raw.trim();
     const fenceMatch = /^(```+|~~~+)/.exec(trimmed);
@@ -182,8 +187,9 @@ function drawEditorLines(
       continue;
     }
     if (!trimmed) continue;
-    const y = ((i + 0.5) / n) * h;
     const heading = !inFence ? /^(#{1,6})\s/.exec(trimmed) : null;
+    if (!heading && step > 1 && i % step !== 0) continue;
+    const y = ((i + 0.5) / n) * h;
     const leading = raw.match(/^[\t ]*/)?.[0] ?? '';
     const indentCols = Math.min(16, leading.replace(/\t/g, '  ').length);
     const indentFrac = indentCols / 16;
@@ -192,16 +198,16 @@ function drawEditorLines(
     const frac = Math.min(1, trimmed.length / maxLen);
     const barW = Math.max(2, Math.min(availW - (x - padX), usable * Math.max(frac, 0.08)));
     let color = colors.body;
-    let alpha = 0.55;
+    let alpha = 0.42;
     let bh = rowH;
     if (heading) {
       const level = heading[1].length;
       color = colors.accent;
-      alpha = level <= 2 ? 0.92 : 0.8;
+      alpha = level <= 2 ? 0.72 : 0.6;
       bh = Math.max(2, Math.min(4.5, rowH * (level <= 1 ? 1.6 : level === 2 ? 1.4 : 1.2)));
     } else if (inFence) {
       color = colors.muted;
-      alpha = 0.5;
+      alpha = 0.4;
     } else if (/^>/.test(trimmed)) {
       alpha = 0.35;
     }
@@ -277,7 +283,7 @@ function drawPreviewBlocks(
     if (heading) {
       const level = Number(heading[1]);
       const frac = Math.min(0.92, Math.max(0.28, text.length / 48));
-      ctx.globalAlpha = level <= 2 ? 0.92 : 0.78;
+      ctx.globalAlpha = level <= 2 ? 0.72 : 0.58;
       ctx.fillStyle = colors.accent;
       const barH = Math.max(2, Math.min(5, 6.2 - level * 0.55, bh * 0.5));
       fillRoundRect(
@@ -314,7 +320,7 @@ function drawPreviewBlocks(
       const frac =
         widthBase *
         (j === lines - 1 && lines > 1 ? 0.55 : 0.86 + ((j * 7 + text.length) % 5) * 0.02);
-      ctx.globalAlpha = tag === 'BLOCKQUOTE' ? 0.34 : 0.52;
+      ctx.globalAlpha = tag === 'BLOCKQUOTE' ? 0.28 : 0.42;
       ctx.fillStyle = colors.body;
       fillRoundRect(
         ctx,
@@ -575,13 +581,19 @@ onBeforeUnmount(() => {
   top: 0;
   height: 100%;
   box-sizing: border-box;
-  background: color-mix(in srgb, var(--accent) 13%, transparent);
-  border-top: 1px solid color-mix(in srgb, var(--accent) 34%, transparent);
-  border-bottom: 1px solid color-mix(in srgb, var(--accent) 34%, transparent);
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+  border-top: 1px solid color-mix(in srgb, var(--text) 16%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--text) 16%, transparent);
   pointer-events: none;
-  transition: opacity 0.15s ease;
+  transition: opacity 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
 }
-@media (max-width: 640px) {
+.minimap:hover .minimap__viewport,
+.minimap:focus-visible .minimap__viewport {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+}
+/* Too narrow for a minimap beside the text column; it reappears above this. */
+@media (max-width: 900px) {
   .minimap {
     display: none;
   }

@@ -470,6 +470,9 @@ interface Settings {
   // 自动转换中英文标点 — when on, pasting text converts punctuation to the
   // configured style (`punctuationTarget`). Default off.
   punctuationAutoConvert: boolean;
+  // 打字时实时自动转换中英文标点 — when on, typing punctuation in prose
+  // converts to `punctuationTarget` (protecting code/math/URLs/Markdown syntax). Default off.
+  punctuationAutoConvertOnType: boolean;
   punctuationTarget: 'zh' | 'en';
   // First-launch welcome tour: opened automatically once. Don't reopen.
   welcomeShown: boolean;
@@ -605,6 +608,8 @@ interface Settings {
   // #459: last view mode the user was in before entering preview mode, so
   // `view.togglePreview` flips back to their editing mode (`liveEdit`/`edit`/`split`).
   lastNonPreviewViewMode: ViewMode;
+  // #909: last view mode the user was in before entering whole-note mindmap mode.
+  lastNonMindmapViewMode: ViewMode;
   // #458: WebDAV workspace sync configuration (Nutstore / Nextcloud / AList / Synology).
   webdavEnabled: boolean;
   webdavUrl: string;
@@ -753,6 +758,10 @@ interface Settings {
   // document is barely navigable without it — but it adds a gutter column, so
   // it can be switched off.
   foldingEnabled: boolean;
+  // #937: show fold chevrons in front of Preview / Reading headings. On by
+  // default (folding is discoverable there); off gives a cleaner literary
+  // layout while the fold commands and editor gutter keep working.
+  previewFoldButtons: boolean;
   // #178: soft-wrap long lines inside fenced code blocks in the preview
   // instead of a horizontal scrollbar. Default off (scroll preserves exact
   // code layout); print/PDF always wraps regardless — paper can't scroll.
@@ -1061,7 +1070,7 @@ function defaults(): Settings {
     paragraphSpacing: 0.9,
     wordWrap: true,
     showLineNumbers: false,
-    showEditorMinimap: !isMobile(),
+    showEditorMinimap: !isMobile() && (typeof window === 'undefined' || window.innerWidth > 900),
     showPreviewMinimap: false,
     minimapWidth: 72,
     sourceLineNumbers: true,
@@ -1169,6 +1178,7 @@ function defaults(): Settings {
     tableToolbarFollowCell: false,
     chartClickToZoom: false,
     punctuationAutoConvert: false,
+    punctuationAutoConvertOnType: false,
     punctuationTarget: 'zh',
     welcomeShown: false,
     agentWizardSeen: false,
@@ -1237,6 +1247,7 @@ function defaults(): Settings {
     readingByDefaultOnMobile: false,
     lastNonReadingViewMode: 'liveEdit',
     lastNonPreviewViewMode: 'liveEdit',
+    lastNonMindmapViewMode: 'liveEdit',
     webdavEnabled: false,
     webdavUrl: '',
     webdavUsername: '',
@@ -1305,6 +1316,7 @@ function defaults(): Settings {
     docxReferenceDoc: '',
     printTheme: 'light',
     foldingEnabled: true,
+    previewFoldButtons: true,
     codeBlockLineNumbers: false,
     codeBlockRunEnabled: false,
     codeBlockRunTimeoutSec: 10,
@@ -1763,21 +1775,22 @@ export const useSettingsStore = defineStore('settings', {
       if (mode !== 'preview' && mode !== 'reading') {
         this.lastNonPreviewViewMode = mode;
       }
+      if (mode !== 'mindmap' && mode !== 'reading') {
+        this.lastNonMindmapViewMode = mode;
+      }
       this.viewMode = mode;
       this.persist();
     },
     cycleViewMode() {
       // `liveEdit` (v2.3) joins the cycle — order chosen so the WYSIWYG
       // mode lives between split (markup-visible) and preview (rendered).
-      // `reading` (v2.4) joins as the 5th cycle target — full-bleed serif
-      // preview, last in the cycle so the common edit/split toggle keeps
-      // its muscle memory at the top of the rotation.
-      const order: ViewMode[] = ['edit', 'split', 'liveEdit', 'preview', 'reading'];
+      // `mindmap` (#909) and `reading` (v2.4) follow preview at the end of the cycle.
+      const order: ViewMode[] = ['edit', 'split', 'liveEdit', 'preview', 'mindmap', 'reading'];
       const i = order.indexOf(this.viewMode);
       this.setViewMode(order[(i + 1) % order.length]);
     },
     /** #180 - flip between live edit (WYSIWYG) and edit only (source).
-     *  From any other view (split, preview, reading) it lands in live edit. */
+     *  From any other view (split, preview, reading, mindmap) it lands in live edit. */
     toggleLiveEditSource() {
       this.setViewMode(this.viewMode === 'liveEdit' ? 'edit' : 'liveEdit');
     },
@@ -1794,6 +1807,22 @@ export const useSettingsStore = defineStore('settings', {
           this.lastNonPreviewViewMode = this.viewMode;
         }
         this.viewMode = 'preview';
+        this.persist();
+      }
+    },
+    /** #909 - Toggle Whole-Note Mindmap mode on/off, restoring the previous editing mode. */
+    toggleMindmapMode() {
+      if (this.viewMode === 'mindmap') {
+        const next =
+          this.lastNonMindmapViewMode === 'mindmap' || this.lastNonMindmapViewMode === 'reading'
+            ? 'liveEdit'
+            : this.lastNonMindmapViewMode;
+        this.setViewMode(next);
+      } else {
+        if (this.viewMode !== 'reading') {
+          this.lastNonMindmapViewMode = this.viewMode;
+        }
+        this.viewMode = 'mindmap';
         this.persist();
       }
     },
@@ -2290,6 +2319,10 @@ export const useSettingsStore = defineStore('settings', {
       this.punctuationAutoConvert = !this.punctuationAutoConvert;
       this.persist();
     },
+    togglePunctuationAutoConvertOnType() {
+      this.punctuationAutoConvertOnType = !this.punctuationAutoConvertOnType;
+      this.persist();
+    },
     setPunctuationTarget(target: 'zh' | 'en') {
       this.punctuationTarget = target === 'en' ? 'en' : 'zh';
       this.persist();
@@ -2554,7 +2587,7 @@ export const useSettingsStore = defineStore('settings', {
       const next = !(this.formatBar || this.showFormattingBar);
       this.formatBar = next;
       this.showFormattingBar = next;
-      if (next && this.viewMode === 'preview') {
+      if (next && (this.viewMode === 'preview' || this.viewMode === 'mindmap')) {
         this.viewMode = 'liveEdit';
       }
       this.persist();
@@ -2930,6 +2963,10 @@ export const useSettingsStore = defineStore('settings', {
     },
     toggleFolding() {
       this.foldingEnabled = !this.foldingEnabled;
+      this.persist();
+    },
+    togglePreviewFoldButtons() {
+      this.previewFoldButtons = !this.previewFoldButtons;
       this.persist();
     },
 

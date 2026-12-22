@@ -52,6 +52,7 @@ import {
   normalizeCombo,
   interceptedBindings,
   filterKeyActions,
+  STANDARD_EDITING_CHORDS,
   WRITER_PRESET,
   writerPresetActive,
   VSCODE_PRESET,
@@ -61,6 +62,7 @@ import {
   KEY_CATEGORIES,
   planPreset,
   type KeyActionDef,
+  type KeyCombo,
 } from '../lib/keybindings';
 import { usesCommandKey } from '../lib/platform';
 import { isMasBuild } from '../lib/check-update';
@@ -107,6 +109,13 @@ import {
   type UserPluginManifest,
 } from '../lib/user-plugins';
 import type { Theme } from '../types';
+
+const props = defineProps<{
+  open: boolean;
+  initialSection?: string | null;
+  initialSyncBranch?: string | null;
+}>();
+const emit = defineEmits<{ (e: 'close'): void }>();
 
 // Quick capture needs an OS-level hotkey and a second window — neither exists
 // on Android or iOS, so the whole section stays off phones (isIOS alone would
@@ -263,6 +272,13 @@ watch([activeCategory, activeBasicsBranch, activeSyncBranch], () => {
 // ---------------------------------------------------------------------------
 const recordingAction = ref<string | null>(null);
 const recordError = ref<string | null>(null);
+const recordConflict = ref<{
+  combo: KeyCombo;
+  targetId: string;
+  ownerId: string;
+  ownerLabel: string;
+} | null>(null);
+const highlightedKeyId = ref<string | null>(null);
 const macKeys = usesCommandKey();
 
 /** Sixty rows is past what anyone scans — filter by name, id or chord. */
@@ -389,12 +405,56 @@ function undoTyporaPreset(): void {
 
 function startRecording(actionId: string): void {
   recordError.value = null;
+  recordConflict.value = null;
   recordingAction.value = actionId;
   window.addEventListener('keydown', onRecordKey, true);
 }
 function stopRecording(): void {
   recordingAction.value = null;
+  recordError.value = null;
+  recordConflict.value = null;
   window.removeEventListener('keydown', onRecordKey, true);
+}
+function replaceConflictingBinding(): void {
+  const c = recordConflict.value;
+  if (!c) return;
+  settings.setKeybinding(c.ownerId, null);
+  settings.setKeybinding(c.targetId, c.combo);
+  stopRecording();
+}
+function revealConflictingBinding(): void {
+  const c = recordConflict.value;
+  if (!c) return;
+  const ownerId = c.ownerId;
+  stopRecording();
+  keyQuery.value = '';
+  highlightedKeyId.value = ownerId;
+  void nextTick(() => {
+    const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(ownerId) : ownerId.replace(/"/g, '\\"');
+    const row = bodyEl.value?.querySelector<HTMLElement>(`[data-kb-id="${escaped}"]`);
+    row?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  });
+  window.setTimeout(() => {
+    if (highlightedKeyId.value === ownerId) highlightedKeyId.value = null;
+  }, 2400);
+}
+function resetKeybindingSafe(action: KeyActionDef): void {
+  const defaults = action.defaults ?? [];
+  for (const def of defaults) {
+    const clash = conflictFor(def, action.id, settings.keybindings);
+    if (clash) {
+      const other = activeKeyActions().find((a) => a.id === clash);
+      const ownerLabel = other ? actionLabel(other) : clash;
+      toasts.warning(
+        t('settings.keysConflict', {
+          combo: formatCombo(def, macKeys),
+          action: ownerLabel,
+        }),
+      );
+      return;
+    }
+  }
+  settings.setKeybinding(action.id, undefined);
 }
 function onRecordKey(e: KeyboardEvent): void {
   const id = recordingAction.value;
@@ -408,18 +468,45 @@ function onRecordKey(e: KeyboardEvent): void {
   }
   const combo = eventToCombo(e);
   if (!combo) return; // a bare modifier — keep waiting for the real key
-  const clash = conflictFor(combo, id, settings.keybindings);
+  const norm = normalizeCombo(combo);
+  // #913 / #914 — Reject bare unmodified keys and Shift-only keys (except F1-F12)
+  // plus standard OS clipboard/undo chords so users cannot break typing or Paste.
+  const hasModifier = /\b(Mod|Ctrl|Alt|Meta)\+/.test(norm);
+  const isFnKey = /^(?:Shift\+)?F([1-9]|1[0-2])$/.test(norm);
+  if (!hasModifier && !isFnKey) {
+    recordConflict.value = null;
+    recordError.value = isZhLocale.value
+      ? `请搭配 Ctrl / Cmd / Alt 组合键（单键「${formatCombo(norm, macKeys)}」会干扰正常打字）`
+      : `Include Ctrl / Cmd / Alt ("${formatCombo(norm, macKeys)}" alone would block typing)`;
+    return;
+  }
+  if (STANDARD_EDITING_CHORDS.includes(norm)) {
+    recordConflict.value = null;
+    recordError.value = isZhLocale.value
+      ? `「${formatCombo(norm, macKeys)}」为系统标准编辑快捷键（复制/粘贴/撤销），不可覆盖`
+      : `"${formatCombo(norm, macKeys)}" is a reserved standard editing shortcut (Copy/Paste/Undo)`;
+    return;
+  }
+  const clash = conflictFor(norm, id, settings.keybindings);
   if (clash) {
     const other = activeKeyActions().find((a) => a.id === clash);
+    const ownerLabel = other ? actionLabel(other) : clash;
+    recordConflict.value = { combo: norm, targetId: id, ownerId: clash, ownerLabel };
     recordError.value = t('settings.keysConflict', {
-      combo: formatCombo(combo, macKeys),
-      action: other ? actionLabel(other) : clash,
+      combo: formatCombo(norm, macKeys),
+      action: ownerLabel,
     });
-    return; // stay armed so the next chord replaces this attempt
+    return; // stay armed so the next chord or Replace button resolves it
   }
-  settings.setKeybinding(id, combo);
+  settings.setKeybinding(id, norm);
   stopRecording();
 }
+watch(() => props.open, (isOpen) => {
+  if (!isOpen && recordingAction.value) stopRecording();
+});
+watch(activeCategory, () => {
+  if (recordingAction.value) stopRecording();
+});
 onUnmounted(stopRecording);
 
 const categories: { id: SettingsCategory; icon: string; labelKey: string }[] = [
@@ -448,13 +535,21 @@ onMounted(() => {
 async function copyAppVersion() {
   if (!appVersion.value) return;
   const text = `v${appVersion.value}`;
+  await copyWithToast(text, isZhLocale.value ? `已复制版本号 ${text}` : `Copied version ${text}`);
+}
+async function copyDeviceId() {
+  const id = settings.deviceId;
+  if (!id) return;
+  await copyWithToast(id, isZhLocale.value ? '已复制设备 ID' : 'Copied Device ID');
+}
+async function copyWithToast(text: string, okMessage: string) {
   try {
     await writeText(text);
-    toasts.success(isZhLocale.value ? `已复制版本号 ${text}` : `Copied version ${text}`);
+    toasts.success(okMessage);
   } catch {
     try {
       await navigator.clipboard?.writeText(text);
-      toasts.success(isZhLocale.value ? `已复制版本号 ${text}` : `Copied version ${text}`);
+      toasts.success(okMessage);
     } catch {
       /* ignore */
     }
@@ -496,13 +591,6 @@ async function setAsDefault() {
   }
 }
 
-const props = defineProps<{
-  open: boolean;
-  initialSection?: string | null;
-  initialSyncBranch?: string | null;
-}>();
-const emit = defineEmits<{ (e: 'close'): void }>();
-
 // Deep-link support: callers (toolbar AI button, RAG empty state, sync auth
 // expiry guide, etc.) pass `initial-section` (and optionally `initial-sync-branch`)
 // to land directly on the target category and Sync sub-tab.
@@ -527,7 +615,7 @@ watch(
   () => props.open,
   (isOpen) => {
     if (!isOpen) return;
-    // #812 — Ensure the Settings header Device ID matches backend sync log UUID.
+    // #812 — Ensure the Settings Device ID matches backend sync log UUID.
     void useCloudSyncStore().ensureDeviceId().catch(() => {});
     applyInitialDeepLink();
   },
@@ -1350,18 +1438,6 @@ function onSelectPdfFont(v: string) {
     class="settings-modal"
     @update:model-value="emit('close')"
   >
-    <template #header>
-      <div class="settings-modal__title-wrap">
-        <h2 class="ds-modal__title">{{ t('settings.title') }}</h2>
-        <span
-          v-if="settings.deviceId"
-          class="settings-modal__device-id"
-          :title="settings.deviceId"
-        >
-          {{ settings.language === 'zh' ? '设备ID：' : 'Device ID: ' }}{{ settings.deviceId.slice(0, 8) }}
-        </span>
-      </div>
-    </template>
       <div class="settings__search">
         <input
           ref="searchInput"
@@ -1594,7 +1670,7 @@ function onSelectPdfFont(v: string) {
               <span>{{ settings.language === 'zh' ? '当前行色' : 'Active line' }}</span>
               <input
                 type="color"
-                :value="themeFamily(settings.theme) === 'dark' ? (settings.customActiveLineDark || '#f48fb1') : (settings.customActiveLineLight || '#f48fb1')"
+                :value="themeFamily(settings.theme) === 'dark' ? (settings.customActiveLineDark || '#e07b39') : (settings.customActiveLineLight || '#e07b39')"
                 style="width:24px;height:24px;padding:0;border:1px solid var(--border);border-radius:4px;cursor:pointer;background:transparent;"
                 @input="settings.setCustomThemeColors(themeFamily(settings.theme) === 'dark' ? { customActiveLineDark: ($event.target as HTMLInputElement).value } : { customActiveLineLight: ($event.target as HTMLInputElement).value })"
               />
@@ -1992,13 +2068,26 @@ function onSelectPdfFont(v: string) {
           </label>
           <div class="hint">
             {{ isZhLocale
-              ? '默认关闭：鼠标经过图表时不再显示放大图标，单击也不会弹出放大窗口。仍可右键图表选择「图片放大(&Z)」或「复制为图片(&G)」。开启后单击图表即可放大查看。'
+              ? '默认关闭：鼠标经过图表时不再显示放大图标，单击也不会弹出放大窗口。仍可右键图表选择「图片放大(Z)」或「复制为图片(G)」。开启后单击图表即可放大查看。'
               : 'Off by default: hovering no longer shows a zoom icon and clicking a chart does not open the overlay. Use the chart right-click menu ("Zoom image" / "Copy as image") instead. Turn on to restore click-to-zoom.' }}
           </div>
         </section>
 
         <section data-cat="basics" data-basics="editor">
           <label>
+            <input
+              type="checkbox"
+              :checked="settings.punctuationAutoConvertOnType"
+              @change="settings.togglePunctuationAutoConvertOnType()"
+            />
+            {{ isZhLocale ? '输入时自动转换中英文标点' : 'Convert punctuation automatically while typing' }}
+          </label>
+          <div class="hint">
+            {{ isZhLocale
+              ? '默认关闭。开启后，在正文中打字输入标点会自动按下方目标风格转换，并自动跳过代码块、行内代码、数学公式、URL、小数与 Markdown 语法。'
+              : 'Off by default. When enabled, punctuation typed in prose is converted to the target style below while skipping code blocks, math, URLs, decimals, and Markdown syntax.' }}
+          </div>
+          <label style="margin-top:8px;">
             <input
               type="checkbox"
               :checked="settings.punctuationAutoConvert"
@@ -2044,7 +2133,7 @@ function onSelectPdfFont(v: string) {
               <span>{{ settings.language === 'zh' ? '自定义颜色' : 'Custom color' }}</span>
               <input
                 type="color"
-                :value="themeFamily(settings.theme) === 'dark' ? (settings.customActiveLineDark || '#f48fb1') : (settings.customActiveLineLight || '#f48fb1')"
+                :value="themeFamily(settings.theme) === 'dark' ? (settings.customActiveLineDark || '#e07b39') : (settings.customActiveLineLight || '#e07b39')"
                 style="width:22px;height:22px;padding:0;border:1px solid var(--border);border-radius:4px;cursor:pointer;background:transparent;"
                 @input="settings.setCustomThemeColors(themeFamily(settings.theme) === 'dark' ? { customActiveLineDark: ($event.target as HTMLInputElement).value } : { customActiveLineLight: ($event.target as HTMLInputElement).value })"
               />
@@ -2219,6 +2308,18 @@ function onSelectPdfFont(v: string) {
             {{ t('settings.folding') }}
           </label>
           <p class="setting-hint">{{ t('settings.foldingHint') }}</p>
+        </section>
+
+        <section data-cat="basics" data-basics="editor" v-show="settings.foldingEnabled">
+          <label>
+            <input
+              type="checkbox"
+              :checked="settings.previewFoldButtons"
+              @change="settings.togglePreviewFoldButtons()"
+            />
+            {{ t('settings.previewFoldButtons') }}
+          </label>
+          <p class="setting-hint">{{ t('settings.previewFoldButtonsHint') }}</p>
         </section>
 
         <section data-cat="basics" data-basics="editor">
@@ -3458,43 +3559,61 @@ function onSelectPdfFont(v: string) {
           <p v-if="!keyGroups.length" class="setting-hint">{{ t('settings.keysNoMatch') }}</p>
           <div v-for="group in keyGroups" :key="group.key" class="kb-group">
             <h4 class="kb-group__title">{{ t('settings.keysCat' + group.key.charAt(0).toUpperCase() + group.key.slice(1)) }}</h4>
-            <div v-for="action in group.items" :key="action.id" class="kb-row">
-              <span class="kb-row__label">{{ actionLabel(action) }}</span>
-              <span class="kb-row__combos">
-                <template v-if="recordingAction === action.id">
-                  <kbd class="kb-chip kb-chip--recording">{{ t('settings.keysRecording') }}</kbd>
-                </template>
-                <template v-else-if="actionCombos(action).length">
-                  <kbd
-                    v-for="c in actionCombos(action)"
-                    :key="c"
-                    class="kb-chip"
-                    :class="{ 'kb-chip--intercepted': interceptedIds.has(action.id) }"
-                    :title="
-                      interceptedIds.has(action.id)
-                        ? t('settings.keysInterceptedBy', { source: interceptionFor(action)?.source || '' })
-                        : undefined
-                    "
-                  >{{ c }}<span v-if="interceptedIds.has(action.id)" class="kb-chip__warn">⚠</span></kbd>
-                </template>
-                <span v-else class="kb-row__unbound">{{ t('settings.keysUnbound') }}</span>
-              </span>
-              <span class="kb-row__actions">
-                <button
-                  class="kb-btn"
-                  :disabled="recordingAction !== null && recordingAction !== action.id"
-                  @click="recordingAction === action.id ? stopRecording() : startRecording(action.id)"
-                >{{ recordingAction === action.id ? t('settings.keysCancel') : t('settings.keysChange') }}</button>
-                <button class="kb-btn" @click="settings.setKeybinding(action.id, null)">{{ t('settings.keysUnbind') }}</button>
-                <button
-                  class="kb-btn"
-                  :disabled="!isCustomised(action)"
-                  @click="settings.setKeybinding(action.id, undefined)"
-                >{{ t('settings.keysReset') }}</button>
-              </span>
+            <div
+              v-for="action in group.items"
+              :key="action.id"
+              :data-kb-id="action.id"
+              class="kb-row-wrap"
+              :class="{ 'kb-row-wrap--flash': highlightedKeyId === action.id }"
+            >
+              <div class="kb-row">
+                <span class="kb-row__label">{{ actionLabel(action) }}</span>
+                <span class="kb-row__combos">
+                  <template v-if="recordingAction === action.id">
+                    <kbd class="kb-chip kb-chip--recording">{{ t('settings.keysRecording') }}</kbd>
+                  </template>
+                  <template v-else-if="actionCombos(action).length">
+                    <kbd
+                      v-for="c in actionCombos(action)"
+                      :key="c"
+                      class="kb-chip"
+                      :class="{ 'kb-chip--intercepted': interceptedIds.has(action.id) }"
+                      :title="
+                        interceptedIds.has(action.id)
+                          ? t('settings.keysInterceptedBy', { source: interceptionFor(action)?.source || '' })
+                          : undefined
+                      "
+                    >{{ c }}<span v-if="interceptedIds.has(action.id)" class="kb-chip__warn">⚠</span></kbd>
+                  </template>
+                  <span v-else class="kb-row__unbound">{{ t('settings.keysUnbound') }}</span>
+                </span>
+                <span class="kb-row__actions">
+                  <button
+                    class="kb-btn"
+                    :disabled="recordingAction !== null && recordingAction !== action.id"
+                    @click="recordingAction === action.id ? stopRecording() : startRecording(action.id)"
+                  >{{ recordingAction === action.id ? t('settings.keysCancel') : t('settings.keysChange') }}</button>
+                  <button class="kb-btn" @click="settings.setKeybinding(action.id, null); if (recordingAction === action.id) stopRecording()">{{ t('settings.keysUnbind') }}</button>
+                  <button
+                    class="kb-btn"
+                    :disabled="!isCustomised(action)"
+                    @click="resetKeybindingSafe(action)"
+                  >{{ t('settings.keysReset') }}</button>
+                </span>
+              </div>
+              <div v-if="recordingAction === action.id && recordError" class="kb-error-inline">
+                <span class="kb-error-inline__msg">{{ recordError }}</span>
+                <span v-if="recordConflict" class="kb-error-inline__actions">
+                  <button type="button" class="kb-btn kb-btn--primary" @click="replaceConflictingBinding">
+                    {{ isZhLocale ? '替换原绑定' : 'Replace' }}
+                  </button>
+                  <button type="button" class="kb-btn" @click="revealConflictingBinding">
+                    {{ isZhLocale ? '定位冲突项' : 'Reveal' }}
+                  </button>
+                </span>
+              </div>
             </div>
           </div>
-          <p v-if="recordError" class="kb-error">{{ recordError }}</p>
           <button class="kb-btn kb-btn--wide" @click="settings.resetKeybindings()">{{ t('settings.keysResetAll') }}</button>
         </section>
 
@@ -3772,6 +3891,7 @@ function onSelectPdfFont(v: string) {
             <option value="liveEdit">{{ t('toolbar.viewLive') }}</option>
             <option value="split">{{ t('toolbar.viewSplit') }}</option>
             <option value="preview">{{ t('toolbar.viewPreview') }}</option>
+            <option value="mindmap">{{ t('toolbar.viewMindmap') }}</option>
             <option value="reading">{{ t('toolbar.viewReading') }}</option>
           </select>
           <p class="setting-hint">{{ t('settings.startupViewModeHint') }}</p>
@@ -3834,6 +3954,23 @@ function onSelectPdfFont(v: string) {
           </label>
           <div class="setting-hint">
             {{ t('settings.openLinkedFilesExternallyHint') }}
+          </div>
+        </section>
+
+        <section data-cat="advanced">
+          <label>{{ isZhLocale ? '设备 ID' : 'Device ID' }}</label>
+          <div class="settings__device-id-row">
+            <code class="settings__device-id">{{ settings.deviceId || '—' }}</code>
+            <button type="button" :disabled="!settings.deviceId" @click="copyDeviceId">
+              {{ isZhLocale ? '复制' : 'Copy' }}
+            </button>
+          </div>
+          <div class="setting-hint">
+            {{
+              isZhLocale
+                ? '用于同步日志排查与 ${deviceId} 片段变量，不包含个人信息。'
+                : 'Used for sync-log diagnostics and the ${deviceId} snippet variable. Contains no personal information.'
+            }}
           </div>
         </section>
 
@@ -4052,6 +4189,29 @@ function onSelectPdfFont(v: string) {
 }
 .kb-btn--wide:hover:not(:disabled) { background: var(--fill-2); }
 .kb-error { color: var(--danger); font-size: 12px; margin: 8px 0 0; }
+.kb-row-wrap { border-radius: 6px; transition: background 0.25s ease; }
+.kb-row-wrap--flash { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.kb-error-inline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 2px 0 6px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent);
+  background: color-mix(in srgb, var(--danger) 8%, var(--bg));
+  color: var(--danger);
+  font-size: 12px;
+}
+.kb-error-inline__actions { display: inline-flex; gap: 6px; }
+.kb-btn--primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.kb-btn--primary:hover:not(:disabled) { opacity: 0.9; color: #fff; }
 
 /* ── shell ───────────────────────────────────────────────────────────── */
 /* DsModal frame overrides live in the unscoped <style> block at the end of
@@ -4159,18 +4319,18 @@ function onSelectPdfFont(v: string) {
   height: 34px;
   min-height: 34px;
   padding: 0 10px;
-  background: color-mix(in srgb, #f59e0b 8%, var(--fill-1));
-  border: 1px solid color-mix(in srgb, #f59e0b 22%, var(--border, rgba(128, 128, 128, 0.16)));
+  background: color-mix(in srgb, var(--accent) 8%, var(--fill-1));
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--border, rgba(128, 128, 128, 0.16)));
   border-radius: 8px;
   cursor: pointer;
   transition: background 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
 }
 .settings__nav-supporter:hover {
-  background: color-mix(in srgb, #f59e0b 14%, var(--fill-1));
-  border-color: color-mix(in srgb, #f59e0b 36%, var(--border, rgba(128, 128, 128, 0.25)));
+  background: color-mix(in srgb, var(--accent) 14%, var(--fill-1));
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--border, rgba(128, 128, 128, 0.25)));
 }
 .settings__nav-supporter .settings__nav-supporter-icon {
-  color: #f43f5e;
+  color: var(--accent);
 }
 .settings__nav-supporter-pill {
   flex-shrink: 0;
@@ -4178,16 +4338,13 @@ function onSelectPdfFont(v: string) {
   font-weight: 600;
   padding: 1px 6px;
   border-radius: 999px;
-  color: #b45309;
-  background: color-mix(in srgb, #f59e0b 18%, transparent);
-  border: 1px solid color-mix(in srgb, #f59e0b 32%, transparent);
-}
-:root[data-theme="dark"] .settings__nav-supporter-pill {
-  color: #fbbf24;
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
 }
 .settings__nav-supporter--active {
-  background: color-mix(in srgb, #f59e0b 12%, var(--fill-1));
-  border-color: color-mix(in srgb, #f59e0b 35%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--fill-1));
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
 }
 .settings__nav-version-row {
   display: flex;
@@ -4240,12 +4397,8 @@ function onSelectPdfFont(v: string) {
   margin: 12px 0;
   padding: 13px 16px;
   border-radius: 10px;
-  background: linear-gradient(
-    135deg,
-    color-mix(in srgb, #f59e0b 8%, var(--bg-elev, var(--fill-1))) 0%,
-    color-mix(in srgb, #f43f5e 6%, var(--bg-elev, var(--fill-1))) 100%
-  );
-  border: 1px solid color-mix(in srgb, #f59e0b 26%, var(--border, rgba(128, 128, 128, 0.18)));
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg-elev, var(--fill-1)));
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--border, rgba(128, 128, 128, 0.18)));
 }
 .settings__body[data-active-cat="basics"] > .settings__supporter-guide[data-cat="basics"] {
   display: flex;
@@ -4272,12 +4425,9 @@ function onSelectPdfFont(v: string) {
   font-weight: 600;
   padding: 1px 7px;
   border-radius: 999px;
-  color: #b45309;
-  background: color-mix(in srgb, #f59e0b 18%, transparent);
-  border: 1px solid color-mix(in srgb, #f59e0b 32%, transparent);
-}
-:root[data-theme="dark"] .settings__supporter-guide-tag {
-  color: #fbbf24;
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
 }
 .settings__supporter-guide-desc {
   margin: 0;
@@ -4290,17 +4440,17 @@ function onSelectPdfFont(v: string) {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 32px;
-  padding: 0 13px;
+  height: 34px;
+  padding: 0 14px;
   border-radius: 8px;
   font-family: inherit;
   font-size: 12.5px;
   font-weight: 600;
-  color: #fff !important;
-  background: linear-gradient(135deg, #f43f5e 0%, #e11d48 100%) !important;
-  border: none !important;
-  box-shadow: 0 2px 6px rgba(225, 29, 72, 0.22);
-  cursor: pointer !important;
+  color: var(--accent-strong-fg);
+  background: var(--accent-strong);
+  border: none;
+  box-shadow: 0 2px 6px color-mix(in srgb, var(--accent) 25%, transparent);
+  cursor: pointer;
   transition: filter 0.15s ease, transform 0.12s ease;
 }
 .settings__supporter-guide-btn:hover {
@@ -4310,7 +4460,7 @@ function onSelectPdfFont(v: string) {
   transform: translateY(1px);
 }
 .settings__supporter-guide-heart {
-  color: #fff;
+  color: inherit;
   flex-shrink: 0;
 }
 @media (max-width: 640px) {
@@ -5161,21 +5311,44 @@ input[type='range']:disabled {
 .ds-modal.settings-modal .settings__body > div[data-cat] :is(h3, h4) {
   text-align: left;
 }
-.ds-modal.settings-modal .settings-modal__title-wrap {
+.ds-modal.settings-modal .settings__body > div[data-cat].settings__supporter-guide {
+  padding: 13px 16px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg-elev, var(--fill-1)));
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--border, rgba(128, 128, 128, 0.18)));
+}
+.ds-modal.settings-modal .settings__body > div[data-cat] button.settings__supporter-guide-btn:not([class*='--link']):not([class*='close']) {
+  height: 34px;
+  min-height: 34px;
+  padding: 0 14px;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--accent-strong-fg);
+  background: var(--accent-strong);
+  border: 0;
+  border-radius: 8px;
+  box-shadow: 0 2px 6px color-mix(in srgb, var(--accent) 25%, transparent);
+  cursor: pointer;
+}
+.ds-modal.settings-modal .settings__body > div[data-cat] button.settings__supporter-guide-btn:not([class*='--link']):not([class*='close']):hover:not(:disabled) {
+  background: var(--accent-strong);
+  filter: brightness(1.06);
+}
+.settings__device-id-row {
   display: flex;
-  align-items: baseline;
-  gap: 10px;
+  align-items: center;
+  gap: 8px;
   min-width: 0;
 }
-.ds-modal.settings-modal .settings-modal__device-id {
-  font-size: 11px;
-  font-weight: 400;
+.settings__device-id {
+  flex: 1 1 auto;
+  min-width: 0;
   font-family: var(--font-mono);
-  color: var(--text-3);
-  opacity: 0.72;
-  letter-spacing: 0.01em;
+  font-size: 12px;
+  color: var(--text-2);
   user-select: text;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .ds-modal.settings-modal .settings__preset-chips {
   display: flex;

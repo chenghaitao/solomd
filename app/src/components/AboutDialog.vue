@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, watch } from 'vue';
 import { getVersion } from '@tauri-apps/api/app';
+import pkg from '../../package.json';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { DsModal } from '../ui';
 import BrandMark from './BrandMark.vue';
@@ -21,13 +22,13 @@ const isZh = computed(() => String(lang.value || '').startsWith('zh'));
 
 const activeBadge = computed(() => badgeInfo(supporterRecord.value.active, isZh.value));
 
-const VERSION = ref('…');
+const VERSION = ref(pkg.version || '…');
 onMounted(async () => {
   void initSupporterState();
   try {
     VERSION.value = await getVersion();
   } catch {
-    VERSION.value = '2.5.0';
+    VERSION.value = pkg.version || VERSION.value;
   }
 });
 
@@ -35,9 +36,28 @@ onMounted(async () => {
 // app release. Seeded with the built-in credits so they remain visible offline.
 const sponsors = ref<string[]>(['tyysoft(太阳雨)']);
 const testers = ref<string[]>([
-  '张工', '冰瞬若风', 'tyysoft(太阳雨)', 'lcfactorization', 'ScienceZone',
-  'Limoncello-Zoey', 'davi-jorge-art', 'zhuhaisto', 'licryle', 'ed-edwin',
-  'xjfnet', 'Snowboy801',
+  '张工',
+  '冰瞬若风',
+  'tyysoft(太阳雨)',
+  'lcfactorization',
+  'ScienceZone',
+  'Limoncello-Zoey',
+  'davi-jorge-art',
+  'zhuhaisto',
+  'licryle',
+  'ed-edwin',
+  'xjfnet',
+  'Snowboy801',
+  'nickzengxl',
+  'Howard-Zhou-77',
+  'FFS-GmbH',
+  'yamsjix',
+  'zhouchangsong',
+  'stonerockone',
+  'ja-plus',
+  'lduperval',
+  'SupremeIdol',
+  '0xGenesi',
 ]);
 let sponsorsLoaded = false;
 async function loadSponsors() {

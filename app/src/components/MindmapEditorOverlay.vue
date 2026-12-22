@@ -23,22 +23,41 @@ export const MINDMAP_OPEN_EVENT = 'solomd:mindmap-open';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import { useSettingsStore } from '../stores/settings';
 import { useTabsStore } from '../stores/tabs';
+import { useTilesStore } from '../stores/tiles';
+import { useToastsStore } from '../stores/toasts';
+import { copyDiagramSvgToClipboard } from '../lib/diagram-actions';
+import { themeFamily } from '../lib/themes';
+import { save as saveDialog } from '@tauri-apps/plugin-dialog';
+import { invoke } from '@tauri-apps/api/core';
+import { svgToPngBlob } from '../lib/mermaid-export';
+import { isIOS } from '../lib/platform';
 import {
+  MARKMAP_THEMES,
+  applyMarkmapMeta,
+  buildMarkmapEdgePath,
   layoutMarkmapTree,
+  parseMarkmapMeta,
+  renderMarkmapSvg,
+  type MarkmapLayoutMode,
   type MarkmapLayoutNode,
   type MarkmapNode,
+  type MarkmapThemeId,
 } from '../lib/markmap-render';
 import {
   addMarkmapChild,
+  addMarkmapChildren,
   addMarkmapSibling,
   cleanMarkmapLabel,
+  cloneMarkmapTree,
   findMarkmapFences,
   getMarkmapNode,
   markmapPathKey,
   moveMarkmapSibling,
   navigateMarkmapSelection,
   parseMarkmapTree,
+  parsePastedMindmapLines,
   removeMarkmapNode,
+  removeMarkmapNodes,
   replaceMarkmapFence,
   serializeMarkmapTree,
   updateMarkmapLabel,
@@ -47,6 +66,19 @@ import {
 
 const settings = useSettingsStore();
 const tabs = useTabsStore();
+const tiles = useTilesStore();
+const toasts = useToastsStore();
+
+const MINDMAP_GRID_KEY = 'solomd.mindmap.showGrid';
+function readShowGrid(): boolean {
+  try { return localStorage.getItem(MINDMAP_GRID_KEY) !== '0'; } catch { return true; }
+}
+const showGrid = ref(readShowGrid());
+function toggleGrid(): void {
+  showGrid.value = !showGrid.value;
+  try { localStorage.setItem(MINDMAP_GRID_KEY, showGrid.value ? '1' : '0'); } catch { /* ignore */ }
+}
+let jumpTimer: ReturnType<typeof setTimeout> | null = null;
 
 const isZh = computed(() => (settings.language || '').toLowerCase().startsWith('zh'));
 const labels = computed(() =>
@@ -61,11 +93,13 @@ const labels = computed(() =>
         moveDown: '下移 (Alt+↓)',
         zoomIn: '放大',
         zoomOut: '缩小',
-        zoomReset: '重置缩放',
+        zoomReset: '居中适配',
+        undo: '撤销 (Ctrl+Z)',
+        redo: '重做 (Ctrl+Y)',
         done: '完成',
         newTopic: '新主题',
         untitled: '未命名主题',
-        hint: 'Tab 添加子主题 · Enter 添加同级 · F2 或双击重命名 · Delete 删除 · 方向键切换 · Alt+↑/↓ 排序 · Esc 关闭',
+        hint: 'Tab 添加子主题 · Enter 同级 · Ctrl+V 按行粘贴子节点 · 框选/Ctrl+点击多选 · Delete/Backspace 批量删 · Ctrl+Z 撤销 · 右键拖拽平移 · Esc 关闭',
       }
     : {
         title: 'Mindmap Editor',
@@ -77,26 +111,40 @@ const labels = computed(() =>
         moveDown: 'Move down (Alt+↓)',
         zoomIn: 'Zoom in',
         zoomOut: 'Zoom out',
-        zoomReset: 'Reset zoom',
+        zoomReset: 'Center & Fit',
+        undo: 'Undo (Ctrl+Z)',
+        redo: 'Redo (Ctrl+Y)',
         done: 'Done',
         newTopic: 'New topic',
         untitled: 'Untitled',
-        hint: 'Tab add child · Enter add sibling · F2 or double-click rename · Delete remove · Arrows navigate · Alt+↑/↓ reorder · Esc close',
+        hint: 'Tab add child · Enter sibling · Ctrl+V paste lines as children · Drag box / Ctrl+Click multi-select · Delete/Backspace remove · Ctrl+Z undo · Right-drag pan · Esc close',
       },
 );
 
 const open = ref(false);
 const tree = ref<MarkmapNode>({ label: 'Mindmap', children: [] });
+const layoutMode = ref<MarkmapLayoutMode>('right');
+const themeId = ref<MarkmapThemeId>('default');
 const selectedPath = ref<MindmapPath>([]);
+const selectedPaths = ref<MindmapPath[]>([[]]);
 const editingPath = ref<MindmapPath | null>(null);
 const editLabel = ref('');
 const zoom = ref(1);
+const panX = ref(0);
+const panY = ref(0);
 const panning = ref(false);
+const marquee = ref<{ x: number; y: number; w: number; h: number } | null>(null);
+const undoStack = ref<Array<{ tree: MarkmapNode; selectedPath: MindmapPath }>>([]);
+const redoStack = ref<Array<{ tree: MarkmapNode; selectedPath: MindmapPath }>>([]);
+const overlayRef = ref<HTMLDivElement | null>(null);
 const canvasRef = ref<HTMLDivElement | null>(null);
+let lastFocusedBeforeOpen: HTMLElement | null = null;
 
 let current: { tabId: string; fenceIndex?: number; lastBody: string } | null = null;
 
-const layout = computed(() => layoutMarkmapTree(tree.value));
+const layout = computed(() =>
+  layoutMarkmapTree(tree.value, { layout: layoutMode.value, theme: themeId.value }),
+);
 
 interface RenderedNode {
   path: MindmapPath;
@@ -117,14 +165,9 @@ const flatNodes = computed<RenderedNode[]>(() => {
 const edges = computed<Array<{ d: string; color: string }>>(() => {
   const out: Array<{ d: string; color: string }> = [];
   const walk = (n: MarkmapLayoutNode) => {
-    const x1 = n.x + n.width;
-    const y1 = Math.round(n.y + n.height / 2);
     for (const c of n.children) {
-      const x2 = c.x;
-      const y2 = Math.round(c.y + c.height / 2);
-      const cx = Math.round((x1 + x2) / 2);
       out.push({
-        d: `M ${x1} ${y1} C ${cx} ${y1}, ${cx} ${y2}, ${x2} ${y2}`,
+        d: buildMarkmapEdgePath(n, c, layout.value.mode),
         color: c.color,
       });
       walk(c);
@@ -134,8 +177,17 @@ const edges = computed<Array<{ d: string; color: string }>>(() => {
   return out;
 });
 
+const selectedKeySet = computed(() => new Set(selectedPaths.value.map(markmapPathKey)));
+const hasDeletableSelection = computed(() => selectedPaths.value.some((p) => p.length > 0));
+
 function isSelected(path: MindmapPath): boolean {
-  return markmapPathKey(path) === markmapPathKey(selectedPath.value);
+  return selectedKeySet.value.has(markmapPathKey(path));
+}
+
+function setSingleSelection(path: MindmapPath): void {
+  const copy = [...path];
+  selectedPath.value = copy;
+  selectedPaths.value = [copy];
 }
 
 function isEditing(path: MindmapPath): boolean {
@@ -162,18 +214,43 @@ function nodeStyleWithPath(n: MarkmapLayoutNode, path: MindmapPath): Record<stri
 const stageStyle = computed(() => ({
   width: `${layout.value.width}px`,
   height: `${layout.value.height}px`,
-  transform: `scale(${zoom.value})`,
+  transform: `translate(${panX.value}px, ${panY.value}px) scale(${zoom.value})`,
   transformOrigin: '0 0',
 }));
-const sizerStyle = computed(() => ({
-  width: `${Math.round(layout.value.width * zoom.value)}px`,
-  height: `${Math.round(layout.value.height * zoom.value)}px`,
-}));
 
-function commitTree(nextTree: MarkmapNode): void {
+function centerAndFit(fitToCanvas = true): void {
+  const el = canvasRef.value;
+  if (!el) return;
+  el.scrollLeft = 0;
+  el.scrollTop = 0;
+  const cw = el.clientWidth || window.innerWidth;
+  const ch = el.clientHeight || window.innerHeight - 90;
+  const lw = Math.max(1, layout.value.width);
+  const lh = Math.max(1, layout.value.height);
+  if (fitToCanvas) {
+    const pad = 64;
+    const fitScale = Math.min(1, (cw - pad) / lw, (ch - pad) / lh);
+    zoom.value = Math.max(0.4, Math.min(1.5, Math.round(fitScale * 20) / 20));
+  }
+  panX.value = Math.round((cw - lw * zoom.value) / 2);
+  panY.value = Math.round((ch - lh * zoom.value) / 2);
+}
+
+function commitTree(nextTree: MarkmapNode, recordUndo = true): void {
+  if (recordUndo && nextTree !== tree.value) {
+    undoStack.value.push({
+      tree: cloneMarkmapTree(tree.value),
+      selectedPath: [...selectedPath.value],
+    });
+    if (undoStack.value.length > 50) undoStack.value.shift();
+    redoStack.value = [];
+  }
   tree.value = nextTree;
   if (!current) return;
-  const nextBody = serializeMarkmapTree(nextTree, labels.value.untitled);
+  const nextBody = applyMarkmapMeta(
+    serializeMarkmapTree(nextTree, labels.value.untitled),
+    { layout: layoutMode.value, theme: themeId.value },
+  );
   if (nextBody === current.lastBody) return;
   const cur = current;
   const tab = tabs.tabs.find((x) => x.id === cur.tabId);
@@ -196,6 +273,43 @@ function commitTree(nextTree: MarkmapNode): void {
   cur.lastBody = nextBody;
 }
 
+function onLayoutChange(next: MarkmapLayoutMode): void {
+  layoutMode.value = next;
+  commitTree(tree.value, false);
+  overlayRef.value?.focus();
+  void nextTick(() => centerAndFit(true));
+}
+
+function onThemeChange(next: MarkmapThemeId): void {
+  themeId.value = next;
+  commitTree(tree.value, false);
+  overlayRef.value?.focus();
+}
+
+function undo(): void {
+  if (editingPath.value !== null) commitEdit(true);
+  const prev = undoStack.value.pop();
+  if (!prev) return;
+  redoStack.value.push({
+    tree: cloneMarkmapTree(tree.value),
+    selectedPath: [...selectedPath.value],
+  });
+  commitTree(prev.tree, false);
+  setSingleSelection(prev.selectedPath);
+}
+
+function redo(): void {
+  if (editingPath.value !== null) commitEdit(true);
+  const next = redoStack.value.pop();
+  if (!next) return;
+  undoStack.value.push({
+    tree: cloneMarkmapTree(tree.value),
+    selectedPath: [...selectedPath.value],
+  });
+  commitTree(next.tree, false);
+  setSingleSelection(next.selectedPath);
+}
+
 function focusEditInput(): void {
   void nextTick(() => {
     const el = canvasRef.value?.querySelector<HTMLInputElement>('.mm-node__input');
@@ -210,7 +324,7 @@ function startEdit(path: MindmapPath): void {
   if (editingPath.value !== null) commitEdit(true);
   const node = getMarkmapNode(tree.value, path);
   if (!node) return;
-  selectedPath.value = [...path];
+  setSingleSelection(path);
   editingPath.value = [...path];
   editLabel.value = node.label;
   focusEditInput();
@@ -244,9 +358,26 @@ function onEditKeydown(ev: KeyboardEvent): void {
   }
 }
 
-function selectNode(path: MindmapPath): void {
+function selectNode(path: MindmapPath, ev?: MouseEvent): void {
   if (editingPath.value !== null) commitEdit(true);
-  selectedPath.value = [...path];
+  // #926 — Alt+Click jumps directly to this node's line inside the ```markmap source.
+  if (ev?.altKey) {
+    jumpToNodeSource(path);
+    return;
+  }
+  if (ev && (ev.ctrlKey || ev.metaKey)) {
+    const key = markmapPathKey(path);
+    const exists = selectedPaths.value.some((p) => markmapPathKey(p) === key);
+    if (exists && selectedPaths.value.length > 1) {
+      selectedPaths.value = selectedPaths.value.filter((p) => markmapPathKey(p) !== key);
+      selectedPath.value = [...selectedPaths.value[selectedPaths.value.length - 1]];
+    } else if (!exists) {
+      selectedPaths.value = [...selectedPaths.value, [...path]];
+      selectedPath.value = [...path];
+    }
+    return;
+  }
+  setSingleSelection(path);
 }
 
 function addChild(): void {
@@ -256,7 +387,7 @@ function addChild(): void {
     labels.value.newTopic,
   );
   commitTree(next);
-  selectedPath.value = path;
+  setSingleSelection(path);
   startEdit(path);
 }
 
@@ -268,23 +399,52 @@ function addSibling(): void {
   const res = addMarkmapSibling(tree.value, selectedPath.value, labels.value.newTopic);
   if (!res) return;
   commitTree(res.tree);
-  selectedPath.value = res.path;
+  setSingleSelection(res.path);
   startEdit(res.path);
 }
 
 function deleteSelected(): void {
+  if (selectedPaths.value.length > 1) {
+    const res = removeMarkmapNodes(tree.value, selectedPaths.value);
+    if (!res) return;
+    commitTree(res.tree);
+    setSingleSelection(res.nextPath);
+    scrollSelectedIntoView();
+    return;
+  }
   const res = removeMarkmapNode(tree.value, selectedPath.value);
   if (!res) return;
   commitTree(res.tree);
-  selectedPath.value = res.nextPath;
+  setSingleSelection(res.nextPath);
   scrollSelectedIntoView();
+}
+
+function pasteLinesAsChildren(raw: string): boolean {
+  const lines = parsePastedMindmapLines(raw);
+  if (!lines.length) return false;
+  const res = addMarkmapChildren(tree.value, selectedPath.value, lines);
+  if (!res) return false;
+  commitTree(res.tree);
+  selectedPaths.value = res.addedPaths;
+  selectedPath.value = [...res.addedPaths[res.addedPaths.length - 1]];
+  return true;
+}
+
+function onPaste(e: ClipboardEvent): void {
+  if (!open.value || editingPath.value !== null) return;
+  const text = e.clipboardData?.getData('text/plain') || '';
+  if (!text) return;
+  if (pasteLinesAsChildren(text)) {
+    e.preventDefault();
+    e.stopPropagation();
+  }
 }
 
 function moveSelected(delta: number): void {
   const res = moveMarkmapSibling(tree.value, selectedPath.value, delta);
   if (!res) return;
   commitTree(res.tree);
-  selectedPath.value = res.path;
+  setSingleSelection(res.path);
   scrollSelectedIntoView();
 }
 
@@ -294,36 +454,264 @@ function renameSelected(): void {
 
 function scrollSelectedIntoView(): void {
   void nextTick(() => {
-    const el = canvasRef.value?.querySelector<HTMLElement>(
-      `[data-mm-key="${markmapPathKey(selectedPath.value)}"]`,
-    );
-    el?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    const el = canvasRef.value;
+    if (!el) return;
+    el.scrollLeft = 0;
+    el.scrollTop = 0;
+    const key = markmapPathKey(selectedPath.value);
+    const item = flatNodes.value.find((entry) => entry.key === key);
+    if (!item) return;
+    const pad = 48;
+    const cw = el.clientWidth;
+    const ch = el.clientHeight;
+    if (cw <= 0 || ch <= 0) return;
+    const z = zoom.value;
+    const left = item.node.x * z + panX.value;
+    const right = (item.node.x + item.node.width) * z + panX.value;
+    const top = item.node.y * z + panY.value;
+    const bottom = (item.node.y + item.node.height) * z + panY.value;
+    if (left < pad) {
+      panX.value = Math.round(panX.value + (pad - left));
+    } else if (right > cw - pad) {
+      panX.value = Math.round(panX.value - (right - (cw - pad)));
+    }
+    if (top < pad) {
+      panY.value = Math.round(panY.value + (pad - top));
+    } else if (bottom > ch - pad) {
+      panY.value = Math.round(panY.value - (bottom - (ch - pad)));
+    }
   });
 }
 
 function zoomBy(delta: number): void {
-  zoom.value = Math.min(2, Math.max(0.4, Math.round((zoom.value + delta) * 10) / 10));
+  const prev = zoom.value;
+  const next = Math.min(2.4, Math.max(0.35, Math.round((prev + delta) * 10) / 10));
+  if (next === prev) return;
+  const el = canvasRef.value;
+  if (el) {
+    const cx = el.clientWidth / 2;
+    const cy = el.clientHeight / 2;
+    panX.value = Math.round(cx - ((cx - panX.value) / prev) * next);
+    panY.value = Math.round(cy - ((cy - panY.value) / prev) * next);
+  }
+  zoom.value = next;
 }
 function resetZoom(): void {
-  zoom.value = 1;
+  centerAndFit(true);
+}
+
+function jumpToNodeSource(path: MindmapPath): void {
+  if (!current) return;
+  const node = getMarkmapNode(tree.value, path);
+  const label = node?.label?.trim() || '';
+  const tab = tabs.tabs.find((x) => x.id === current?.tabId);
+  let targetLine = 1;
+  if (tab) {
+    const content = tab.content || '';
+    const fences = findMarkmapFences(content);
+    const fence =
+      (current.fenceIndex !== undefined ? fences[current.fenceIndex] : undefined) ?? fences[0];
+    if (fence) {
+      const prefixLines = content.slice(0, fence.bodyFrom).split(/\r?\n/).length;
+      targetLine = prefixLines;
+      if (label) {
+        const bodyLines = fence.body.split(/\r?\n/);
+        // Skip leading YAML frontmatter (`--- ... ---`) so a node named `org`
+        // or `forest` does not accidentally jump to `layout: org` / `theme: forest`.
+        let startIdx = 0;
+        if (bodyLines[0]?.trim() === '---') {
+          const closeIdx = bodyLines.findIndex((l, i) => i > 0 && l.trim() === '---');
+          if (closeIdx > 0) startIdx = closeIdx + 1;
+        }
+        const stripPrefix = (l: string) =>
+          l.trim().replace(/^#{1,6}\s+/, '').replace(/^[-*+]\s+/, '').replace(/^\d+[.)]\s+/, '').trim();
+        let idx = -1;
+        for (let i = startIdx; i < bodyLines.length; i++) {
+          if (stripPrefix(bodyLines[i]) === label) {
+            idx = i;
+            break;
+          }
+        }
+        if (idx < 0) {
+          for (let i = startIdx; i < bodyLines.length; i++) {
+            if (bodyLines[i].includes(label)) {
+              idx = i;
+              break;
+            }
+          }
+        }
+        if (idx >= 0) targetLine = prefixLines + idx;
+      }
+    }
+  }
+  close();
+  if (jumpTimer !== null) clearTimeout(jumpTimer);
+  jumpTimer = setTimeout(() => {
+    jumpTimer = null;
+    window.dispatchEvent(
+      new CustomEvent('solomd:outline-goto', {
+        detail: { line: Math.max(1, targetLine), paneId: tiles.focusedPaneId },
+      }),
+    );
+  }, 60);
+}
+
+async function copyAsImage(): Promise<void> {
+  try {
+    const body = applyMarkmapMeta(
+      serializeMarkmapTree(tree.value, labels.value.untitled),
+      { layout: layoutMode.value, theme: themeId.value },
+    );
+    const isDark = themeFamily(settings.theme) === 'dark';
+    const svgStr = renderMarkmapSvg(body);
+    const doc = new DOMParser().parseFromString(svgStr, 'image/svg+xml');
+    const svgEl = doc.documentElement as unknown as SVGElement;
+    // Resolve concrete colors so XMLSerializer -> <img> never falls back to dark-on-dark.
+    svgEl.style.color = isDark ? '#e5e7eb' : '#1f2937';
+    svgEl.style.background = isDark ? '#1e1e1e' : '#ffffff';
+    const ok = await copyDiagramSvgToClipboard(svgEl, isZh.value);
+    if (ok) {
+      toasts.success(isZh.value ? '已复制思维导图图片到剪贴板' : 'Copied mindmap image to clipboard');
+    } else {
+      toasts.error(isZh.value ? '复制图片失败' : 'Failed to copy image');
+    }
+  } catch (err) {
+    toasts.error(String(err));
+  }
+}
+
+/** #935 — Build a standalone SVG element for the current markmap with concrete colors. */
+function buildMindmapExportSvg(): { el: SVGElement; text: string; bg: string; stem: string } | null {
+  const body = applyMarkmapMeta(
+    serializeMarkmapTree(tree.value, labels.value.untitled),
+    { layout: layoutMode.value, theme: themeId.value },
+  );
+  const isDark = themeFamily(settings.theme) === 'dark';
+  const fg = isDark ? '#e5e7eb' : '#1f2937';
+  const bg = isDark ? '#1e1e1e' : '#ffffff';
+  const svgStr = renderMarkmapSvg(body);
+  const doc = new DOMParser().parseFromString(svgStr, 'image/svg+xml');
+  const svgEl = doc.documentElement as unknown as SVGElement & HTMLElement;
+  svgEl.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+  svgEl.style.color = fg;
+  svgEl.style.background = bg;
+  const text = new XMLSerializer().serializeToString(svgEl);
+  const tab = current ? tabs.tabs.find((t) => t.id === current!.tabId) : undefined;
+  const stem = (tab?.fileName || 'mindmap').replace(/\.[^.]+$/, '');
+  return { el: svgEl, text, bg, stem };
+}
+
+async function exportSvgImage(): Promise<void> {
+  try {
+    const built = buildMindmapExportSvg();
+    if (!built) return;
+    const defaultName = `${built.stem}-mindmap.svg`;
+    if (isIOS()) {
+      await navigator.clipboard?.writeText(built.text);
+      toasts.success(isZh.value ? 'SVG 已复制到剪贴板' : 'SVG copied to clipboard');
+      return;
+    }
+    const target = await saveDialog({
+      defaultPath: defaultName,
+      filters: [{ name: 'SVG Image', extensions: ['svg'] }],
+    });
+    if (!target) return;
+    await invoke('write_file', { path: target, content: built.text, encoding: 'UTF-8' });
+    toasts.success(isZh.value ? '已导出思维导图 SVG' : 'Exported mindmap SVG');
+  } catch (err) {
+    toasts.error(String(err));
+  }
+}
+
+async function exportPngImage(): Promise<void> {
+  try {
+    const built = buildMindmapExportSvg();
+    if (!built) return;
+    const blob = await svgToPngBlob(built.el, { scale: 2, background: built.bg });
+    const bytes = Array.from(new Uint8Array(await blob.arrayBuffer()));
+    const defaultName = `${built.stem}-mindmap.png`;
+    if (isIOS()) {
+      const { documentDir, join } = await import('@tauri-apps/api/path');
+      const iosTarget = await join(await documentDir(), defaultName);
+      await invoke('write_binary_file', { path: iosTarget, data: bytes });
+      toasts.success(isZh.value ? `已保存 ${defaultName}` : `Saved ${defaultName}`);
+      return;
+    }
+    const target = await saveDialog({
+      defaultPath: defaultName,
+      filters: [{ name: 'PNG Image', extensions: ['png'] }],
+    });
+    if (!target) return;
+    await invoke('write_binary_file', { path: target, data: bytes });
+    toasts.success(isZh.value ? '已导出思维导图 PNG' : 'Exported mindmap PNG');
+  } catch (err) {
+    toasts.error(String(err));
+  }
+}
+
+function onCanvasWheel(e: WheelEvent): void {
+  e.preventDefault();
+  if (e.ctrlKey || e.metaKey) {
+    zoomBy(e.deltaY < 0 ? 0.1 : -0.1);
+  } else if (e.shiftKey) {
+    // #926 — Shift + wheel pans horizontally.
+    panX.value -= Math.round(e.deltaX || e.deltaY);
+  } else {
+    panX.value -= Math.round(e.deltaX);
+    panY.value -= Math.round(e.deltaY);
+  }
 }
 
 function onKeydown(e: KeyboardEvent): void {
   if (!open.value) return;
   if (editingPath.value !== null) return; // the label input handles its own keys
   const target = e.target as HTMLElement | null;
-  if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+  const targetInsideOverlay = !!(target && overlayRef.value?.contains(target));
+  // #905 — Only yield to INPUT/TEXTAREA/contentEditable INSIDE the overlay.
+  // When focus remained on CodeMirror / plain textarea behind the modal,
+  // Escape and mindmap shortcuts must still work cleanly.
+  if (
+    targetInsideOverlay &&
+    target &&
+    (target.tagName === 'INPUT' ||
+      target.tagName === 'TEXTAREA' ||
+      target.tagName === 'SELECT' ||
+      target.isContentEditable)
+  ) {
     return;
+  }
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopPropagation();
+    close();
+    return;
+  }
+  if (
+    !targetInsideOverlay &&
+    target &&
+    (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+  ) {
+    overlayRef.value?.focus();
   }
   const handled = (fn: () => void) => {
     e.preventDefault();
     e.stopPropagation();
     fn();
   };
+  const isMod = e.ctrlKey || e.metaKey;
+  if (isMod && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+    handled(undo);
+    return;
+  }
+  if (isMod && ((e.key.toLowerCase() === 'z' && e.shiftKey) || e.key.toLowerCase() === 'y')) {
+    handled(redo);
+    return;
+  }
+  if (isMod && e.key.toLowerCase() === '0') {
+    handled(() => centerAndFit(true));
+    return;
+  }
   switch (e.key) {
-    case 'Escape':
-      handled(close);
-      return;
     case 'Tab':
       handled(addChild);
       return;
@@ -331,6 +719,7 @@ function onKeydown(e: KeyboardEvent): void {
       handled(addSibling);
       return;
     case 'Delete':
+    case 'Backspace':
       handled(deleteSelected);
       return;
     case 'F2':
@@ -338,13 +727,13 @@ function onKeydown(e: KeyboardEvent): void {
       return;
     case 'ArrowLeft':
       handled(() => {
-        selectedPath.value = navigateMarkmapSelection(tree.value, selectedPath.value, 'left');
+        setSingleSelection(navigateMarkmapSelection(tree.value, selectedPath.value, 'left'));
         scrollSelectedIntoView();
       });
       return;
     case 'ArrowRight':
       handled(() => {
-        selectedPath.value = navigateMarkmapSelection(tree.value, selectedPath.value, 'right');
+        setSingleSelection(navigateMarkmapSelection(tree.value, selectedPath.value, 'right'));
         scrollSelectedIntoView();
       });
       return;
@@ -354,7 +743,7 @@ function onKeydown(e: KeyboardEvent): void {
           moveSelected(-1);
           return;
         }
-        selectedPath.value = navigateMarkmapSelection(tree.value, selectedPath.value, 'up');
+        setSingleSelection(navigateMarkmapSelection(tree.value, selectedPath.value, 'up'));
         scrollSelectedIntoView();
       });
       return;
@@ -364,36 +753,87 @@ function onKeydown(e: KeyboardEvent): void {
           moveSelected(1);
           return;
         }
-        selectedPath.value = navigateMarkmapSelection(tree.value, selectedPath.value, 'down');
+        setSingleSelection(navigateMarkmapSelection(tree.value, selectedPath.value, 'down'));
         scrollSelectedIntoView();
       });
       return;
   }
 }
 
-// Drag empty canvas to pan.
-let pan: { x: number; y: number; sl: number; st: number } | null = null;
+// Drag interactions on empty canvas:
+// - Right-button / middle-button / Alt+left drag pans freely on any map size.
+// - Plain left-button drag draws a marquee selection box (#908) to select multiple nodes.
+let pan: { x: number; y: number; px: number; py: number } | null = null;
+let boxDrag: { startX: number; startY: number; canvasLeft: number; canvasTop: number } | null = null;
 function onPanMove(e: MouseEvent): void {
-  if (!pan || !canvasRef.value) return;
-  canvasRef.value.scrollLeft = pan.sl - (e.clientX - pan.x);
-  canvasRef.value.scrollTop = pan.st - (e.clientY - pan.y);
+  if (pan) {
+    panX.value = pan.px + (e.clientX - pan.x);
+    panY.value = pan.py + (e.clientY - pan.y);
+    return;
+  }
+  if (boxDrag) {
+    const cx = e.clientX - boxDrag.canvasLeft;
+    const cy = e.clientY - boxDrag.canvasTop;
+    const x = Math.min(boxDrag.startX, cx);
+    const y = Math.min(boxDrag.startY, cy);
+    const w = Math.abs(cx - boxDrag.startX);
+    const h = Math.abs(cy - boxDrag.startY);
+    marquee.value = { x, y, w, h };
+    if (w > 4 || h > 4) {
+      const stageX1 = (x - panX.value) / zoom.value;
+      const stageY1 = (y - panY.value) / zoom.value;
+      const stageX2 = (x + w - panX.value) / zoom.value;
+      const stageY2 = (y + h - panY.value) / zoom.value;
+      const hits = flatNodes.value
+        .filter((item) => {
+          const n = item.node;
+          return n.x < stageX2 && n.x + n.width > stageX1 && n.y < stageY2 && n.y + n.height > stageY1;
+        })
+        .map((item) => [...item.path]);
+      if (hits.length > 0) {
+        selectedPaths.value = hits;
+        selectedPath.value = [...hits[hits.length - 1]];
+      }
+    }
+  }
 }
 function onPanEnd(): void {
   pan = null;
+  boxDrag = null;
   panning.value = false;
+  marquee.value = null;
   window.removeEventListener('mousemove', onPanMove);
   window.removeEventListener('mouseup', onPanEnd);
+  window.removeEventListener('blur', onPanEnd);
 }
 function onCanvasMouseDown(e: MouseEvent): void {
-  if (e.button !== 0) return;
   if ((e.target as HTMLElement | null)?.closest?.('.mm-node')) return;
+  if (editingPath.value !== null) commitEdit(true);
   const el = canvasRef.value;
   if (!el) return;
-  pan = { x: e.clientX, y: e.clientY, sl: el.scrollLeft, st: el.scrollTop };
-  panning.value = true;
-  window.addEventListener('mousemove', onPanMove);
-  window.addEventListener('mouseup', onPanEnd);
-  e.preventDefault();
+  if (e.button === 1 || e.button === 2 || (e.button === 0 && e.altKey)) {
+    pan = { x: e.clientX, y: e.clientY, px: panX.value, py: panY.value };
+    panning.value = true;
+    window.addEventListener('mousemove', onPanMove);
+    window.addEventListener('mouseup', onPanEnd);
+    window.addEventListener('blur', onPanEnd);
+    e.preventDefault();
+    return;
+  }
+  if (e.button === 0) {
+    const rect = el.getBoundingClientRect();
+    boxDrag = {
+      startX: e.clientX - rect.left,
+      startY: e.clientY - rect.top,
+      canvasLeft: rect.left,
+      canvasTop: rect.top,
+    };
+    marquee.value = { x: boxDrag.startX, y: boxDrag.startY, w: 0, h: 0 };
+    window.addEventListener('mousemove', onPanMove);
+    window.addEventListener('mouseup', onPanEnd);
+    window.addEventListener('blur', onPanEnd);
+    e.preventDefault();
+  }
 }
 
 function onOpen(e: Event): void {
@@ -418,12 +858,32 @@ function onOpen(e: Event): void {
     }
   }
   current = { tabId: detail.tabId || '', fenceIndex, lastBody };
+  if (jumpTimer !== null) {
+    clearTimeout(jumpTimer);
+    jumpTimer = null;
+  }
+  showGrid.value = readShowGrid();
+  const meta = parseMarkmapMeta(fresh);
+  layoutMode.value = meta.layout;
+  themeId.value = meta.theme;
   tree.value = parseMarkmapTree(fresh);
-  selectedPath.value = [];
+  setSingleSelection([]);
   editingPath.value = null;
   editLabel.value = '';
+  undoStack.value = [];
+  redoStack.value = [];
   zoom.value = 1;
   open.value = true;
+  // #905 — Blur the underlying editor and move focus into the overlay so
+  // Escape and keyboard shortcuts work immediately upon opening.
+  lastFocusedBeforeOpen = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  lastFocusedBeforeOpen?.blur();
+  void nextTick(() => {
+    overlayRef.value?.focus();
+    // #926 — Default to 100% zoom centered so nodes stay legible on open.
+    zoom.value = 1;
+    centerAndFit(false);
+  });
 }
 
 function close(): void {
@@ -432,22 +892,30 @@ function close(): void {
   editingPath.value = null;
   current = null;
   onPanEnd();
+  lastFocusedBeforeOpen?.focus?.();
+  lastFocusedBeforeOpen = null;
 }
 
 onMounted(() => {
   window.addEventListener(MINDMAP_OPEN_EVENT, onOpen);
   window.addEventListener('keydown', onKeydown, true);
+  window.addEventListener('paste', onPaste, true);
 });
 
 onBeforeUnmount(() => {
+  if (jumpTimer !== null) {
+    clearTimeout(jumpTimer);
+    jumpTimer = null;
+  }
   window.removeEventListener(MINDMAP_OPEN_EVENT, onOpen);
   window.removeEventListener('keydown', onKeydown, true);
+  window.removeEventListener('paste', onPaste, true);
   onPanEnd();
 });
 </script>
 
 <template>
-  <div v-if="open" class="mm-overlay" data-mindmap-overlay>
+  <div v-if="open" ref="overlayRef" tabindex="-1" class="mm-overlay" data-mindmap-overlay>
     <div class="mm-overlay__bar" data-tauri-drag-region>
       <span class="mm-overlay__title" data-tauri-drag-region>{{ labels.title }}</span>
       <div class="mm-overlay__tools">
@@ -465,19 +933,47 @@ onBeforeUnmount(() => {
           class="mm-overlay__btn"
           data-mm-action="delete"
           :title="labels.remove"
-          :disabled="selectedPath.length === 0"
+          :disabled="!hasDeletableSelection"
           @click="deleteSelected"
         >
-          {{ labels.remove }}
+          {{ labels.remove }}{{ selectedPaths.length > 1 ? ` (${selectedPaths.length})` : '' }}
         </button>
+        <span class="mm-overlay__sep" />
+        <button type="button" class="mm-overlay__btn" :title="labels.undo" :disabled="undoStack.length === 0" @click="undo">↶</button>
+        <button type="button" class="mm-overlay__btn" :title="labels.redo" :disabled="redoStack.length === 0" @click="redo">↷</button>
         <span class="mm-overlay__sep" />
         <button type="button" class="mm-overlay__btn" :title="labels.moveUp" :disabled="selectedPath.length === 0" @click="moveSelected(-1)">↑</button>
         <button type="button" class="mm-overlay__btn" :title="labels.moveDown" :disabled="selectedPath.length === 0" @click="moveSelected(1)">↓</button>
+        <span class="mm-overlay__sep" />
+        <select
+          class="mm-overlay__select"
+          :value="layoutMode"
+          :title="isZh ? '导图布局' : 'Layout'"
+          @change="onLayoutChange(($event.target as HTMLSelectElement).value as MarkmapLayoutMode)"
+        >
+          <option value="right">{{ isZh ? '向右布局' : 'Right' }}</option>
+          <option value="balanced">{{ isZh ? '平衡布局' : 'Balanced' }}</option>
+          <option value="org">{{ isZh ? '组织结构图' : 'Org Chart' }}</option>
+        </select>
+        <select
+          class="mm-overlay__select"
+          :value="themeId"
+          :title="isZh ? '主题配色' : 'Theme'"
+          @change="onThemeChange(($event.target as HTMLSelectElement).value as MarkmapThemeId)"
+        >
+          <option v-for="th in MARKMAP_THEMES" :key="th.id" :value="th.id">
+            {{ isZh ? th.labelZh : th.labelEn }}
+          </option>
+        </select>
         <span class="mm-overlay__sep" />
         <button type="button" class="mm-overlay__btn" :title="labels.zoomOut" @click="zoomBy(-0.1)">−</button>
         <span class="mm-overlay__zoom">{{ Math.round(zoom * 100) }}%</span>
         <button type="button" class="mm-overlay__btn" :title="labels.zoomIn" @click="zoomBy(0.1)">＋</button>
         <button type="button" class="mm-overlay__btn" :title="labels.zoomReset" @click="resetZoom">{{ labels.zoomReset }}</button>
+        <button type="button" class="mm-overlay__btn" :class="{ 'mm-overlay__btn--active': showGrid }" :aria-pressed="showGrid" :title="isZh ? '显示/隐藏画布网格' : 'Toggle grid'" @click="toggleGrid">{{ isZh ? '网格' : 'Grid' }}</button>
+        <button type="button" class="mm-overlay__btn" :title="isZh ? '复制为图片到剪贴板' : 'Copy image to clipboard'" @click="copyAsImage">{{ isZh ? '复制图片' : 'Copy Image' }}</button>
+        <button type="button" class="mm-overlay__btn" :title="isZh ? '保存 SVG 矢量图' : 'Save SVG'" @click="exportSvgImage">SVG</button>
+        <button type="button" class="mm-overlay__btn" :title="isZh ? '保存 PNG 图片' : 'Save PNG'" @click="exportPngImage">PNG</button>
       </div>
       <button type="button" class="mm-overlay__done" :title="`${labels.done} (Esc)`" @click="close">
         {{ labels.done }}
@@ -487,61 +983,66 @@ onBeforeUnmount(() => {
     <div
       ref="canvasRef"
       class="mm-overlay__canvas"
-      :class="{ 'mm-overlay__canvas--panning': panning }"
+      :class="{ 'mm-overlay__canvas--panning': panning, 'mm-overlay__canvas--no-grid': !showGrid }"
       @mousedown="onCanvasMouseDown"
+      @wheel="onCanvasWheel"
+      @contextmenu.prevent
     >
-      <div class="mm-overlay__sizer" :style="sizerStyle">
-        <div class="mm-overlay__stage" :style="stageStyle">
-          <svg
-            class="mm-overlay__edges"
-            :width="layout.width"
-            :height="layout.height"
-            :viewBox="`0 0 ${layout.width} ${layout.height}`"
-            aria-hidden="true"
-          >
-            <path
-              v-for="(edge, i) in edges"
-              :key="i"
-              :d="edge.d"
-              fill="none"
-              :stroke="edge.color"
-              stroke-width="2"
-              stroke-linecap="round"
-              opacity="0.85"
-            />
-          </svg>
-          <div
-            v-for="item in flatNodes"
-            :key="item.key"
-            class="mm-node"
-            :class="{
-              'mm-node--selected': isSelected(item.path),
-              'mm-node--root': item.path.length === 0,
-              'mm-node--editing': isEditing(item.path),
-            }"
-            :style="nodeStyleWithPath(item.node, item.path)"
-            :data-mm-key="item.key"
-            @click.stop="selectNode(item.path)"
-            @dblclick.stop="startEdit(item.path)"
-          >
-            <input
-              v-if="isEditing(item.path)"
-              v-model="editLabel"
-              class="mm-node__input"
-              :style="{ fontSize: nodeFontSize(item.node) }"
-              :aria-label="labels.rename"
-              @click.stop
-              @dblclick.stop
-              @mousedown.stop
-              @keydown="onEditKeydown"
-              @blur="commitEdit(true)"
-            />
-            <span v-else class="mm-node__label" :style="{ fontSize: nodeFontSize(item.node) }">
-              {{ item.node.label }}
-            </span>
-          </div>
+      <div class="mm-overlay__stage" :style="stageStyle">
+        <svg
+          class="mm-overlay__edges"
+          :width="layout.width"
+          :height="layout.height"
+          :viewBox="`0 0 ${layout.width} ${layout.height}`"
+          aria-hidden="true"
+        >
+          <path
+            v-for="(edge, i) in edges"
+            :key="i"
+            :d="edge.d"
+            fill="none"
+            :stroke="edge.color"
+            stroke-width="2"
+            stroke-linecap="round"
+            opacity="0.85"
+          />
+        </svg>
+        <div
+          v-for="item in flatNodes"
+          :key="item.key"
+          class="mm-node"
+          :class="{
+            'mm-node--selected': isSelected(item.path),
+            'mm-node--root': item.path.length === 0,
+            'mm-node--editing': isEditing(item.path),
+          }"
+          :style="nodeStyleWithPath(item.node, item.path)"
+          :data-mm-key="item.key"
+          @click.stop="selectNode(item.path, $event)"
+          @dblclick.stop="startEdit(item.path)"
+        >
+          <input
+            v-if="isEditing(item.path)"
+            v-model="editLabel"
+            class="mm-node__input"
+            :style="{ fontSize: nodeFontSize(item.node) }"
+            :aria-label="labels.rename"
+            @click.stop
+            @dblclick.stop
+            @mousedown.stop
+            @keydown="onEditKeydown"
+            @blur="commitEdit(true)"
+          />
+          <span v-else class="mm-node__label" :style="{ fontSize: nodeFontSize(item.node) }">
+            {{ item.node.label }}
+          </span>
         </div>
       </div>
+      <div
+        v-if="marquee && (marquee.w > 4 || marquee.h > 4)"
+        class="mm-overlay__marquee"
+        :style="{ left: `${marquee.x}px`, top: `${marquee.y}px`, width: `${marquee.w}px`, height: `${marquee.h}px` }"
+      />
     </div>
 
     <div class="mm-overlay__hint">{{ labels.hint }}</div>
@@ -623,6 +1124,21 @@ onBeforeUnmount(() => {
   background: var(--border);
   flex: 0 0 auto;
 }
+.mm-overlay__select {
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-soft, var(--fill-1));
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+.mm-overlay__select:hover,
+.mm-overlay__btn--active {
+  border-color: var(--accent, #2563eb);
+  color: var(--accent, #2563eb);
+}
 .mm-overlay__zoom {
   font-size: 11.5px;
   color: var(--text-3, var(--text-muted));
@@ -634,8 +1150,8 @@ onBeforeUnmount(() => {
   position: relative;
   flex: 1 1 auto;
   min-height: 0;
-  overflow: auto;
-  cursor: grab;
+  overflow: hidden;
+  cursor: crosshair;
   background:
     radial-gradient(circle, color-mix(in srgb, var(--text, #888) 12%, transparent) 1px, transparent 1px)
       0 0 / 20px 20px,
@@ -644,9 +1160,16 @@ onBeforeUnmount(() => {
 .mm-overlay__canvas--panning {
   cursor: grabbing;
 }
-.mm-overlay__sizer {
-  position: relative;
-  margin: 24px;
+.mm-overlay__canvas--no-grid {
+  background: var(--bg);
+}
+.mm-overlay__marquee {
+  position: absolute;
+  pointer-events: none;
+  border: 1.5px solid var(--accent, #2563eb);
+  background: color-mix(in srgb, var(--accent, #2563eb) 14%, transparent);
+  border-radius: 3px;
+  z-index: 10;
 }
 .mm-overlay__stage {
   position: absolute;

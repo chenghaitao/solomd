@@ -319,7 +319,7 @@ function insertMermaidTemplate(tpl: MermaidTemplate) {
       </div>
     </div>
     <button
-      class="fbar__btn"
+      class="fbar__btn fbar__btn--secondary"
       :title="t('cmd.fmt.subscript')"
       :aria-label="t('cmd.fmt.subscript')"
       @click="format('subscript')"
@@ -327,7 +327,7 @@ function insertMermaidTemplate(tpl: MermaidTemplate) {
       <Icon name="subscript" />
     </button>
     <button
-      class="fbar__btn"
+      class="fbar__btn fbar__btn--secondary"
       :title="t('cmd.fmt.superscript')"
       :aria-label="t('cmd.fmt.superscript')"
       @click="format('superscript')"
@@ -391,7 +391,7 @@ function insertMermaidTemplate(tpl: MermaidTemplate) {
       <Icon name="image" />
     </button>
     <button
-      class="fbar__btn"
+      class="fbar__btn fbar__btn--secondary"
       :title="settings.language === 'zh' ? '插入附件…' : 'Insert attachment…'"
       :aria-label="settings.language === 'zh' ? '插入附件…' : 'Insert attachment…'"
       @click="command('editor.insertAttachment')"
@@ -455,7 +455,7 @@ function insertMermaidTemplate(tpl: MermaidTemplate) {
       </div>
     </div>
     <!-- #497 — Mermaid diagram template quick picker -->
-    <div class="fbar__pop">
+    <div class="fbar__pop fbar__btn--secondary">
       <button
         class="fbar__btn"
         :title="settings.language === 'zh' ? '插入 Mermaid 图表' : 'Insert Mermaid Diagram'"
@@ -492,7 +492,7 @@ function insertMermaidTemplate(tpl: MermaidTemplate) {
       <Icon name="redo" />
     </button>
     <button
-      class="fbar__btn"
+      class="fbar__btn fbar__btn--secondary"
       :title="t('cmd.format.markdown')"
       :aria-label="t('cmd.format.markdown')"
       @click="command('format.markdown')"
@@ -558,6 +558,14 @@ function insertMermaidTemplate(tpl: MermaidTemplate) {
 .fbar__pop {
   position: relative;
   display: inline-flex;
+}
+/* Narrow desktop windows (601–760 px): drop secondary tools so the bar stays
+   one row instead of wrapping into two rows of chrome. Has to follow
+   `.fbar__pop`'s display so the Mermaid wrapper is hidden too. */
+@media (max-width: 760px) {
+  .fbar__btn--secondary {
+    display: none;
+  }
 }
 .fbar__panel {
   position: absolute;
