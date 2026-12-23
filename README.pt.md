@@ -1,71 +1,166 @@
+<div align="center">
+
 # SoloMD
 
-> O editor onde os agentes vivem.
+**Toda a calma do Typora. Mais sincronização E2EE gratuita, mapa mental da nota inteira, quadros brancos, exportação em 9 formatos e IA local + MCP — em ~15 MB.**
 
-[![Latest release](https://img.shields.io/github/v/release/chenghaitao/solomd)](https://github.com/chenghaitao/solomd/releases/latest)
-[![License: MIT](https://img.shields.io/github/license/chenghaitao/solomd?color=orange)](LICENSE)
-[![Downloads](https://img.shields.io/github/downloads/chenghaitao/solomd/total)](https://github.com/chenghaitao/solomd/releases)
+<p>
+  <a href="README.md">English</a> ·
+  <a href="README.zh.md">简体中文</a> ·
+  <a href="README.ja.md">日本語</a> ·
+  <a href="README.ko.md">한국어</a> ·
+  <a href="README.de.md">Deutsch</a> ·
+  <a href="README.fr.md">Français</a> ·
+  <a href="README.es.md">Español</a> ·
+  <a href="README.it.md">Italiano</a> ·
+  <a href="README.pl.md">Polski</a> ·
+  <a href="README.nl.md">Nederlands</a> ·
+  <a href="README.tr.md">Türkçe</a> ·
+  <a href="README.sv.md">Svenska</a> ·
+  <a href="README.uk.md">Українська</a>
+</p>
 
-🌐 **[English](README.md) · [中文](README.zh.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Italiano](README.it.md) · [Polski](README.pl.md) · [Nederlands](README.nl.md) · [Türkçe](README.tr.md) · [Svenska](README.sv.md) · [Українська](README.uk.md)**
+<p>
+  <a href="https://github.com/chenghaitao/solomd/releases/latest"><img src="https://img.shields.io/github/v/release/chenghaitao/solomd?style=flat-square&color=ff9f40" alt="Última versão" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/chenghaitao/solomd?style=flat-square&color=orange" alt="Licença MIT" /></a>
+  <a href="https://github.com/chenghaitao/solomd/releases"><img src="https://img.shields.io/github/downloads/chenghaitao/solomd/total?style=flat-square" alt="Downloads" /></a>
+  <a href="https://github.com/chenghaitao/solomd/stargazers"><img src="https://img.shields.io/github/stars/chenghaitao/solomd?style=flat-square&logo=github&color=yellow" alt="GitHub Stars" /></a>
+</p>
 
-[**Baixar v4.0**](https://github.com/chenghaitao/solomd/releases/latest)
+<p>
+  <a href="https://github.com/chenghaitao/solomd/releases/latest"><strong>⬇ Baixar v5.6.6</strong></a>
+</p>
 
-> **Este repositório é um fork de [zhitongblog/solomd](https://github.com/zhitongblog/solomd).**
-> Todas as alterações locais e as diferenças em relação ao upstream estão em [`CHANGELOG.md`](CHANGELOG.md).
+<p>
+  <a href="web/public/v5/en/mac-light.webp">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="web/public/v5/en/mac-dark.webp" />
+      <img src="web/public/v5/en/mac-light.webp" width="900" alt="SoloMD — editor Markdown local-first tranquilo com WYSIWYG ao vivo, minimapa, árvore de arquivos e área de IA" />
+    </picture>
+  </a>
+</p>
+<p><sub>Tauri 2 + Rust + Vue 3 + CodeMirror 6 nativos. Zero Electron, zero contas, zero assinaturas — suas notas continuam sendo arquivos <code>.md</code> simples no disco.</sub></p>
 
-![Editor SoloMD](web/public/demo/solomd-demo.svg)
+</div>
 
+---
+
+> **Este repositório é um fork de [zhitongblog/solomd](https://github.com/zhitongblog/solomd).** Downloads, notas de versão e todas as alterações locais — incluindo as diferenças em relação ao upstream — estão em [`CHANGELOG.md`](CHANGELOG.md).
+>
 > ### 🤖 Desenvolvido e mantido pelo Claude
 >
-> O SoloMD é escrito, testado e lançado quase inteiramente pelo **Claude Code**, o agente de
-> programação da Anthropic, sob um mantenedor humano que define a direção e decide o que é
-> publicado. **Issues e pull requests também são triados e respondidos pelo Claude**: as
-> respostas que você recebe aqui são escritas por uma IA, não digitadas por uma pessoa.
+> O SoloMD é escrito, testado e lançado quase inteiramente pelo **Claude Code**, o agente de programação da Anthropic, sob um mantenedor humano que define a direção e decide o que é publicado. **Issues e pull requests também são triados e respondidos pelo Claude**: as respostas que você recebe aqui são escritas por uma IA, não digitadas por uma pessoa.
 >
-> Dizemos isso por dois motivos. Você deve saber a que está confiando suas notas: o código é
-> MIT e é todo público, leia-o. E quando uma resposta for confiante e errada — acontece —
-> diga isso no tópico. Essa correção é o mecanismo.
+> Dizemos isso por dois motivos. Você deve saber a que está confiando suas notas: o código é MIT e é todo público, leia-o. E quando uma resposta for confiante e errada — acontece — diga isso no tópico. Essa correção é o mecanismo.
 
-Suas notas vivem em uma pasta. **O SoloMD é o editor por cima — com uma superfície de agente de primeira classe dentro do editor e o endpoint MCP que o Claude Code / Cursor podem operar de fora.** Os mesmos arquivos `.md`. Converse com seu vault. Agende recipes que rodam quando você não está no teclado. Entregue o mesmo vault a qualquer cliente MCP.
+---
 
-Construído sobre Tauri 2 + Vue 3 + CodeMirror 6. Universal macOS dmg ~32 MB. Grátis, MIT, sem assinatura, sem servidores hospedados pelo SoloMD. Suas notas, chaves AI, índice de embeddings e histórico git permanecem todos em sua máquina.
+## Capturas de tela
 
-## Três metades de um produto
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="web/public/v5/en/mac-split.webp"><img src="web/public/v5/en/mac-split.webp" alt="Visualização dividida sincronizada com renderização Markdown ao vivo" /></a>
+      <p align="center"><sub>Visualização dividida sincronizada (Edição ao vivo / WYSIWYG puro / Código / Pré-visualização / Mapa mental)</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <a href="web/public/v5/en/mac-dark.webp"><img src="web/public/v5/en/mac-dark.webp" alt="Área escura com barra lateral e estrutura" /></a>
+      <p align="center"><sub>5 temas escuros + 17 estilos integrados &amp; CSS personalizado</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="web/public/v5/en/mac-bubble.webp"><img src="web/public/v5/en/mac-bubble.webp" alt="Bolha flutuante de formatação e reescrita com IA" /></a>
+      <p align="center"><sub>Bolha de formatação, dobra de conteúdo e reescrita com IA ancorada</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <a href="web/public/v5/en/windows-light.webp"><img src="web/public/v5/en/windows-light.webp" alt="App nativo para Windows (~14 MB)" /></a>
+      <p align="center"><sub>Windows nativo (~14 MB MSI / ZIP portátil) com proteção completa de IME CJK</sub></p>
+    </td>
+  </tr>
+</table>
 
-**O editor.** Edição ao vivo WYSIWYG (estilo Typora), abas + painéis divididos, KaTeX + Mermaid, colar imagens em `_assets/`, modo apresentação (`⌘⌥P`), modo Vim, Hunspell + revisão CJK, busca semântica (`⌘⇧F`), wikilinks + backlinks, exportação Pandoc. Codificações CJK (GBK / Big5 / Shift-JIS) detectadas automaticamente.
+---
 
-**O endpoint.** Um binário `solomd-mcp` empacotado expõe o mesmo vault a qualquer cliente MCP — 13 ferramentas prontas, incluindo 5 específicas do SoloMD (`autogit_log`, `autogit_diff`, `autogit_rollback`, `sync_status`, `share_url`) que nenhum outro servidor markdown tem. v4.0 adiciona federação `--workspace path1 --workspace path2` — uma sessão MCP, vários vaults. Mais um CLI `solomd agent <prompt>` que entrega ao Claude Code / Codex CLI com MCP pré-conectado.
+## Instalação rápida
 
-**A superfície de agente (v4.0).** Painel Agent à direita: chat-with-vault em streaming, citações `[[wikilink]]`, cartões de chamada de ferramenta inline, botões **Inserir** / **Copiar** colocam a resposta na nota ativa. Mais **recipes** declarativos como YAML em `<workspace>/.solomd/agents/*.yml` — gatilhos `cron` / `on-save` / `on-commit` / `on-tag-add` / manual. **Cada escrita de agente aterrissa em sua própria branch AutoGit que você aceita ou rejeita** antes que toque `main`; write-cap padrão 5; recusa iniciar quando a árvore de trabalho está suja; `trace.jsonl` reproduzível por execução com a ferramenta MCP `read_agent_trace`.
+Última versão (**v5.6.6**): [**GitHub Releases**](https://github.com/chenghaitao/solomd/releases/latest)
 
-| Funcionalidade | |
+| Plataforma | Download direto |
 |---|---|
-| **Painel Agent** *(v4.0)* | Chat-with-vault em streaming no mesmo nível de Outline / Backlinks / Tags / History. Cartões de chamada de ferramenta expandem inline; resposta Insert / Copy para o editor ativo; histórico de execução persiste como markdown puro sob `.solomd/agent-runs/`. |
-| **Recipes agendados** *(v4.0)* | Jobs YAML no seu vault. Sandbox de branch AutoGit + UI accept/reject antes do merge. Write-cap por execução (padrão 5, teto 50). Cookbook de 11 recipes na árvore. |
-| **Trace reproduzível** *(v4.0)* | `trace.jsonl` por etapa (`prompt` / `model_call` / `tool_call` / `tool_result` / `git_commit`). Replay-from-step rebobina e re-executa. |
-| **Federação de workspace** *(v4.0)* | `solomd-mcp --workspace path1 --workspace path2`. Uma sessão Claude Desktop, vários vaults. UI de perfis MCP em Configurações → Integrações. |
-| **Ollama primeira classe** *(v4.0)* | Auto-detecção em `localhost:11434`. Três presets de modelo (`qwen2.5:1.5b/7b/14b`). Alias de recipe `provider: local` para loops autônomos sem custo de nuvem. |
-| **Reescrita IA, BYOK** | 14 providers — OpenAI · Claude · Gemini · DeepSeek · Qwen · GLM · Kimi · Doubao · SiliconFlow · OpenRouter · Mistral · Groq · xAI · Ollama. Chamadas diretas ao fornecedor. Chaves no chaveiro do SO. |
-| **Sync apoiado em GitHub** | Empurre seu vault para um repo privado do GitHub a cada salvamento. E2EE opcional (Argon2id + XChaCha20-Poly1305). GitLab / Gitea / qualquer URL git HTTPS também funciona. |
-| **AutoGit por nota** | Cada `⌘S` é um commit em um `.git` local dentro do workspace. libgit2 incorporado, sem necessidade de git do sistema. Nunca faz auto-push. |
-| **Servidor MCP empacotado** | `solomd-mcp` vem na instalação. 13 ferramentas (8 genéricas + 5 específicas do SoloMD). Apenas stdio, sem porta de rede. Somente leitura por padrão; `--allow-write` opt-in. |
-| **API REST** *(v4.0)* | Apenas localhost, auth por token. Mesma superfície que MCP para clientes que ainda não falam MCP — Alfred / Raycast / n8n / seus próprios scripts. |
-| **Medidor de custo BYOK** *(v4.0)* | Contador acumulado de tokens gastos por provider, opt-in. Configurações → Integrações. |
-| **Modo pasta cloud** | Se seu vault vive em `~/Library/Mobile Documents/...` ou `~/Dropbox/...`, o SoloMD detecta e adiciona restauração de sessão entre dispositivos por cima — o SO já faz a sync de arquivos. |
-| **Compartilhamento público somente leitura** | Paleta de comandos → copiar link `solomd.app/share/?repo=...&path=...`. Renderiza qualquer arquivo em seu repo público do GitHub, não precisa de conta SoloMD para visualizar. |
+| **Windows** (x64 &amp; ARM64) | [`.msi` x64](https://github.com/chenghaitao/solomd/releases/download/v5.6.6/SoloMD_5.6.6_x64_en-US.msi) · [`.msi` arm64](https://github.com/chenghaitao/solomd/releases/download/v5.6.6/SoloMD_5.6.6_arm64_en-US.msi) · [`.zip` portátil x64](https://github.com/chenghaitao/solomd/releases/download/v5.6.6/SoloMD_5.6.6_x64-portable.zip) · [`.zip` portátil arm64](https://github.com/chenghaitao/solomd/releases/download/v5.6.6/SoloMD_5.6.6_arm64-portable.zip) |
+| **Linux** (x86_64 &amp; aarch64) | `.AppImage` (+ `.zsync`) · `.deb` · `.rpm` · `.flatpak` em [Releases](https://github.com/chenghaitao/solomd/releases/latest) |
 
-## Uso
+Cada release também traz: `solomd-clipper-*.zip` (web clipper Chrome / Firefox), `solomd-mcp-*.zip` (servidor MCP autônomo para Windows / Linux) e `SHA256SUMS.txt`.
 
-Após instalar o SoloMD em macOS / Linux:
+**Requisitos de sistema:** Windows 10+, Linux comum (glibc 2.28+).
 
-**1. Converse com seu vault.** Abra o painel Agent à direita (⌘⇧P → "View: Toggle Agent Panel" se oculto). Multi-turno em streaming contra suas notas; cartões de chamada de ferramenta mostram cada leitura/escrita inline. Resposta muito longa? **Inserir** a coloca na posição do cursor na nota ativa (substitui seleção); **Copiar** para a área de transferência.
+> A CI deste fork compila e publica pacotes para **Windows e Linux**. macOS, iOS e Android não são distribuídos por este fork — o macOS pode ser compilado localmente com `scripts/build-mac.sh`, e as outras plataformas estão disponíveis no [projeto upstream](https://github.com/zhitongblog/solomd).
 
-**2. Agende um recipe.** Configurações → Recipes → Explorar cookbook. 11 starters prontos: revisão semanal, resumo diário, extração TODO, passada de tradução, limpeza de citações, agente de revisão CJK, detector de link rot, normalizador de frontmatter, outline-para-blog, passada de refactor, triagem semanal de tags. Instale um, edite o prompt, execute.
+---
 
-**3. Opere o mesmo vault de outro cliente LLM.** One-shot:
+## Por que SoloMD?
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <p><strong>Cinco modos de visualização, incluindo o mapa mental sem perdas da nota inteira.</strong> Alterne entre <strong>WYSIWYG puro</strong> (sem saltos de sintaxe na linha ativa), <strong>edição ao vivo</strong>, <strong>dividido / código</strong> sincronizado, <strong>leitura</strong> e <strong>mapa mental da nota inteira</strong> (<code>⌘⌥⇧V</code>), além de um <strong>mapa mental global de tarefas</strong> de todo o seu vault.</p>
+    </td>
+    <td width="50%" valign="top">
+      <p><strong>Sincronização E2EE gratuita entre seus dispositivos.</strong> Vincule cada vault (ou subpastas específicas via <strong>destinos Git por pasta</strong>) ao iCloud, WebDAV (Nutstore/Nextcloud/NAS), Baidu/Aliyun Drive, OneDrive, Dropbox, S3/R2 ou GitHub/GitLab/Gitea — com renomeação <code>MOVE</code> no servidor, Sharded Sync v2 e criptografia <code>Argon2id + XChaCha20-Poly1305</code>.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <p><strong>Quadros brancos, diagramas e dobra de conteúdo integrados.</strong> Incorpore quadros interativos <strong>tldraw</strong> e <strong>Excalidraw</strong>, edite mapas <strong>Markmap</strong> graficamente, desenhe PNGs na tela de desenho, renderize Mermaid v11 / PlantUML / KaTeX, dobre seções H1–H6 e blocos de código em qualquer lugar e navegue por notas longas com o <strong>minimapa</strong> ajustável.</p>
+    </td>
+    <td width="50%" valign="top">
+      <p><strong>Exportação em 9 formatos, MDZip (<code>.mdz</code>) e colagem do Office.</strong> Exportação integrada para PDF (texto vetorial + sumário/marcadores clicáveis), Word nativo (<code>.docx</code> com equações MathML editáveis e modelos personalizados), HTML autônomo (com barra de busca offline), PNG, TextBundle (<code>.textpack</code>) e <strong>MDZip (<code>.mdz</code>)</strong> — mais colagem de tabelas do Excel/WPS e copiar como Word / HTML rico.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <p><strong>IA local-first + servidor MCP com 16 ferramentas incluído.</strong> Descubra automaticamente <strong>Ollama / LM Studio / Jan / vLLM / llama.cpp</strong> (OPR) ou use mais de 20 provedores em nuvem BYOK (chaves no chaveiro do sistema). Reescrita com IA ancorada na seleção (<code>⌘J</code>), painel Agent multimodelo (Ask / Edit / Agent com citações <code>@nota</code>), busca RAG offline em Rust e <code>solomd-mcp</code> para Claude Code, Cursor e Codex.</p>
+    </td>
+    <td width="50%" valign="top">
+      <p><strong>Programável sem o peso do Electron.</strong> <strong>Trechos de script</strong> JavaScript compatíveis com CSP em uma janela CodeMirror 6 redimensionável, extensões JSON declarativas (<code>.solomd/plugins/*.json</code>), instantâneos AutoGit a cada salvamento (<code>libgit2</code> embutido), detecção automática de codificação CJK (UTF-8 / GBK / Big5 / Shift-JIS), OpenCC e conversão opcional de pontuação bilíngue.</p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Comparação
+
+| | SoloMD v5.6 | Obsidian | Typora | MarkText |
+|---|---|---|---|---|
+| Licença | **MIT (open source)** | Proprietária (gratuita) | Paga ($14.99) | MIT (inativo desde 2023) |
+| Tecnologia | **Tauri 2 (Rust + WebView nativo)** | Electron | Electron | Electron |
+| Plataformas | **macOS · Win · Linux · iOS · Android** | macOS · Win · Linux · iOS · Android | macOS · Win · Linux | macOS · Win · Linux |
+| Instalador | **~14 MB (Win) / ~16 MB (Linux) / ~30 MB (Mac universal)** | ~110 MB | ~70 MB | ~80 MB |
+| **WYSIWYG puro + edição ao vivo + dividido + mapa mental** | **✅ Todos os 5 modos** | 🟡 Apenas pré-visualização ao vivo | ✅ (sem mapa mental) | ✅ |
+| **Quadros interativos (tldraw + Excalidraw)** | **✅ Integrados** | 🟡 Plugins da comunidade | ❌ | ❌ |
+| **Dobra de conteúdo e minimapa do documento** | **✅ Integrados (edição + pré-visualização)** | 🟡 Apenas dobra | 🟡 Apenas dobra | ❌ |
+| **Exportação integrada em 9 formatos + MDZip (`.mdz`)** | **✅ Sem Pandoc para formatos básicos** | 🟡 Apenas PDF (plugins para o resto) | 🟡 Exige Pandoc externo | ❌ |
+| **Sincronização gratuita na nuvem por vault e Git por pasta** | **✅ WebDAV / Baidu MOVE / iCloud / S3 / Git** | ❌ (US$ 96/ano Obsidian Sync) | ❌ | ❌ |
+| **Criptografia de ponta a ponta (E2EE)** | **✅ Zero-knowledge no seu próprio armazenamento** | ✅ Apenas Obsidian Sync pago | ❌ | ❌ |
+| **IA local sem configuração (OPR) + 20+ BYOK** | **✅ Integrada (chaveiro do SO)** | 🟡 Plugins da comunidade | ❌ | ❌ |
+| **Servidor MCP com 16 ferramentas incluído** | **✅ Federação multivault (`solomd-mcp`)** | ❌ (plugins da comunidade) | ❌ | ❌ |
+| **Busca semântica offline (RAG) e AutoGit** | **✅ 100 % local em Rust (`libgit2`)** | 🟡 Plugins da comunidade | ❌ | ❌ |
+| **Codificações CJK (GBK/Big5) + OpenCC + pontuação** | **✅ Integrado** | ❌ | ❌ | ❌ |
+
+---
+
+## Use com clientes de IA (MCP e CLI)
+
+Conecte Claude Desktop, Claude Code, Cursor, Windsurf ou Codex CLI diretamente ao seu vault local:
 
 ```bash
-# Imprime o snippet de config MCP para seu cliente IA.
+# Instalar a CLI
+curl -fsSL https://raw.githubusercontent.com/chenghaitao/solomd/main/scripts/install-cli.sh | bash
+
+# Registrar o solomd-mcp nos clientes de IA instalados, ou imprimir a configuração JSON:
+solomd mcp install
 solomd mcp-config
 ```
 
@@ -80,72 +175,39 @@ solomd mcp-config
 }
 ```
 
-Cole no Claude Desktop / Cursor / etc. Para federação multi-vault, repita `--workspace`:
-
-```json
-"args": [
-  "--workspace", "/Users/me/Documents/SoloMD",
-  "--workspace", "/Users/me/Documents/work-notes"
-]
-```
-
-**4. Ou entregue um prompt diretamente ao claude / codex CLI:**
+Para federação de vários vaults, repita `--workspace`. Ou execute direto do seu shell:
 
 ```bash
-solomd agent "reescreva esta semana de notas diárias como uma revisão semanal e committe"
+solomd agent "Resuma as notas diárias desta semana em uma revisão semanal e faça commit"
 ```
 
-Path-traversal protegido. Sem porta de rede. O LLM só vê para onde você apontar o workspace.
-
-## Instalação
-
-Release mais recente: [**GitHub Releases**](https://github.com/chenghaitao/solomd/releases).
-
-### macOS — compilado localmente, não fornecido por enquanto
-
-O macOS é compilado localmente pelo mantenedor (dmg universal, assinado + notarizado, via `scripts/build-mac.sh`). As releases deste repositório trazem apenas Windows e Linux; a build de macOS não é anexada por enquanto.
-
-### Windows — x64
-
-Baixe o `.msi` (instalador), o `.exe` (NSIS) ou o `-portable.zip` (sem instalador) da [release mais recente](https://github.com/chenghaitao/solomd/releases/latest).
-
-### Linux — x86_64 + aarch64
-
-- `.AppImage` (universal), `.deb` (Debian/Ubuntu), `.rpm` (Fedora/RHEL) — ambas arquiteturas em [a página de releases](https://github.com/chenghaitao/solomd/releases/latest).
-- Usuários Arch: [`solomd-bin`](https://aur.archlinux.org/packages/solomd-bin) no AUR.
-
-### iPad
-
-[App Store](https://apps.apple.com/app/solomd/id6762498874) — mesmo motor, UI nativa do iPad.
+---
 
 ## Privacidade e segurança
 
-Puramente do lado do cliente. Seus arquivos `.md` permanecem na pasta que você escolheu. As chaves API vivem no chaveiro do SO (macOS Keychain / Windows Credential Manager / Linux libsecret), nunca em `localStorage` ou em um arquivo de config. Solicitações IA vão direto da sua máquina para o provider que você escolheu — sem relé SoloMD. Embeddings RAG e o repo AutoGit são apenas locais. O servidor MCP fala stdio, nunca abre porta de rede. Todo o código é MIT e auditável.
+Arquitetura totalmente no lado do cliente. Seus arquivos `.md` ficam na pasta que você escolheu. As chaves de API ficam no chaveiro do sistema (macOS Keychain / Windows Credential Manager / Linux `libsecret`), nunca em `localStorage` ou arquivos em texto puro. As requisições de IA saem diretamente da sua máquina para o provedor escolhido — zero relay do SoloMD. Embeddings RAG e histórico AutoGit ficam apenas locais. A sincronização E2EE usa no dispositivo `Argon2id + XChaCha20-Poly1305` e `AES-256-GCM`, de modo que provedores de nuvem e remotos Git só veem texto cifrado. Trechos de script rodam como módulos ES `blob:` estritamente compatíveis com CSP (zero `'unsafe-eval'`), e pré-visualizações HTML em iframes isolados sem `allow-same-origin`.
 
-**Guardas de agente (v4.0).** Cada execução de recipe começa em sua própria branch AutoGit — seu `main` permanece intocado até você clicar Aceitar no diff. Write-cap por execução (padrão 5, teto duro 50) previne loops descontrolados. O runner de recipe recusa iniciar quando a árvore de trabalho está suja (nenhum commit de agente vai varrer seu WIP). Guardas de path-traversal rejeitam segmentos `..` e caminhos absolutos antecipadamente em cada endpoint Tauri / MCP / REST que aceita um caminho fornecido pelo usuário.
+---
 
-A sync E2EE usa Argon2id (parâmetros padrão RFC9106) → XChaCha20-Poly1305 com nonces determinísticos e caminho-como-AAD. Texto plano permanece nos seus dispositivos; o remoto só vê cifrado. O parsing falho de `sync.json` é fail-closed — recusa empurrar em vez de rebaixar para texto plano (um fix de auditoria v3.0.x).
+## Compilar do código-fonte
 
-## Compilar do código fonte
-
-Pré-requisitos: Rust (stable), Node 18+, pnpm.
+Pré-requisitos: Rust (stable), Node 20+, pnpm.
 
 ```bash
 git clone https://github.com/chenghaitao/solomd.git
 cd solomd/app
 pnpm install
-pnpm tauri dev      # dev com hot reload
-pnpm tauri build    # artefatos release → src-tauri/target/release/bundle/
+pnpm tauri dev      # desenvolvimento com recarga em tempo real
+pnpm tauri build    # artefatos de release → src-tauri/target/release/bundle/
+npm run gate        # quality gate em 4 camadas (static, corpus, tests, tsc/build, cargo test)
 ```
 
-Linux precisa adicionalmente de `libdbus-1-dev` para o backend do chaveiro.
+O Linux também precisa de `libdbus-1-dev` para o backend do chaveiro. O servidor MCP fica em `mcp-server/`.
 
-O servidor MCP é um crate separado em `mcp-server/`; o harness MCP dev usado para testes end-to-end vive em `dev-mcp/`. Ponto de entrada de testes end-to-end: `scripts/v4-self-test.sh` (rode com `--with-release --with-ollama --with-ui` para cobertura completa).
-
-## Contribuir
-
-Issues e PRs bem-vindos — [abra um](https://github.com/chenghaitao/solomd/issues). Para um sentido de direção, veja [`docs/roadmap.md`](docs/roadmap.md) e [`CHANGELOG.md`](CHANGELOG.md), que lista as diferenças deste fork em relação ao upstream.
+---
 
 ## Licença e créditos
 
-[MIT](LICENSE) © 2026 xiangdong li. O SoloMD se apoia em Tauri 2, Vue 3, CodeMirror 6, markdown-it, KaTeX, Mermaid, libgit2, Pandoc, Hunspell, `keyring-rs` e `rmcp`. O upstream é patrocinado no [GitHub Sponsors](https://github.com/sponsors/zhitongblog).
+[MIT](LICENSE) © 2026 xiangdong li. O SoloMD se apoia em Tauri 2, Vue 3, CodeMirror 6, markdown-it, KaTeX, Mermaid, tldraw, Excalidraw, libgit2, Pandoc, Hunspell, `keyring-rs` e `rmcp`.
+
+Este fork é mantido de forma independente; todo o crédito original pertence ao projeto upstream [zhitongblog/solomd](https://github.com/zhitongblog/solomd).

@@ -1,71 +1,166 @@
+<div align="center">
+
 # SoloMD
 
-> Ajanların yaşadığı editör.
+**Typora'nın tüm dinginliği. Üstelik ücretsiz E2EE senkronizasyon, tüm notun zihin haritası, beyaz tahtalar, 9 formatta dışa aktarma ve yerel AI + MCP — ~15 MB içinde.**
 
-[![Latest release](https://img.shields.io/github/v/release/chenghaitao/solomd)](https://github.com/chenghaitao/solomd/releases/latest)
-[![License: MIT](https://img.shields.io/github/license/chenghaitao/solomd?color=orange)](LICENSE)
-[![Downloads](https://img.shields.io/github/downloads/chenghaitao/solomd/total)](https://github.com/chenghaitao/solomd/releases)
+<p>
+  <a href="README.md">English</a> ·
+  <a href="README.zh.md">简体中文</a> ·
+  <a href="README.ja.md">日本語</a> ·
+  <a href="README.ko.md">한국어</a> ·
+  <a href="README.de.md">Deutsch</a> ·
+  <a href="README.fr.md">Français</a> ·
+  <a href="README.es.md">Español</a> ·
+  <a href="README.pt.md">Português</a> ·
+  <a href="README.it.md">Italiano</a> ·
+  <a href="README.pl.md">Polski</a> ·
+  <a href="README.nl.md">Nederlands</a> ·
+  <a href="README.sv.md">Svenska</a> ·
+  <a href="README.uk.md">Українська</a>
+</p>
 
-🌐 **[English](README.md) · [中文](README.zh.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt.md) · [Italiano](README.it.md) · [Polski](README.pl.md) · [Nederlands](README.nl.md) · [Svenska](README.sv.md) · [Українська](README.uk.md)**
+<p>
+  <a href="https://github.com/chenghaitao/solomd/releases/latest"><img src="https://img.shields.io/github/v/release/chenghaitao/solomd?style=flat-square&color=ff9f40" alt="Son sürüm" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/chenghaitao/solomd?style=flat-square&color=orange" alt="MIT Lisansı" /></a>
+  <a href="https://github.com/chenghaitao/solomd/releases"><img src="https://img.shields.io/github/downloads/chenghaitao/solomd/total?style=flat-square" alt="İndirmeler" /></a>
+  <a href="https://github.com/chenghaitao/solomd/stargazers"><img src="https://img.shields.io/github/stars/chenghaitao/solomd?style=flat-square&logo=github&color=yellow" alt="GitHub Yıldızları" /></a>
+</p>
 
-[**v4.0'u indir**](https://github.com/chenghaitao/solomd/releases/latest)
+<p>
+  <a href="https://github.com/chenghaitao/solomd/releases/latest"><strong>⬇ v5.6.6 indir</strong></a>
+</p>
 
-> **Bu depo [zhitongblog/solomd](https://github.com/zhitongblog/solomd) projesinin bir fork'udur.**
-> Tüm yerel değişiklikler ve upstream'den farkları [`CHANGELOG.md`](CHANGELOG.md) dosyasında.
+<p>
+  <a href="web/public/v5/en/mac-light.webp">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="web/public/v5/en/mac-dark.webp" />
+      <img src="web/public/v5/en/mac-light.webp" width="900" alt="SoloMD — canlı WYSIWYG, minimap, dosya ağacı ve yapay zekâ çalışma alanıyla sakin local-first Markdown düzenleyicisi" />
+    </picture>
+  </a>
+</p>
+<p><sub>Yerel Tauri 2 + Rust + Vue 3 + CodeMirror 6. Sıfır Electron, sıfır hesap, sıfır abonelik — notlarınız diskte sade <code>.md</code> dosyaları olarak kalır.</sub></p>
 
-![SoloMD Editor](web/public/demo/solomd-demo.svg)
+</div>
 
+---
+
+> **Bu depo [zhitongblog/solomd](https://github.com/zhitongblog/solomd) projesinin bir fork'udur.** İndirmeler, sürüm notları ve tüm yerel değişiklikler — upstream'e göre farklar dâhil — [`CHANGELOG.md`](CHANGELOG.md) dosyasında.
+>
 > ### 🤖 Claude tarafından geliştirilip sürdürülüyor
 >
-> SoloMD neredeyse tamamen Anthropic'in kodlama ajanı **Claude Code** tarafından yazılıyor,
-> test ediliyor ve yayınlanıyor; yönü belirleyen ve neyin çıkacağına karar veren bir insan
-> sorumlu var. **Issue'lar ve pull request'ler de Claude tarafından ele alınıp
-> yanıtlanıyor** — burada aldığınız yanıtları bir yapay zekâ yazıyor, bir insan yazmıyor.
+> SoloMD neredeyse tamamen Anthropic'in kodlama ajanı **Claude Code** tarafından yazılıyor, test ediliyor ve yayınlanıyor; yönü belirleyen ve neyin çıkacağına karar veren bir insan sorumlu var. **Issue'lar ve pull request'ler de Claude tarafından ele alınıp yanıtlanıyor** — burada aldığınız yanıtları bir yapay zekâ yazıyor, bir insan yazmıyor.
 >
-> Bunu iki nedenle söylüyoruz. Notlarınızı neye emanet ettiğinizi bilmelisiniz: kod MIT
-> lisanslı ve tamamı açık, okuyun. Ve bir yanıt kendinden emin biçimde yanlış olduğunda —
-> ki oluyor — bunu konu başlığında belirtin. O düzeltme mekanizmanın ta kendisi.
+> Bunu iki nedenle söylüyoruz. Notlarınızı neye emanet ettiğinizi bilmelisiniz: kod MIT lisanslı ve tamamı açık, okuyun. Ve bir yanıt kendinden emin biçimde yanlış olduğunda — ki oluyor — bunu konu başlığında belirtin. O düzeltme mekanizmanın ta kendisi.
 
-Notlarınız bir klasörde yaşar. **SoloMD bunun üzerindeki editördür — editör içi birinci sınıf bir ajan yüzeyi ve Claude Code / Cursor'un dışarıdan sürebileceği MCP uç noktası ile birlikte.** Aynı `.md` dosyaları. Vault'unuzla sohbet edin. Klavyenin başında olmadığınızda çalışan tarifler planlayın. Aynı vault'u herhangi bir MCP istemcisine devredin.
+---
 
-Tauri 2 + Vue 3 + CodeMirror 6 üzerine kuruludur. Universal macOS dmg ~32 MB. Ücretsiz, MIT, abonelik yok, SoloMD tarafından barındırılan sunucu yok. Notlarınız, AI anahtarlarınız, embedding indeksiniz ve Git geçmişinizin tamamı makinenizde kalır.
+## Ekran görüntüleri
 
-## Bir ürünün üç yarısı
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="web/public/v5/en/mac-split.webp"><img src="web/public/v5/en/mac-split.webp" alt="Canlı Markdown oluşturmalı eşzamanlı bölünmüş görünüm" /></a>
+      <p align="center"><sub>Eşzamanlı bölünmüş görünüm (Canlı düzenleme / saf WYSIWYG / kaynak / önizleme / zihin haritası)</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <a href="web/public/v5/en/mac-dark.webp"><img src="web/public/v5/en/mac-dark.webp" alt="Kenar çubuğu ve taslak ile koyu çalışma alanı" /></a>
+      <p align="center"><sub>5 koyu tema + 17 yerleşik stil ve özel CSS</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="web/public/v5/en/mac-bubble.webp"><img src="web/public/v5/en/mac-bubble.webp" alt="Kayan seçim biçimlendirme balonu ve AI yeniden yazımı" /></a>
+      <p align="center"><sub>Seçim biçimlendirme balonu, içerik katlama ve seçime bağlı AI yeniden yazımı</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <a href="web/public/v5/en/windows-light.webp"><img src="web/public/v5/en/windows-light.webp" alt="Yerel Windows masaüstü sürümü (~14 MB)" /></a>
+      <p align="center"><sub>Yerel Windows (~14 MB MSI / taşınabilir ZIP) ve tam CJK IME koruması</sub></p>
+    </td>
+  </tr>
+</table>
 
-**Editör.** WYSIWYG canlı düzenleme (Typora tarzı), sekmeler + bölünmüş paneller, KaTeX + Mermaid, `_assets/` içine resim yapıştırma, slayt gösterisi modu (`⌘⌥P`), Vim modu, Hunspell + CJK yazım denetimi, semantik arama (`⌘⇧F`), wikilink'ler + geri bağlantılar, Pandoc dışa aktarımı. CJK kodlamaları (GBK / Big5 / Shift-JIS) otomatik algılanır.
+---
 
-**Uç nokta.** Paketlenmiş bir `solomd-mcp` ikilisi, aynı vault'u herhangi bir MCP istemcisine açar — varsayılan olarak 13 araç, bunların 5'i SoloMD'ye özel (`autogit_log`, `autogit_diff`, `autogit_rollback`, `sync_status`, `share_url`) ve başka hiçbir Markdown sunucusunda yoktur. v4.0, `--workspace path1 --workspace path2` federasyonunu ekler — tek bir MCP oturumu, birçok vault. Ayrıca önceden bağlanmış MCP ile Claude Code / Codex CLI'ya devreden bir `solomd agent <prompt>` CLI'ı.
+## Hızlı kurulum
 
-**Ajan yüzeyi (v4.0).** Sağ taraf ajan paneli: akış halinde vault ile sohbet, `[[wikilink]]` atıfları, satır içi araç çağrı kartları, **Ekle** / **Kopyala** düğmeleri yanıtı aktif nota düşürür. Ayrıca `<workspace>/.solomd/agents/*.yml` içinde YAML olarak bildirimsel **tarifler** — `cron` / `on-save` / `on-commit` / `on-tag-add` / manuel tetikleyiciler. **Her ajan yazma eylemi, `main`'e dokunmadan önce kabul edebileceğiniz veya reddedebileceğiniz kendi AutoGit dalına iner**; varsayılan write-cap 5; çalışma ağacı kirliyse başlamayı reddeder; çalıştırma başına `read_agent_trace` MCP aracıyla yeniden oynatılabilir `trace.jsonl`.
+Son sürüm (**v5.6.6**): [**GitHub Releases**](https://github.com/chenghaitao/solomd/releases/latest)
 
-| Özellik | |
+| Platform | Doğrudan indirme |
 |---|---|
-| **Ajan paneli** *(v4.0)* | Outline / Backlinks / Tags / History ile aynı seviyede akış halinde vault sohbeti. Araç çağrı kartları satır içinde açılır; aktif editöre yanıt Ekle / Kopyala; çalıştırma günlüğü `.solomd/agent-runs/` altında saf Markdown olarak korunur. |
-| **Zamanlanmış tarifler** *(v4.0)* | Vault'unuzdaki YAML işleri. Birleştirme öncesi AutoGit dal kum havuzu + kabul/red UI'ı. Çalıştırma başına write-cap (varsayılan 5, maksimum 50). Ağaçta 11 tariflik bir tarif kitabı. |
-| **Yeniden oynatılabilir iz** *(v4.0)* | Adım başına `trace.jsonl` (`prompt` / `model_call` / `tool_call` / `tool_result` / `git_commit`). Adımdan tekrar oynatma geri sarar ve yeniden çalıştırır. |
-| **Çalışma alanı federasyonu** *(v4.0)* | `solomd-mcp --workspace path1 --workspace path2`. Tek bir Claude Desktop oturumu, birçok vault. Ayarlar → Entegrasyonlar'da MCP profil UI'ı. |
-| **Ollama birinci sınıf** *(v4.0)* | `localhost:11434` üzerinde otomatik algılama. Üç model ön ayarı (`qwen2.5:1.5b/7b/14b`). Bulutsuz özerk döngüler için `provider: local` tarif takma adı. |
-| **AI yeniden yazma, BYOK** | 14 sağlayıcı — OpenAI · Claude · Gemini · DeepSeek · Qwen · GLM · Kimi · Doubao · SiliconFlow · OpenRouter · Mistral · Groq · xAI · Ollama. Doğrudan satıcı çağrıları. Anahtarlar OS keychain'de. |
-| **GitHub destekli senkronizasyon** | Vault'unuzu her kayıtta özel bir GitHub deposuna gönderin. Opsiyonel E2EE (Argon2id + XChaCha20-Poly1305). GitLab / Gitea / herhangi bir HTTPS git URL'si de çalışır. |
-| **Not başına AutoGit** | Her `⌘S`, çalışma alanındaki yerel bir `.git`'e yapılan bir commit'tir. libgit2 paketlenmiştir, sistem git'ine gerek yoktur. Asla otomatik push edilmez. |
-| **MCP sunucusu paketlenmiş** | `solomd-mcp` kuruluma dahildir. 13 araç (8 jenerik + 5 SoloMD'ye özel). Yalnızca stdio, ağ portu yok. Varsayılan olarak salt okunur; `--allow-write` ile opt-in. |
-| **REST API** *(v4.0)* | Yalnızca localhost, token kimlik doğrulama. Henüz MCP konuşmayan istemciler için MCP ile aynı yüzey — Alfred / Raycast / n8n / kendi betikleriniz. |
-| **BYOK maliyet ölçer** *(v4.0)* | Sağlayıcı başına çalışan token kullanım sayacı, opt-in. Ayarlar → Entegrasyonlar. |
-| **Bulut klasörü modu** | Vault'unuz `~/Library/Mobile Documents/...` veya `~/Dropbox/...` altındaysa SoloMD bunu algılar ve cihazlar arası oturum geri yüklemesi ekler — dosya senkronizasyonunu zaten OS yapıyor. |
-| **Genel salt okunur paylaşım** | Komut paleti → bir `solomd.app/share/?repo=...&path=...` bağlantısı kopyalayın. Görüntülemek için SoloMD hesabına gerek olmadan, genel GitHub deponuzdaki herhangi bir dosyayı işler. |
+| **Windows** (x64 ve ARM64) | [`x64 .msi`](https://github.com/chenghaitao/solomd/releases/download/v5.6.6/SoloMD_5.6.6_x64_en-US.msi) · [`arm64 .msi`](https://github.com/chenghaitao/solomd/releases/download/v5.6.6/SoloMD_5.6.6_arm64_en-US.msi) · [`x64 taşınabilir .zip`](https://github.com/chenghaitao/solomd/releases/download/v5.6.6/SoloMD_5.6.6_x64-portable.zip) · [`arm64 taşınabilir .zip`](https://github.com/chenghaitao/solomd/releases/download/v5.6.6/SoloMD_5.6.6_arm64-portable.zip) |
+| **Linux** (x86_64 ve aarch64) | `.AppImage` (+ `.zsync`) · `.deb` · `.rpm` · `.flatpak` — [Releases](https://github.com/chenghaitao/solomd/releases/latest) sayfasında |
 
-## Kullanım
+Her sürüme ayrıca şunlar eklenir: `solomd-clipper-*.zip` (Chrome / Firefox web kırpıcı), `solomd-mcp-*.zip` (Windows / Linux için bağımsız MCP sunucusu) ve `SHA256SUMS.txt`.
 
-SoloMD'yi macOS / Linux'a kurduktan sonra:
+**Sistem gereksinimleri:** Windows 10+, yaygın Linux dağıtımları (glibc 2.28+).
 
-**1. Vault'unuzla sohbet edin.** Sağ taraftaki ajan panelini açın (gizliyse ⌘⇧P → "View: Toggle Agent Panel"). Notlarınıza karşı akış halinde çok adımlı sohbet; araç çağrı kartları her okuma/yazmayı satır içinde gösterir. Yanıt çok mu uzun? **Ekle** onu aktif notta imleç konumuna düşürür (seçimi değiştirir); **Kopyala** panoya kopyalar.
+> Bu fork'un CI'ı **Windows ve Linux** paketlerini derleyip yayınlar. macOS, iOS ve Android bu fork tarafından dağıtılmaz — macOS `scripts/build-mac.sh` ile yerelde derlenebilir; diğer platformlar [upstream projesinde](https://github.com/zhitongblog/solomd) mevcuttur.
 
-**2. Bir tarif planlayın.** Ayarlar → Tarifler → tarif kitabına göz atın. 11 hazır başlangıç tarifi: haftalık özet, günlük özet, TODO çıkarma, çeviri geçişi, atıf temizleme, CJK yazım denetleyici ajanı, link çürümesi dedektörü, frontmatter normalleştirici, taslaktan bloga, refactor geçişi, haftalık etiket triyajı. Birini yükleyin, prompt'u düzenleyin, çalıştırın.
+---
 
-**3. Aynı vault'u başka bir LLM istemcisinden sürün.** Tek seferde:
+## Neden SoloMD?
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <p><strong>Beş görünüm modu, tüm notun kayıpsız zihin haritası dâhil.</strong> <strong>Saf WYSIWYG</strong> (etkin satırda sıfır sözdizimi kayması), <strong>canlı düzenleme</strong>, eşzamanlı <strong>bölünmüş görünüm / kaynak</strong>, <strong>okuma</strong> ve kayıpsız <strong>tüm not zihin haritası</strong> (<code>⌘⌥⇧V</code>) arasında geçiş yapın — üstelik tüm vault için <strong>global görev zihin haritası</strong> ile.</p>
+    </td>
+    <td width="50%" valign="top">
+      <p><strong>Cihazlarınız arasında ücretsiz E2EE senkronizasyon.</strong> Her vault'u (veya tek tek alt klasörleri <strong>klasör başına Git hedefleri</strong> ile) iCloud, WebDAV (Nutstore/Nextcloud/NAS), Baidu/Aliyun Drive, OneDrive, Dropbox, S3/R2 ya da GitHub/GitLab/Gitea'ya bağlayın — sunucu tarafı <code>MOVE</code> ile yeniden adlandırma, Sharded Sync v2 ve <code>Argon2id + XChaCha20-Poly1305</code> şifreleme ile.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <p><strong>Beyaz tahta, diyagram ve içerik katlama yerleşik.</strong> Etkileşimli <strong>tldraw</strong> ve <strong>Excalidraw</strong> beyaz tahtaları gömün, <strong>Markmap</strong> zihin haritalarını grafiksel düzenleyin, tuvalde PNG çizin, Mermaid v11 / PlantUML / KaTeX işleyin, H1–H6 bölümlerini ve kod bloklarını her yerde katlayın, uzun notlarda ayarlanabilir <strong>minimap</strong> ile gezinin.</p>
+    </td>
+    <td width="50%" valign="top">
+      <p><strong>9 formatta dışa aktarma, MDZip (<code>.mdz</code>) ve Office yapıştırma.</strong> Yerleşik PDF (vektör metin + tıklanabilir içindekiler/yer imleri), yerel Word (<code>.docx</code>, düzenlenebilir MathML denklemler ve özel şablonlar), bağımsız HTML (çevrimdışı arama kenar çubuğuyla), PNG, TextBundle (<code>.textpack</code>) ve <strong>MDZip (<code>.mdz</code>)</strong> dışa aktarma — ayrıca Excel/WPS tablo yapıştırma ve Word / Rich HTML olarak kopyalama.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <p><strong>Local-first AI + 16 araçlı MCP sunucusu pakette.</strong> Yerel <strong>Ollama / LM Studio / Jan / vLLM / llama.cpp</strong> (OPR) otomatik keşfedin veya 20+ BYOK bulut sağlayıcısı kullanın (anahtarlar işletim sistemi anahtar zincirinde). Seçime bağlı satır içi AI yeniden yazımı (<code>⌘J</code>), çok modelli Agent paneli (Ask / Edit / Agent ve <code>@not</code> alıntıları), Rust'ta çevrimdışı RAG araması ve Claude Code, Cursor, Codex için <code>solomd-mcp</code>.</p>
+    </td>
+    <td width="50%" valign="top">
+      <p><strong>Electron şişkinliği olmadan programlanabilir.</strong> Yeniden boyutlandırılabilir CodeMirror 6 penceresinde CSP güvenli JavaScript <strong>betik parçacıkları</strong>, bildirimsel JSON kullanıcı uzantıları (<code>.solomd/plugins/*.json</code>), her kayıtta AutoGit anlık görüntüleri (gömülü <code>libgit2</code>), otomatik CJK kodlaması (UTF-8 / GBK / Big5 / Shift-JIS), OpenCC ve isteğe bağlı iki dilli noktalama dönüşümü.</p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Karşılaştırma
+
+| | SoloMD v5.6 | Obsidian | Typora | MarkText |
+|---|---|---|---|---|
+| Lisans | **MIT (açık kaynak)** | Kapalı (ücretsiz) | Ücretli ($14.99) | MIT (2023'ten beri atıl) |
+| Teknoloji | **Tauri 2 (Rust + yerel WebView)** | Electron | Electron | Electron |
+| Platformlar | **macOS · Win · Linux · iOS · Android** | macOS · Win · Linux · iOS · Android | macOS · Win · Linux | macOS · Win · Linux |
+| Kurulum boyutu | **~14 MB (Win) / ~16 MB (Linux) / ~30 MB (Mac Universal)** | ~110 MB | ~70 MB | ~80 MB |
+| **Saf WYSIWYG + canlı düzenleme + bölünmüş + zihin haritası** | **✅ 5 modun tamamı** | 🟡 Yalnızca canlı önizleme | ✅ (zihin haritası yok) | ✅ |
+| **Etkileşimli beyaz tahtalar (tldraw + Excalidraw)** | **✅ Yerleşik** | 🟡 Topluluk eklentileri | ❌ | ❌ |
+| **İçerik katlama ve belge minimap'ı** | **✅ Yerleşik (düzenleme + önizleme)** | 🟡 Yalnızca katlama | 🟡 Yalnızca katlama | ❌ |
+| **Yerleşik 9 format dışa aktarma + MDZip (`.mdz`)** | **✅ Temel formatlar için Pandoc gerekmez** | 🟡 Yalnızca PDF (diğerleri eklentiyle) | 🟡 Haricî Pandoc ister | ❌ |
+| **Ücretsiz vault bazlı bulut ve klasör başına Git senkronu** | **✅ WebDAV / Baidu MOVE / iCloud / S3 / Git** | ❌ (yılda $96 Obsidian Sync) | ❌ | ❌ |
+| **Uçtan uca şifreleme (E2EE)** | **✅ Kendi depolamanızda sıfır bilgi** | ✅ Yalnızca ücretli Obsidian Sync | ❌ | ❌ |
+| **Sıfır yapılandırmalı yerel AI (OPR) + 20+ BYOK** | **✅ Yerleşik (OS anahtar zinciri)** | 🟡 Topluluk eklentileri | ❌ | ❌ |
+| **Pakette 16 araçlı MCP sunucusu** | **✅ Çoklu vault federasyonu (`solomd-mcp`)** | ❌ (topluluk eklentileri) | ❌ | ❌ |
+| **Çevrimdışı anlamsal arama (RAG) ve AutoGit** | **✅ %100 Rust ile yerel (`libgit2`)** | 🟡 Topluluk eklentileri | ❌ | ❌ |
+| **CJK kodlamaları (GBK/Big5) + OpenCC + noktalama** | **✅ Yerleşik** | ❌ | ❌ | ❌ |
+
+---
+
+## AI istemcileriyle kullanın (MCP ve CLI)
+
+Claude Desktop, Claude Code, Cursor, Windsurf veya Codex CLI'yı doğrudan yerel vault'unuza bağlayın:
 
 ```bash
-# AI istemciniz için MCP yapılandırma parçacığını yazdırın.
+# CLI'ı yükleyin
+curl -fsSL https://raw.githubusercontent.com/chenghaitao/solomd/main/scripts/install-cli.sh | bash
+
+# solomd-mcp'yi kurulu AI istemcilerine kaydedin veya JSON yapılandırmasını yazdırın:
+solomd mcp install
 solomd mcp-config
 ```
 
@@ -80,72 +175,39 @@ solomd mcp-config
 }
 ```
 
-Claude Desktop / Cursor / vb.'ye yapıştırın. Çoklu vault federasyonu için `--workspace`'i tekrarlayın:
-
-```json
-"args": [
-  "--workspace", "/Users/me/Documents/SoloMD",
-  "--workspace", "/Users/me/Documents/work-notes"
-]
-```
-
-**4. Veya bir prompt'u doğrudan claude / codex CLI'ya devredin:**
+Çoklu vault federasyonu için `--workspace` seçeneğini tekrarlayın. Ya da doğrudan kabuğunuzdan çalıştırın:
 
 ```bash
-solomd agent "bu haftanın günlük notlarını haftalık bir özete yeniden yaz ve commit et"
+solomd agent "Bu haftanın günlük notlarını haftalık özete dönüştür ve commit et"
 ```
 
-Path traversal'a karşı korumalı. Ağ portu yok. LLM yalnızca çalışma alanını yönelttiğiniz yeri görür.
-
-## Kurulum
-
-En son sürüm: [**GitHub Releases**](https://github.com/chenghaitao/solomd/releases).
-
-### macOS — yerel derleme, şimdilik sağlanmıyor
-
-macOS, geliştirici tarafından yerel olarak derlenir (evrensel dmg, imzalı + noterlenmiş, `scripts/build-mac.sh`). Bu depodaki sürümler yalnızca Windows ve Linux içerir — macOS derlemesi şimdilik eklenmiyor.
-
-### Windows — x64
-
-`.msi` (kurulum), `.exe` (NSIS) veya `-portable.zip` (kurulum gerekmez) dosyasını [en son sürümden](https://github.com/chenghaitao/solomd/releases/latest) indirin.
-
-### Linux — x86_64 + aarch64
-
-- `.AppImage` (evrensel), `.deb` (Debian/Ubuntu), `.rpm` (Fedora/RHEL) — her iki mimari de [sürümler sayfasından](https://github.com/chenghaitao/solomd/releases/latest).
-- Arch kullanıcıları: AUR'da [`solomd-bin`](https://aur.archlinux.org/packages/solomd-bin).
-
-### iPad
-
-[App Store](https://apps.apple.com/app/solomd/id6762498874) — aynı motor, yerel iPad UI.
+---
 
 ## Gizlilik ve güvenlik
 
-Saf istemci tarafı. `.md` dosyalarınız seçtiğiniz klasörde kalır. API anahtarları OS keychain'de yaşar (macOS Keychain / Windows Credential Manager / Linux libsecret), asla `localStorage`'da veya bir yapılandırma dosyasında değil. AI istekleri makinenizden seçilen sağlayıcıya doğrudan gider — SoloMD röleyi yok. RAG embedding'leri ve AutoGit deposu yalnızca yereldir. MCP sunucusu stdio konuşur, asla bir ağ portu açmaz. Tüm kod tabanı MIT'tir ve denetlenebilir.
+Tamamen istemci taraflı mimari. `.md` dosyalarınız seçtiğiniz klasörde kalır. API anahtarları işletim sistemi anahtar zincirinde (macOS Keychain / Windows Credential Manager / Linux `libsecret`) durur; asla `localStorage` ya da düz metin dosyalarda değil. AI istekleri doğrudan makinenizden seçtiğiniz sağlayıcıya gider — sıfır SoloMD aktarımı. RAG gömmeleri ve AutoGit geçmişi yalnızca yerelde kalır. E2EE senkronizasyon cihazda `Argon2id + XChaCha20-Poly1305` ve `AES-256-GCM` kullanır; böylece bulut sağlayıcıları ve Git uzakları yalnızca şifreli metin görür. Betik parçacıkları katı CSP uyumlu `blob:` ES modülleri (sıfır `'unsafe-eval'`) olarak çalışır; HTML önizlemeleri ise `allow-same-origin` olmadan korumalı iframe içinde çalışır.
 
-**Ajan güvenlik bariyerleri (v4.0).** Her tarif çalıştırması kendi AutoGit dalında başlar — diff üzerinde Kabul Et'e tıklayana kadar `main`'iniz dokunulmadan kalır. Çalıştırma başına write-cap (varsayılan 5, sert maksimum 50) kontrolden çıkmış döngüleri önler. Tarif çalıştırıcı, çalışma ağacı kirliyse başlamayı reddeder (hiçbir ajan commit'i WIP'inizi süpürmeyecektir). Path traversal koruyucuları, kullanıcı tarafından sağlanan bir yolu kabul eden her Tauri / MCP / REST uç noktasında `..` segmentlerini ve mutlak yolları önceden reddeder.
-
-E2EE senkronizasyonu Argon2id (RFC9106 varsayılan parametreleri) → deterministik nonce'lar ve AAD olarak yol ile XChaCha20-Poly1305 kullanır. Düz metin cihazlarınızda kalır; uzaktaki yalnızca şifreli metni görür. `sync.json` ayrıştırma başarısızlığı fail-closed'tır — düz metne düşmek yerine push'u reddeder (bir v3.0.x denetim düzeltmesi).
+---
 
 ## Kaynaktan derleme
 
-Önkoşullar: Rust (stable), Node 18+, pnpm.
+Ön koşullar: Rust (stable), Node 20+, pnpm.
 
 ```bash
 git clone https://github.com/chenghaitao/solomd.git
 cd solomd/app
 pnpm install
-pnpm tauri dev      # hot reload ile dev
-pnpm tauri build    # release artefaktları → src-tauri/target/release/bundle/
+pnpm tauri dev      # sıcak yeniden yüklemeli geliştirme
+pnpm tauri build    # sürüm çıktıları → src-tauri/target/release/bundle/
+npm run gate        # 4 katmanlı kalite kapısı (static, corpus, tests, tsc/build, cargo test)
 ```
 
-Linux ek olarak keychain backend'i için `libdbus-1-dev`'e ihtiyaç duyar.
+Linux ayrıca anahtar zinciri arka ucu için `libdbus-1-dev` ister. MCP sunucusu `mcp-server/` içinde yer alır.
 
-MCP sunucusu `mcp-server/` altında ayrı bir crate'tir; uçtan uca testler için dev-MCP harness'ı `dev-mcp/` altında yaşar. Uçtan uca test giriş noktası: `scripts/v4-self-test.sh` (tam kapsama için `--with-release --with-ollama --with-ui` ile çalıştırın).
+---
 
-## Katkıda bulunma
+## Lisans ve krediler
 
-Issue ve PR'lar memnuniyetle karşılanır — [bir tane açın](https://github.com/chenghaitao/solomd/issues). Yön hissi için [`docs/roadmap.md`](docs/roadmap.md)'e ve upstream'den farklar için [`CHANGELOG.md`](CHANGELOG.md) dosyasına bakın.
+[MIT](LICENSE) © 2026 xiangdong li. SoloMD Tauri 2, Vue 3, CodeMirror 6, markdown-it, KaTeX, Mermaid, tldraw, Excalidraw, libgit2, Pandoc, Hunspell, `keyring-rs` ve `rmcp` üzerine kuruludur.
 
-## Lisans ve katkıda bulunanlar
-
-[MIT](LICENSE) © 2026 xiangdong li. SoloMD; Tauri 2, Vue 3, CodeMirror 6, markdown-it, KaTeX, Mermaid, libgit2, Pandoc, Hunspell, `keyring-rs` ve `rmcp` üzerinde durur. Upstream, [GitHub Sponsors](https://github.com/sponsors/zhitongblog) üzerinden destekleniyor.
+Bu fork bağımsız olarak sürdürülür; tüm özgün emek upstream projesi [zhitongblog/solomd](https://github.com/zhitongblog/solomd) projesine aittir.
