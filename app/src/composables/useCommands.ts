@@ -884,6 +884,12 @@ export function useCommands(): Command[] {
       hint: 'Scan attachment folders (_assets, *.assets, assets, attachments, images, custom) & loose images for unreferenced files — 清理未引用的图片与附件',
       run: () => window.dispatchEvent(new CustomEvent('solomd:open-unused-assets')),
     },
+    {
+      id: 'publish.open',
+      title: 'Publish to Social / Blog…',
+      hint: 'Publish current note via installed plugins (CNBlogs, WeChat MP, Xiaohongshu, Toutiao, WordPress / Unzoo) — 一键发布到博客与社交平台',
+      run: () => window.dispatchEvent(new CustomEvent('solomd:open-publish-modal')),
+    },
 
     {
       id: 'daily.openToday',
@@ -1030,6 +1036,8 @@ export function useCommands(): Command[] {
             triggerReason: '客户端手工执行同步上传',
           });
           clearSyncAuthIssue('webdav');
+          window.dispatchEvent(new CustomEvent('solomd:tree-order-synced', { detail: { workspace: ws.currentFolder } }));
+          window.dispatchEvent(new CustomEvent('solomd:snapshot-saved'));
           toasts.success(
             settings.language === 'zh'
               ? `WebDAV 上传完成（共上传 ${res.uploaded} 个文件）`
@@ -1144,6 +1152,7 @@ export function useCommands(): Command[] {
             triggerReason: '客户端手工执行同步上传',
           });
           clearSyncAuthIssue('cloud_api');
+          window.dispatchEvent(new CustomEvent('solomd:tree-order-synced', { detail: { workspace: ws.currentFolder } }));
           window.dispatchEvent(new CustomEvent('solomd:snapshot-saved'));
           toasts.success(res.message);
         } catch (e) {
@@ -1245,6 +1254,7 @@ export function useCommands(): Command[] {
             triggerReason: '客户端手工执行同步上传',
           });
           clearSyncAuthIssue('local_vault');
+          window.dispatchEvent(new CustomEvent('solomd:tree-order-synced', { detail: { workspace: ws.currentFolder } }));
           window.dispatchEvent(new CustomEvent('solomd:snapshot-saved'));
           toasts.success(res.message);
         } catch (e) {

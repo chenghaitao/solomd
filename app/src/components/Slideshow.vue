@@ -4,8 +4,12 @@ import { renderMarkdown } from '../lib/markdown';
 import { loadRenderDeps } from '../lib/render-deps';
 import {
   bindMermaidInteractions,
+  getMermaidRenderStyle,
+  isMermaidRenderStyle,
   renderMermaidCached,
+  setMermaidRenderStyle,
 } from '../lib/mermaid-lazy';
+import { SETTINGS_STORAGE_KEY } from '../stores/settings';
 import { themeFamily } from '../lib/themes';
 import type { Theme } from '../types';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -18,6 +22,7 @@ const TITLE_KEY = 'solomd:slideshow:title';
 const THEME_KEY = 'solomd:slideshow:theme';
 const SCALE_KEY = 'solomd:slideshow:scale';
 const SETTINGS_KEY = 'solomd:settings';
+const SETTINGS_V1_KEY = SETTINGS_STORAGE_KEY;
 
 const SCALE_MIN = 60;
 const SCALE_MAX = 180;
@@ -47,12 +52,29 @@ const showHelp = ref(false);
 const title = ref('');
 const { t } = useI18n();
 
+/** Syncs persisted Mermaid style from localStorage; returns true if the active style changed. */
+function syncMermaidStyleFromStorage(): boolean {
+  try {
+    const raw = localStorage.getItem(SETTINGS_V1_KEY) || localStorage.getItem(SETTINGS_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as { mermaidStyle?: unknown };
+    if (isMermaidRenderStyle(parsed.mermaidStyle) && parsed.mermaidStyle !== getMermaidRenderStyle()) {
+      setMermaidRenderStyle(parsed.mermaidStyle);
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
 function readInitialTheme(): 'light' | 'dark' {
   let appTheme: 'light' | 'dark' = 'dark';
   try {
-    const rawSettings = localStorage.getItem(SETTINGS_KEY);
+    const rawSettings = localStorage.getItem(SETTINGS_V1_KEY) || localStorage.getItem(SETTINGS_KEY);
     if (rawSettings) {
-      const parsed = JSON.parse(rawSettings) as { theme?: Theme };
+      const parsed = JSON.parse(rawSettings) as { theme?: Theme; mermaidStyle?: unknown };
+      if (isMermaidRenderStyle(parsed.mermaidStyle)) {
+        setMermaidRenderStyle(parsed.mermaidStyle);
+      }
       if (parsed.theme) appTheme = themeFamily(parsed.theme);
     }
     const savedSlideTheme = localStorage.getItem(THEME_KEY);
@@ -270,7 +292,9 @@ function buildSection(meta: SlideMeta): HTMLElement {
  * (and re-render them cleanly when switching between light/dark slide themes).
  */
 async function renderSlideMermaid(root: HTMLElement): Promise<void> {
+  syncMermaidStyleFromStorage();
   const theme = slideTheme.value === 'dark' ? 'dark' : 'default';
+  const style = getMermaidRenderStyle();
   const codeBlocks = Array.from(
     root.querySelectorAll<HTMLElement>('pre > code.language-mermaid'),
   );
@@ -283,7 +307,8 @@ async function renderSlideMermaid(root: HTMLElement): Promise<void> {
     wrap.className = 'slide-mermaid-block';
     wrap.dataset.mermaidSource = source;
     wrap.dataset.mermaidTheme = theme;
-    const result = await renderMermaidCached(theme, source, { front: true });
+    wrap.dataset.mermaidStyle = style;
+    const result = await renderMermaidCached(theme, source, { front: true, style });
     if (result.svg) {
       wrap.innerHTML = result.svg;
       bindMermaidInteractions(wrap, result.bindFunctions);
@@ -297,14 +322,21 @@ async function renderSlideMermaid(root: HTMLElement): Promise<void> {
     root.querySelectorAll<HTMLElement>('.slide-mermaid-block[data-mermaid-source]'),
   );
   for (const wrap of existingBlocks) {
-    if (wrap.dataset.mermaidTheme === theme && wrap.querySelector('svg')) continue;
+    if (
+      wrap.dataset.mermaidTheme === theme &&
+      wrap.dataset.mermaidStyle === style &&
+      wrap.querySelector('svg')
+    ) {
+      continue;
+    }
     const source = wrap.dataset.mermaidSource || '';
     if (!source) continue;
-    const result = await renderMermaidCached(theme, source, { front: true });
+    const result = await renderMermaidCached(theme, source, { front: true, style });
     if (result.svg) {
       wrap.classList.remove('slide-mermaid-block--error');
       wrap.innerHTML = result.svg;
       wrap.dataset.mermaidTheme = theme;
+      wrap.dataset.mermaidStyle = style;
       bindMermaidInteractions(wrap, result.bindFunctions);
     } else {
       wrap.classList.add('slide-mermaid-block--error');
@@ -409,6 +441,14 @@ function onKey(e: KeyboardEvent) {
   }
 }
 
+/** Re-renders open Slideshow Mermaid blocks when settings change in the main window. */
+function onStorage(ev: StorageEvent): void {
+  if (ev.key && ev.key !== SETTINGS_V1_KEY && ev.key !== SETTINGS_KEY) return;
+  if (syncMermaidStyleFromStorage() && slidesRef.value) {
+    void renderSlideMermaid(slidesRef.value).catch(() => {});
+  }
+}
+
 onMounted(async () => {
   let source = '';
   try {
@@ -462,6 +502,7 @@ onMounted(async () => {
   }
 
   window.addEventListener('keydown', onKey);
+  window.addEventListener('storage', onStorage);
 
   // Try to enter fullscreen on launch via Tauri.
   try {
@@ -473,6 +514,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey);
+  window.removeEventListener('storage', onStorage);
   try {
     deck?.destroy();
   } catch {}

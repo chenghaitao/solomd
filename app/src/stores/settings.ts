@@ -2,6 +2,11 @@ import { isTreeSortMode, type TreeSortMode } from '../lib/tree-sort';
 import { cleanFontFamilyFromFilename } from '../lib/custom-font';
 import { defineStore } from 'pinia';
 import type { Theme, ViewMode } from '../types';
+import {
+  isMermaidRenderStyle,
+  setMermaidRenderStyle,
+  type MermaidRenderStyle,
+} from '../lib/mermaid-lazy';
 import type { WindowsEditorEngine } from '../lib/platform';
 import { isMobile } from '../lib/platform';
 import {
@@ -15,7 +20,8 @@ import {
   type AiRewriteShortcut,
 } from '../lib/ai-rewrite-shortcuts';
 
-const LS_KEY = 'solomd.settings.v1';
+export const SETTINGS_STORAGE_KEY = 'solomd.settings.v1';
+const LS_KEY = SETTINGS_STORAGE_KEY;
 const DEVICE_ID_KEY = 'solomd.deviceId.v1';
 
 /**
@@ -231,6 +237,8 @@ export interface SavedAiModelProfile {
 
 interface Settings {
   theme: Theme;
+  /** Mermaid 图表渲染风格：'soft'（柔和现代卡片风）、'sharp'（极简线性风）、'native'（原生 Mermaid.js） */
+  mermaidStyle: MermaidRenderStyle;
   /** #604 — Keep the desktop window pinned above other windows. */
   alwaysOnTop: boolean;
   /** D6 — follow the OS light/dark appearance. While on, `theme` holds the
@@ -243,9 +251,11 @@ interface Settings {
   startupViewMode: ViewMode | null;
   fontSize: number;
   fontFamily: string;
-  // #612 — Configurable body line-height (1.2–2.6) and paragraph spacing (0–2.0em).
+  // #612 — Configurable body line-height (1.2–2.6), paragraph spacing (0–2.0em),
+  // and letter spacing (-0.02–0.15em, default 0.02em for breathable CJK prose).
   lineHeight: number;
   paragraphSpacing: number;
+  letterSpacing: number;
   wordWrap: boolean;
   showLineNumbers: boolean;
   /** #892 — document minimap beside the editor (desktop default on). */
@@ -758,10 +768,9 @@ interface Settings {
   // document is barely navigable without it — but it adds a gutter column, so
   // it can be switched off.
   foldingEnabled: boolean;
-  // #937: show fold chevrons in front of Preview / Reading headings. On by
-  // default (folding is discoverable there); off gives a cleaner literary
-  // layout while the fold commands and editor gutter keep working.
-  previewFoldButtons: boolean;
+  // #937 — Show heading fold toggles (`⌄` / `›`) in Preview / Reading mode.
+  // Can be switched off independently of editor folding for clean typography.
+  showPreviewHeadingFold: boolean;
   // #178: soft-wrap long lines inside fenced code blocks in the preview
   // instead of a horizontal scrollbar. Default off (scroll preserves exact
   // code layout); print/PDF always wraps regardless — paper can't scroll.
@@ -1056,6 +1065,7 @@ function defaults(): Settings {
     window.matchMedia('(prefers-color-scheme: dark)').matches;
   return {
     theme: prefersDark ? 'dark' : 'light',
+    mermaidStyle: 'native',
     // New installs follow the OS; load() keeps it off for a stored blob that
     // predates the option, so an existing explicit choice is never undone.
     followSystemTheme: true,
@@ -1068,6 +1078,7 @@ function defaults(): Settings {
     fontFamily: DEFAULT_EDITOR_FONT,
     lineHeight: 1.8,
     paragraphSpacing: 0.9,
+    letterSpacing: 0.02,
     wordWrap: true,
     showLineNumbers: false,
     showEditorMinimap: !isMobile() && (typeof window === 'undefined' || window.innerWidth > 900),
@@ -1316,7 +1327,7 @@ function defaults(): Settings {
     docxReferenceDoc: '',
     printTheme: 'light',
     foldingEnabled: true,
-    previewFoldButtons: true,
+    showPreviewHeadingFold: true,
     codeBlockLineNumbers: false,
     codeBlockRunEnabled: false,
     codeBlockRunTimeoutSec: 10,
@@ -1674,6 +1685,8 @@ function load(): Settings {
       if ((parsed.theme as string) === 'system') merged.followSystemTheme = true;
       if (!isTheme(merged.theme)) merged.theme = systemTheme();
       if (merged.followSystemTheme) merged.theme = systemTheme();
+      merged.mermaidStyle = isMermaidRenderStyle(parsed.mermaidStyle) ? parsed.mermaidStyle : 'native';
+      setMermaidRenderStyle(merged.mermaidStyle);
       merged.lineHeight =
         typeof parsed.lineHeight === 'number' && Number.isFinite(parsed.lineHeight)
           ? Math.max(1.2, Math.min(2.6, Math.round(parsed.lineHeight * 100) / 100))
@@ -1682,6 +1695,10 @@ function load(): Settings {
         typeof parsed.paragraphSpacing === 'number' && Number.isFinite(parsed.paragraphSpacing)
           ? Math.max(0, Math.min(2.0, Math.round(parsed.paragraphSpacing * 100) / 100))
           : 0.9;
+      merged.letterSpacing =
+        typeof parsed.letterSpacing === 'number' && Number.isFinite(parsed.letterSpacing)
+          ? Math.max(-0.02, Math.min(0.15, Math.round(parsed.letterSpacing * 100) / 100))
+          : 0.02;
       return merged;
     }
   } catch {}
@@ -1892,6 +1909,19 @@ export const useSettingsStore = defineStore('settings', {
     resetParagraphSpacing() {
       this.setParagraphSpacing(defaults().paragraphSpacing);
     },
+    setLetterSpacing(n: number) {
+      const clamped = Number.isFinite(n)
+        ? Math.max(-0.02, Math.min(0.15, Math.round(n * 100) / 100))
+        : 0.02;
+      this.letterSpacing = clamped;
+      if (typeof document !== 'undefined') {
+        document.documentElement.style.setProperty('--editor-letter-spacing', `${clamped}em`);
+      }
+      this.persist();
+    },
+    resetLetterSpacing() {
+      this.setLetterSpacing(defaults().letterSpacing);
+    },
     toggleWordWrap() {
       this.wordWrap = !this.wordWrap;
       this.persist();
@@ -1931,6 +1961,12 @@ export const useSettingsStore = defineStore('settings', {
     },
     setRenderStyle(style: 'default' | 'github') {
       this.renderStyle = style === 'github' ? 'github' : 'default';
+      this.persist();
+    },
+    setMermaidStyle(style: MermaidRenderStyle) {
+      const next: MermaidRenderStyle = isMermaidRenderStyle(style) ? style : 'native';
+      this.mermaidStyle = next;
+      setMermaidRenderStyle(next);
       this.persist();
     },
     toggleSolidCursor() {
@@ -2965,8 +3001,8 @@ export const useSettingsStore = defineStore('settings', {
       this.foldingEnabled = !this.foldingEnabled;
       this.persist();
     },
-    togglePreviewFoldButtons() {
-      this.previewFoldButtons = !this.previewFoldButtons;
+    togglePreviewHeadingFold() {
+      this.showPreviewHeadingFold = !this.showPreviewHeadingFold;
       this.persist();
     },
 

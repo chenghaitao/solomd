@@ -92,8 +92,8 @@ test('#935: global tasks mindmap supports org layout and theme colors', () => {
 });
 
 test('#937: preview heading fold arrow labels exist in en/zh', () => {
-  assert.ok(en.settings.previewFoldButtons.length > 0);
-  assert.ok(en.settings.previewFoldButtonsHint.length > 0);
-  assert.ok(zh.settings.previewFoldButtons.length > 0);
-  assert.ok(zh.settings.previewFoldButtonsHint.length > 0);
+  assert.ok(en.settings.previewHeadingFold.length > 0);
+  assert.ok(en.settings.previewHeadingFoldHint.length > 0);
+  assert.ok(zh.settings.previewHeadingFold.length > 0);
+  assert.ok(zh.settings.previewHeadingFoldHint.length > 0);
 });

@@ -165,35 +165,41 @@ function gotoLine(line: number, highlightQuery?: string, highlightOpts?: Highlig
 }
 
 let mindmapJumpSeq = 0;
+let mindmapJumpTimer: ReturnType<typeof setTimeout> | null = null;
+
+function cancelMindmapJump() {
+  mindmapJumpSeq += 1;
+  if (mindmapJumpTimer !== null) {
+    clearTimeout(mindmapJumpTimer);
+    mindmapJumpTimer = null;
+  }
+}
+
 function onMindmapJumpToLine(line: number) {
+  cancelMindmapJump();
+  const seq = ++mindmapJumpSeq;
+  const targetTabId = props.tab?.id;
   const targetMode =
     settings.lastNonMindmapViewMode === 'mindmap' ||
     settings.lastNonMindmapViewMode === 'reading' ||
     settings.lastNonMindmapViewMode === 'preview'
       ? 'liveEdit'
       : settings.lastNonMindmapViewMode;
-  const seq = ++mindmapJumpSeq;
-  const tabId = props.tab?.id;
   settings.setViewMode(targetMode);
-  const pinToTop = () => {
-    if (seq !== mindmapJumpSeq || props.tab?.id !== tabId || settings.viewMode !== targetMode) return;
-    const ed = editorRef.value as unknown as {
-      scrollToLineAtOffset?: (line: number, offsetTop?: number) => void;
-    } | null;
-    ed?.scrollToLineAtOffset?.(line, 8);
+  const runJump = (attempt = 0) => {
+    mindmapJumpTimer = null;
+    if (seq !== mindmapJumpSeq || props.tab?.id !== targetTabId) return;
+    if (!editorRef.value && attempt < 6) {
+      mindmapJumpTimer = setTimeout(() => runJump(attempt + 1), 30);
+      return;
+    }
+    // Editor.gotoLine already runs an rAF + 180ms settle pass to align the
+    // target line to viewport top after CodeMirror measures live blocks.
+    gotoLine(line);
   };
   void nextTick(() => {
-    // #936 — The view-mode watcher restores the PREVIOUS scroll anchor ~100ms
-    // after leaving mindmap mode; jump after that settle window, then pin the
-    // target line to the top of the viewport (like an outline click).
-    setTimeout(() => {
-      if (seq !== mindmapJumpSeq || props.tab?.id !== tabId) return;
-      gotoLine(line);
-      void nextTick(pinToTop);
-      // CodeMirror refines heights of off-screen blocks on the next measure
-      // frames; re-pin once so the target line stays at the top.
-      setTimeout(pinToTop, 180);
-    }, 160);
+    if (seq !== mindmapJumpSeq || props.tab?.id !== targetTabId) return;
+    mindmapJumpTimer = setTimeout(() => runJump(0), 40);
   });
 }
 
@@ -889,6 +895,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  cancelMindmapJump();
   if (mountRestoreTimer) {
     clearTimeout(mountRestoreTimer);
     mountRestoreTimer = null;
@@ -925,6 +932,14 @@ defineExpose({ gotoLine, editorRef });
 function onPreviewTopline(line: number) {
   if (settings.viewMode !== 'preview') return;
   window.dispatchEvent(new CustomEvent('solomd:preview-topline', {
+    detail: { line, paneId: props.paneId },
+  }));
+}
+
+// #951 — Bidirectional Outline <-> NoteMindmap selection sync.
+function onMindmapSelectLine(line: number) {
+  if (!showMindmap.value || !isFocused.value) return;
+  window.dispatchEvent(new CustomEvent('solomd:mindmap-select-line', {
     detail: { line, paneId: props.paneId },
   }));
 }
@@ -1242,6 +1257,7 @@ function onPreviewSearchEvent(e: Event) {
         ref="mindmapRef"
         :tab="tab"
         @jump-to-line="onMindmapJumpToLine"
+        @select-line="onMindmapSelectLine"
       />
     </div>
     <div

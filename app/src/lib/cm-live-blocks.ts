@@ -18,7 +18,7 @@
  * handles inline marker hiding.
  */
 
-import { RangeSetBuilder, StateField, StateEffect, Prec, EditorSelection, Transaction, EditorState } from '@codemirror/state';
+import { Annotation, RangeSetBuilder, StateField, StateEffect, Prec, EditorSelection, Transaction, EditorState } from '@codemirror/state';
 import yaml from 'js-yaml';
 import { keymap } from '@codemirror/view';
 import type { DecorationSet, ViewUpdate } from '@codemirror/view';
@@ -267,6 +267,11 @@ class FrontmatterWidget extends WidgetType {
   }
 
   destroy(dom: HTMLElement): void {
+    const cleanup = noteEmbedCleanupFns.get(dom);
+    if (cleanup) {
+      cleanup();
+      noteEmbedCleanupFns.delete(dom);
+    }
     unobserveWidgetHeight(dom);
   }
 
@@ -533,14 +538,20 @@ import {
 import { plantumlSvgUrl } from './plantuml';
 import { renderMarkmapSvg } from './markmap-render';
 import { extractExcalidrawFenceId, renderExcalidrawSvg } from './excalidraw';
-import { bindMermaidInteractions, peekMermaidSvg, renderMermaidCached } from './mermaid-lazy';
+import {
+  bindMermaidInteractions,
+  getMermaidRenderStyle,
+  peekMermaidSvg,
+  renderMermaidCached,
+  type MermaidRenderStyle,
+} from './mermaid-lazy';
 import { getKatex, onRenderDepsChange, renderDepsVersion } from './render-deps';
 import {
   parseTldrawFence,
   TLDRAW_DEFAULT_HEIGHT,
   type BoardThemeTokens,
 } from './tldraw-board';
-import { applyFormat, applyHighlightColor, type FormatKind } from './md-format';
+import { applyFormat, applyHighlightColor, applyTextColor, type FormatKind } from './md-format';
 import {
   isEmptyClipboardEvent,
   getPlainTextFromClipboardData,
@@ -974,6 +985,11 @@ class ImageWidget extends WidgetType {
   }
 
   destroy(dom: HTMLElement): void {
+    const cleanup = noteEmbedCleanupFns.get(dom);
+    if (cleanup) {
+      cleanup();
+      noteEmbedCleanupFns.delete(dom);
+    }
     unobserveWidgetHeight(dom);
   }
 
@@ -1243,6 +1259,7 @@ const INLINE_TABLE_FORMATS: ReadonlySet<FormatKind> = new Set([
   'strike',
   'code',
   'highlight',
+  'textColor',
   'underline',
   'link',
 ]);
@@ -1272,7 +1289,9 @@ export function applyFormatToActiveTableCell(
   const edit =
     kind === 'highlight' && color !== undefined
       ? applyHighlightColor(offsets.text, offsets.from, offsets.to, color)
-      : applyFormat(offsets.text, offsets.from, offsets.to, kind);
+      : kind === 'textColor' && color !== undefined
+        ? applyTextColor(offsets.text, offsets.from, offsets.to, color)
+        : applyFormat(offsets.text, offsets.from, offsets.to, kind);
   const nextText = offsets.text.slice(0, edit.from) + edit.insert + offsets.text.slice(edit.to);
   setCellTextAndSelection(cell, nextText, edit.selFrom, edit.selTo);
   cell.focus();
@@ -2492,6 +2511,11 @@ class TableWidget extends WidgetType {
     }
 
   destroy(dom: HTMLElement): void {
+    const cleanup = noteEmbedCleanupFns.get(dom);
+    if (cleanup) {
+      cleanup();
+      noteEmbedCleanupFns.delete(dom);
+    }
     unobserveWidgetHeight(dom);
   }
 
@@ -2658,6 +2682,11 @@ class HtmlBlockWidget extends WidgetType {
   }
 
   destroy(dom: HTMLElement): void {
+    const cleanup = noteEmbedCleanupFns.get(dom);
+    if (cleanup) {
+      cleanup();
+      noteEmbedCleanupFns.delete(dom);
+    }
     unobserveWidgetHeight(dom);
   }
 
@@ -2783,6 +2812,11 @@ class TocBlockWidget extends WidgetType {
   }
 
   destroy(dom: HTMLElement): void {
+    const cleanup = noteEmbedCleanupFns.get(dom);
+    if (cleanup) {
+      cleanup();
+      noteEmbedCleanupFns.delete(dom);
+    }
     unobserveWidgetHeight(dom);
   }
 
@@ -2824,6 +2858,37 @@ function formatEmbedNotice(status: ResolvedNoteEmbed['status'], display: string)
   return `未找到嵌入笔记：${display}`;
 }
 
+const embedEditSourceAnnotation = Annotation.define<boolean>();
+let activeNoteEmbedPointerCount = 0;
+const noteEmbedCleanupFns = new WeakMap<HTMLElement, () => void>();
+
+function isDomSelectionInsideNoteEmbed(): boolean {
+  if (typeof document === 'undefined' || typeof document.getSelection !== 'function') {
+    return false;
+  }
+  const sel = document.getSelection();
+  if (!sel) return false;
+  const checkNode = (n: Node | null): boolean => {
+    const el = n instanceof Element ? n : n?.parentElement;
+    return Boolean(el?.closest('.cm-live-block--note-embed'));
+  };
+  return checkNode(sel.anchorNode) || checkNode(sel.focusNode);
+}
+
+function noteEmbedLineHasWidget(state: EditorState, field: StateField<DecorationSet>, pos: number): boolean {
+  const deco = state.field(field, false);
+  if (!deco) return false;
+  const line = state.doc.lineAt(Math.max(0, Math.min(pos, state.doc.length)));
+  let found = false;
+  deco.between(line.from, line.to, (_f, _t, d) => {
+    if ((d.spec as { widget?: unknown }).widget instanceof NoteEmbedWidget) {
+      found = true;
+      return false;
+    }
+  });
+  return found;
+}
+
 class NoteEmbedWidget extends WidgetType {
   private readonly deps = renderDepsVersion();
   private readonly raw: string;
@@ -2863,6 +2928,39 @@ class NoteEmbedWidget extends WidgetType {
     const card = document.createElement('div');
     card.className = 'cm-live-block cm-live-block--note-embed md-note-embed-card';
     card.contentEditable = 'false';
+    card.style.userSelect = 'text';
+    card.style.webkitUserSelect = 'text';
+
+    // #960 — Let users drag-select and copy arbitrary text inside the rendered
+    // embed card without CodeMirror stealing mousedown or collapsing to `![[...]]`.
+    let activeRelease: (() => void) | null = null;
+    const onCardPointerDown = (e: PointerEvent) => {
+      e.stopPropagation();
+      if (e.button !== 0) return;
+      if (activeRelease) activeRelease();
+      activeNoteEmbedPointerCount += 1;
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        activeNoteEmbedPointerCount = Math.max(0, activeNoteEmbedPointerCount - 1);
+        window.removeEventListener('pointerup', release);
+        window.removeEventListener('pointercancel', release);
+        window.removeEventListener('blur', release);
+        if (activeRelease === release) activeRelease = null;
+      };
+      activeRelease = release;
+      window.addEventListener('pointerup', release);
+      window.addEventListener('pointercancel', release);
+      window.addEventListener('blur', release);
+    };
+    card.addEventListener('pointerdown', onCardPointerDown);
+    card.addEventListener('mousedown', (e) => {
+      e.stopPropagation();
+    });
+    noteEmbedCleanupFns.set(card, () => {
+      if (activeRelease) activeRelease();
+    });
 
     const header = document.createElement('div');
     header.className = 'md-note-embed-card__header';
@@ -2889,10 +2987,84 @@ class NoteEmbedWidget extends WidgetType {
       }
     });
     header.appendChild(titleLink);
+
+    // #939 — Header actions: copy embedded block content directly in place,
+    // or explicitly jump into the raw `![[...]]` source line when desired.
+    const isZh = typeof document !== 'undefined' && document.documentElement.lang?.toLowerCase().startsWith('zh');
+    const copyLabel = isZh ? '复制' : 'Copy';
+    const copiedLabel = isZh ? '已复制 ✓' : 'Copied ✓';
+    const sourceLabel = isZh ? '源码' : 'Source';
+    let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const actions = document.createElement('span');
+    actions.className = 'md-note-embed-card__actions';
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'md-note-embed-card__action';
+    copyBtn.textContent = copyLabel;
+    copyBtn.title = isZh ? '复制嵌入块内容' : 'Copy embedded content';
+    copyBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    copyBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const text = (body.innerText || body.textContent || '').trim();
+      if (!text) return;
+      void navigator.clipboard?.writeText(text).then(
+        () => {
+          copyBtn.textContent = copiedLabel;
+          if (copyResetTimer !== null) clearTimeout(copyResetTimer);
+          copyResetTimer = setTimeout(() => {
+            copyResetTimer = null;
+            if (copyBtn.isConnected) copyBtn.textContent = copyLabel;
+          }, 1400);
+        },
+        () => {
+          /* ignore clipboard errors */
+        },
+      );
+    });
+    actions.appendChild(copyBtn);
+
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'md-note-embed-card__action';
+    editBtn.textContent = sourceLabel;
+    editBtn.title = isZh ? '编辑嵌入源码' : 'Edit embed source';
+    editBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    editBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      try {
+        const pos = view.posAtDOM(card);
+        if (typeof pos === 'number' && pos >= 0 && pos <= view.state.doc.length) {
+          view.dispatch({
+            selection: { anchor: pos },
+            effects: EditorView.scrollIntoView(pos, { y: 'center' }),
+            annotations: embedEditSourceAnnotation.of(true),
+          });
+          view.focus();
+        }
+      } catch {
+        /* ignore if detached */
+      }
+    });
+    actions.appendChild(editBtn);
+
+    header.appendChild(actions);
     card.appendChild(header);
 
     const body = document.createElement('div');
     body.className = 'md-note-embed-card__body';
+    body.style.userSelect = 'text';
+    body.style.webkitUserSelect = 'text';
+    body.style.cursor = 'text';
     card.appendChild(body);
 
     let resolvedSourcePath: string | null = this.filePath ?? null;
@@ -2989,13 +3161,38 @@ class NoteEmbedWidget extends WidgetType {
   }
 
   destroy(dom: HTMLElement): void {
+    const cleanup = noteEmbedCleanupFns.get(dom);
+    if (cleanup) {
+      cleanup();
+      noteEmbedCleanupFns.delete(dom);
+    }
     unobserveWidgetHeight(dom);
   }
 
   ignoreEvent(event: Event): boolean {
-    if (event.type === 'contextmenu') return true;
+    // #939 / #960 — Keep clicks, drag-selections, and clipboard copy inside the
+    // rendered embed card self-contained so CodeMirror never steals focus,
+    // collapses the card back into raw `![[...]]`, or jumps the viewport.
+    if (
+      event.type === 'mousedown' ||
+      event.type === 'mouseup' ||
+      event.type === 'mousemove' ||
+      event.type === 'click' ||
+      event.type === 'dblclick' ||
+      event.type === 'pointerdown' ||
+      event.type === 'pointermove' ||
+      event.type === 'pointerup' ||
+      event.type === 'pointercancel' ||
+      event.type === 'selectstart' ||
+      event.type === 'selectionchange' ||
+      event.type === 'dragstart' ||
+      event.type === 'contextmenu' ||
+      event.type === 'copy'
+    ) {
+      return true;
+    }
     if (event instanceof MouseEvent && event.button === 2) return true;
-    return event.target instanceof Element && event.target.closest('a') !== null;
+    return event.target instanceof Element && event.target.closest('a, button') !== null;
   }
 }
 
@@ -3058,6 +3255,11 @@ class MathWidget extends WidgetType {
   }
 
   destroy(dom: HTMLElement): void {
+    const cleanup = noteEmbedCleanupFns.get(dom);
+    if (cleanup) {
+      cleanup();
+      noteEmbedCleanupFns.delete(dom);
+    }
     unobserveWidgetHeight(dom);
   }
 
@@ -3452,6 +3654,7 @@ class MermaidWidget extends WidgetType {
   private readonly settled: boolean;
   private readonly source: string;
   private readonly theme: MermaidTheme;
+  private readonly style: MermaidRenderStyle;
   private readonly filePath?: string;
   private readonly chartOpts?: BlockOptions;
 
@@ -3459,14 +3662,15 @@ class MermaidWidget extends WidgetType {
     super();
     this.source = source;
     this.theme = theme;
+    this.style = getMermaidRenderStyle();
     this.filePath = filePath;
     this.chartOpts = chartOpts;
-    const cached = peekMermaidSvg(theme, source);
+    const cached = peekMermaidSvg(theme, source, this.style);
     this.settled = !!(cached && (cached.svg || cached.error));
   }
 
   private get heightKey(): string {
-    return `mermaid:${this.theme}:${fastWidgetHash(this.source)}`;
+    return `mermaid:${this.style}:${this.theme}:${fastWidgetHash(this.source)}`;
   }
 
   get estimatedHeight(): number {
@@ -3475,12 +3679,11 @@ class MermaidWidget extends WidgetType {
   }
 
   eq(other: MermaidWidget): boolean {
-    // A theme change must remount the widget with the other theme's SVG. So
-    // must the render finishing: if the placeholder and the finished widget
-    // compared equal, CodeMirror would keep the "Rendering…" DOM.
+    // 主题或 Mermaid 风格切换时必须重建 widget，防止 CodeMirror 误复用旧风格 DOM
     return (
       other.source === this.source &&
       other.theme === this.theme &&
+      other.style === this.style &&
       other.filePath === this.filePath &&
       other.settled === this.settled
     );
@@ -3491,7 +3694,7 @@ class MermaidWidget extends WidgetType {
     wrap.className = 'cm-live-block cm-live-block--mermaid';
     const clickZoom = chartClickToZoomEnabled(this.chartOpts);
     if (clickZoom) wrap.classList.add('cm-live-block--chart-zoomable');
-    const cached = peekMermaidSvg(this.theme, this.source);
+    const cached = peekMermaidSvg(this.theme, this.source, this.style);
     if (cached?.svg) {
       wrap.innerHTML = cached.svg;
       bindMermaidInteractions(wrap, cached.bindFunctions);
@@ -3529,7 +3732,7 @@ class MermaidWidget extends WidgetType {
       // the viewport gate: off-screen diagrams are never queued. `front`
       // keeps a freshly scrolled-into-view diagram ahead of any background
       // work from the preview pane.
-      void renderMermaidCached(this.theme, this.source, { front: true }).then(() => {
+      void renderMermaidCached(this.theme, this.source, { front: true, style: this.style }).then(() => {
         // Ask the field to recompute now that the SVG cache is filled. We
         // can't hold an EditorView here (block decorations live in a state
         // field, built without a view), so signal via a window event that
@@ -3544,6 +3747,11 @@ class MermaidWidget extends WidgetType {
   }
 
   destroy(dom: HTMLElement): void {
+    const cleanup = noteEmbedCleanupFns.get(dom);
+    if (cleanup) {
+      cleanup();
+      noteEmbedCleanupFns.delete(dom);
+    }
     unobserveWidgetHeight(dom);
   }
 
@@ -3616,6 +3824,11 @@ class PlantumlWidget extends WidgetType {
   }
 
   destroy(dom: HTMLElement): void {
+    const cleanup = noteEmbedCleanupFns.get(dom);
+    if (cleanup) {
+      cleanup();
+      noteEmbedCleanupFns.delete(dom);
+    }
     unobserveWidgetHeight(dom);
   }
 
@@ -3701,6 +3914,11 @@ class MarkmapWidget extends WidgetType {
   }
 
   destroy(dom: HTMLElement): void {
+    const cleanup = noteEmbedCleanupFns.get(dom);
+    if (cleanup) {
+      cleanup();
+      noteEmbedCleanupFns.delete(dom);
+    }
     unobserveWidgetHeight(dom);
   }
 
@@ -3816,6 +4034,11 @@ class ExcalidrawWidget extends WidgetType {
   }
 
   destroy(dom: HTMLElement): void {
+    const cleanup = noteEmbedCleanupFns.get(dom);
+    if (cleanup) {
+      cleanup();
+      noteEmbedCleanupFns.delete(dom);
+    }
     unobserveWidgetHeight(dom);
   }
 
@@ -5375,6 +5598,48 @@ export function liveBlocksExtension(opts: BlockOptions = {}) {
     },
   );
 
+  // #960 — Block CodeMirror's DOMObserver from syncing native text selections
+  // inside `.cm-live-block--note-embed` onto the underlying `![[...]]` line
+  // (which would set `cursorInside = true` and collapse the rendered card back
+  // into raw `![[...]]` mid-drag). Explicit keyboard navigation and the card's
+  // "Source" button (`embedEditSourceAnnotation`) still reveal source as usual.
+  const noteEmbedSelectionShield = EditorState.transactionFilter.of((tr) => {
+    if (tr.docChanged || !tr.selection) return tr;
+    if (tr.annotation(embedEditSourceAnnotation) || tr.isUserEvent('select.keyboard')) {
+      return tr;
+    }
+    if (activeNoteEmbedPointerCount === 0 && !isDomSelectionInsideNoteEmbed()) {
+      return tr;
+    }
+    const nextSel = tr.newSelection.main;
+    if (
+      noteEmbedLineHasWidget(tr.startState, field, nextSel.from) ||
+      noteEmbedLineHasWidget(tr.startState, field, nextSel.to)
+    ) {
+      return [];
+    }
+    return tr;
+  });
+
+  // #960 — If the user has an active DOM selection inside a NoteEmbedWidget
+  // and presses Ctrl/Cmd+C while focus is still on `.cm-content`, let native
+  // copy handle the selected card text instead of CodeMirror copying `![[...]]`.
+  const noteEmbedCopyGuard = Prec.highest(
+    EditorView.domEventHandlers({
+      copy(event: ClipboardEvent) {
+        if (!isDomSelectionInsideNoteEmbed()) return false;
+        const selectedText = document.getSelection()?.toString() ?? '';
+        if (!selectedText) return false;
+        if (event.clipboardData) {
+          event.clipboardData.setData('text/plain', selectedText);
+          event.preventDefault();
+          return true;
+        }
+        return false;
+      },
+    }),
+  );
+
   return [
     mermaidFoldState,
     tableFoldState,
@@ -5383,6 +5648,8 @@ export function liveBlocksExtension(opts: BlockOptions = {}) {
     tableSearchHighlighter,
     blockArrowKeymap,
     vimBlockHop,
+    noteEmbedSelectionShield,
+    noteEmbedCopyGuard,
   ];
 }
 
@@ -5609,6 +5876,31 @@ export const liveBlocksTheme = EditorView.theme({
   '.cm-live-block--table thead th': {
     background: 'var(--bg-elev)',
     fontWeight: '600',
+  },
+  // #957 — Style inline `code` inside rendered live tables, note embeds, and
+  // HTML blocks to match Preview / Live Edit inline code pills (`--md-code` / `--md-code-bg`).
+  '.cm-live-block--table :not(pre) > code, .cm-live-block--note-embed :not(pre) > code, .cm-live-block--html :not(pre) > code': {
+    fontFamily: 'var(--font-mono)',
+    fontSize: '0.88em',
+    color: 'var(--md-code, var(--text))',
+    background: 'var(--md-code-bg, var(--bg-elev))',
+    padding: '0.12em 0.38em',
+    borderRadius: '4px',
+    wordBreak: 'break-word',
+  },
+  '.cm-live-block--table pre, .cm-live-block--note-embed pre': {
+    fontFamily: 'var(--font-mono)',
+    fontSize: '0.88em',
+    background: 'var(--md-code-bg, var(--bg-elev))',
+    padding: '0.5em 0.75em',
+    borderRadius: '6px',
+    overflowX: 'auto',
+  },
+  '.cm-live-block--table pre code, .cm-live-block--note-embed pre code': {
+    fontFamily: 'inherit',
+    background: 'transparent',
+    padding: '0',
+    color: 'inherit',
   },
   '.cm-live-block--table .cm-live-table__cell--editing': {
     outline: '2px solid var(--accent)',

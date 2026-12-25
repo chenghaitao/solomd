@@ -11,7 +11,7 @@
 
 import {
   buildMarkmapEdgePath,
-  layoutMarkmapNodeTree,
+  contrastTextForHex,
   markmapThemeById,
   type MarkmapLayout,
   type MarkmapLayoutMode,
@@ -82,6 +82,7 @@ const FENCE_OPEN_RE = /^([ \t]*)(`{3,}|~{3,})/;
 function stripInlineMarkdown(raw: string): string {
   return raw
     .trim()
+    .replace(/<\/?(?:span|font|mark|u|sub|sup|b|strong|i|em|s|del|kbd)\b[^>]*>/gi, '')
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
     .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2')
@@ -437,7 +438,6 @@ function countDescendants(node: NoteMindmapNode): number {
   return total;
 }
 
-
 function estimateNodeCardWidth(node: NoteMindmapNode, depth: number, collapsed: boolean): number {
   const fontSize = depth === 0 ? 14 : depth === 1 ? 13 : 12.5;
   let units = 0;
@@ -460,41 +460,45 @@ function estimateNodeCardWidth(node: NoteMindmapNode, depth: number, collapsed: 
   return Math.min(440, Math.max(64, Math.ceil(units * fontSize) + extraPx));
 }
 
+export interface NoteMindmapLayoutOptions {
+  layout?: MarkmapLayoutMode;
+  theme?: MarkmapThemeId;
+}
+
 /**
  * Compute layout for a `NoteMindmapNode` tree, honoring `collapsedIds` so
  * collapsed branches hide their subtrees and display a hidden-count badge.
- * Accounts for heading badges, task checkboxes, and body-content dots so
- * node labels render without unexpected ellipsis truncation.
+ * Supports `right`, `balanced`, and `org` layouts plus all 5 Markmap themes (#935).
  */
 export function layoutNoteMindmap(
   root: NoteMindmapNode,
   collapsedIds: ReadonlySet<string> = new Set(),
-  options: { layout?: MarkmapLayoutMode; theme?: MarkmapThemeId } = {},
+  opts: NoteMindmapLayoutOptions = {},
 ): {
   layout: MarkmapLayout;
   items: NoteMindmapLayoutItem[];
   edges: Array<{ d: string; color: string }>;
 } {
-  const mode = options.layout ?? 'right';
-  const palette = markmapThemeById(options.theme);
-  const initialSide: 1 | -1 | 0 = mode === 'org' ? 0 : 1;
+  const mode: MarkmapLayoutMode = opts.layout ?? 'right';
+  const palette = markmapThemeById(opts.theme);
+  const colWidths = new Map<number, number>();
 
   function buildLayout(
     node: NoteMindmapNode,
     depth: number,
     branchIdx: number,
+    side: 1 | -1 | 0,
   ): MarkmapLayoutNode {
     const collapsed = collapsedIds.has(node.id);
     const width = estimateNodeCardWidth(node, depth, collapsed);
     const height = depth === 0 ? 34 : 28;
+    colWidths.set(depth, Math.max(colWidths.get(depth) ?? 0, width));
     const color =
-      depth === 0
-        ? palette.rootColor
-        : palette.branches[branchIdx % palette.branches.length];
+      depth === 0 ? palette.rootColor : palette.branches[branchIdx % palette.branches.length];
     const children = collapsed
       ? []
       : node.children.map((child, idx) =>
-          buildLayout(child, depth + 1, depth === 0 ? idx : branchIdx),
+          buildLayout(child, depth + 1, depth === 0 ? idx : branchIdx, side),
         );
     return {
       label: node.label,
@@ -504,20 +508,177 @@ export function layoutNoteMindmap(
       width,
       height,
       color,
-      side: initialSide,
+      side,
       children,
     };
   }
 
-  const built = buildLayout(root, 0, 0);
-  // #935 — Shared positioning engine supports right / balanced / org layouts.
-  const positioned = layoutMarkmapNodeTree(built, mode);
-  const layoutRoot = positioned.root;
+  const layoutRoot = buildLayout(root, 0, 0, mode === 'org' ? 0 : 1);
+
+  if (mode === 'org') {
+    const H_GAP = 24;
+    const V_GAP = 48;
+    const subWidth = new Map<MarkmapLayoutNode, number>();
+    const measureW = (n: MarkmapLayoutNode): number => {
+      if (n.children.length === 0) {
+        subWidth.set(n, n.width);
+        return n.width;
+      }
+      const kidsW =
+        n.children.reduce((acc, c) => acc + measureW(c), 0) +
+        H_GAP * (n.children.length - 1);
+      const w = Math.max(n.width, kidsW);
+      subWidth.set(n, w);
+      return w;
+    };
+    measureW(layoutRoot);
+    const assignOrg = (n: MarkmapLayoutNode, leftX: number, topY: number) => {
+      const sw = subWidth.get(n) ?? n.width;
+      n.x = Math.round(leftX + (sw - n.width) / 2);
+      n.y = topY;
+      if (n.children.length === 0) return;
+      const kidsTotal =
+        n.children.reduce((acc, c) => acc + (subWidth.get(c) ?? c.width), 0) +
+        H_GAP * (n.children.length - 1);
+      let curX = leftX + (sw - kidsTotal) / 2;
+      const nextY = topY + n.height + V_GAP;
+      for (const c of n.children) {
+        const cw = subWidth.get(c) ?? c.width;
+        assignOrg(c, curX, nextY);
+        curX += cw + H_GAP;
+      }
+    };
+    assignOrg(layoutRoot, 24, 24);
+  } else if (mode === 'balanced') {
+    const H_GAP = 58;
+    const V_GAP = 14;
+    const subHeight = new Map<MarkmapLayoutNode, number>();
+    const leafCount = (n: MarkmapLayoutNode): number =>
+      n.children.length === 0 ? 1 : n.children.reduce((s, c) => s + leafCount(c), 0);
+    const setSideDeep = (n: MarkmapLayoutNode, side: 1 | -1) => {
+      n.side = side;
+      for (const c of n.children) setSideDeep(c, side);
+    };
+    const measureH = (n: MarkmapLayoutNode): number => {
+      if (n.children.length === 0) {
+        subHeight.set(n, n.height);
+        return n.height;
+      }
+      const kidsH =
+        n.children.reduce((acc, c) => acc + measureH(c), 0) +
+        V_GAP * (n.children.length - 1);
+      const h = Math.max(n.height, kidsH);
+      subHeight.set(n, h);
+      return h;
+    };
+    const rightKids: MarkmapLayoutNode[] = [];
+    const leftKids: MarkmapLayoutNode[] = [];
+    let rw = 0;
+    let lw = 0;
+    for (const c of layoutRoot.children) {
+      const w = leafCount(c);
+      if (rw <= lw) {
+        setSideDeep(c, 1);
+        rightKids.push(c);
+        rw += w;
+      } else {
+        setSideDeep(c, -1);
+        leftKids.push(c);
+        lw += w;
+      }
+      measureH(c);
+    }
+    const assignSide = (n: MarkmapLayoutNode, edgeX: number, centerY: number) => {
+      const side = n.side === -1 ? -1 : 1;
+      n.x = side === 1 ? edgeX : edgeX - n.width;
+      n.y = Math.round(centerY - n.height / 2);
+      if (n.children.length === 0) return;
+      const totalH =
+        n.children.reduce((acc, c) => acc + (subHeight.get(c) ?? c.height), 0) +
+        V_GAP * (n.children.length - 1);
+      let curY = centerY - totalH / 2;
+      const nextEdge = side === 1 ? n.x + n.width + H_GAP : n.x - H_GAP;
+      for (const c of n.children) {
+        const ch = subHeight.get(c) ?? c.height;
+        assignSide(c, nextEdge, curY + ch / 2);
+        curY += ch + V_GAP;
+      }
+    };
+    layoutRoot.x = 0;
+    layoutRoot.y = -Math.round(layoutRoot.height / 2);
+    const placeGroup = (kids: MarkmapLayoutNode[], side: 1 | -1) => {
+      if (kids.length === 0) return;
+      const totalH =
+        kids.reduce((acc, c) => acc + (subHeight.get(c) ?? c.height), 0) +
+        V_GAP * (kids.length - 1);
+      let curY = -totalH / 2;
+      const edgeX = side === 1 ? layoutRoot.x + layoutRoot.width + H_GAP : layoutRoot.x - H_GAP;
+      for (const c of kids) {
+        const ch = subHeight.get(c) ?? c.height;
+        assignSide(c, edgeX, curY + ch / 2);
+        curY += ch + V_GAP;
+      }
+    };
+    placeGroup(rightKids, 1);
+    placeGroup(leftKids, -1);
+  } else {
+    // Classic unidirectional right layout
+    const colX = new Map<number, number>();
+    let curX = 24;
+    const maxDepth = Math.max(0, ...Array.from(colWidths.keys()));
+    for (let d = 0; d <= maxDepth; d += 1) {
+      colX.set(d, curX);
+      curX += (colWidths.get(d) ?? 90) + 58;
+    }
+
+    let nextLeafY = 24;
+    const rowGap = 14;
+    const assignCoords = (n: MarkmapLayoutNode): void => {
+      n.x = colX.get(n.depth) ?? 24;
+      if (n.children.length === 0) {
+        n.y = nextLeafY;
+        nextLeafY += n.height + rowGap;
+        return;
+      }
+      for (const c of n.children) assignCoords(c);
+      const first = n.children[0];
+      const last = n.children[n.children.length - 1];
+      const midY = (first.y + first.height / 2 + (last.y + last.height / 2)) / 2;
+      n.y = Math.round(midY - n.height / 2);
+    };
+    assignCoords(layoutRoot);
+  }
+
+  // Normalize coordinates so minX >= 24 and minY >= 20
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  function measureBounds(n: MarkmapLayoutNode): void {
+    minX = Math.min(minX, n.x);
+    minY = Math.min(minY, n.y);
+    maxX = Math.max(maxX, n.x + n.width);
+    maxY = Math.max(maxY, n.y + n.height);
+    for (const c of n.children) measureBounds(c);
+  }
+  measureBounds(layoutRoot);
+  const shiftX = minX < 24 ? 24 - minX : 0;
+  const shiftY = minY < 20 ? 20 - minY : 0;
+  if (shiftX !== 0 || shiftY !== 0) {
+    const shiftAll = (n: MarkmapLayoutNode) => {
+      n.x += shiftX;
+      n.y += shiftY;
+      for (const c of n.children) shiftAll(c);
+    };
+    shiftAll(layoutRoot);
+    maxX += shiftX;
+    maxY += shiftY;
+  }
 
   const layout: MarkmapLayout = {
     root: layoutRoot,
-    width: positioned.width,
-    height: positioned.height,
+    width: Math.max(240, maxX + 36),
+    height: Math.max(80, maxY + 24),
     mode,
   };
 
@@ -640,9 +801,29 @@ export function renameNoteMindmapNode(
   return { markdown: joinDoc(nextLines, eol), targetLine: node.line };
 }
 
+function buildInheritedListLine(
+  template: NoteMindmapNode,
+  indent: number,
+  cleanLabel: string,
+  orderedMode: 'next' | 'reset',
+): string {
+  const pad = ' '.repeat(Math.max(0, indent));
+  const isTask = template.checked !== null && template.checked !== undefined;
+  const ordMatch = template.listMarker ? /^(\d+)([.)])$/.exec(template.listMarker) : null;
+  if (ordMatch) {
+    const nextNum = orderedMode === 'next' ? Number(ordMatch[1]) + 1 : 1;
+    const delim = ordMatch[2];
+    return `${pad}${nextNum}${delim}${isTask ? ' [ ]' : ''} ${cleanLabel}`;
+  }
+  const bullet = template.listMarker && /^[-*+]$/.test(template.listMarker) ? template.listMarker : '-';
+  return `${pad}${bullet}${isTask ? ' [ ]' : ''} ${cleanLabel}`;
+}
+
 /**
  * Add a child node under `parentNode` while preserving all existing paragraphs,
  * code blocks, tables, and sibling sections.
+ * #963 — Inherits task list (`- [ ]`) and ordered list (`1.`) syntax from the
+ * parent node (or existing list children).
  */
 export function addChildNoteMindmapNode(
   markdown: string,
@@ -658,6 +839,7 @@ export function addChildNoteMindmapNode(
   // Decide child line syntax.
   let childLine = '';
   let wantBlankBefore = false;
+  let attachAfterLine: number | null = null;
 
   if (parentNode.kind === 'root') {
     const headingChildren = parentNode.children.filter((c) => c.kind === 'heading');
@@ -671,9 +853,9 @@ export function addChildNoteMindmapNode(
     const onlyListChildren =
       parentNode.children.length > 0 && parentNode.children.every((c) => c.kind === 'list');
     if (onlyListChildren) {
-      const sample = parentNode.children[0];
-      const marker = sample.listMarker && /^[-*+]$/.test(sample.listMarker) ? sample.listMarker : '-';
-      childLine = `${' '.repeat(Math.max(0, sample.listIndent))}${marker} ${clean}`;
+      const lastChild = parentNode.children[parentNode.children.length - 1];
+      childLine = buildInheritedListLine(lastChild, lastChild.listIndent, clean, 'next');
+      attachAfterLine = lastChild.contentEndLine;
       wantBlankBefore = false;
     } else if (parentNode.headingLevel < 6) {
       const firstHeadingChild = parentNode.children.find((c) => c.kind === 'heading');
@@ -687,9 +869,23 @@ export function addChildNoteMindmapNode(
       wantBlankBefore = false;
     }
   } else {
-    // Child under a list item: nested list item (+2 spaces).
-    const marker = parentNode.listMarker && /^[-*+]$/.test(parentNode.listMarker) ? parentNode.listMarker : '-';
-    childLine = `${' '.repeat(Math.max(0, parentNode.listIndent) + 2)}${marker} ${clean}`;
+    // Child under a list item: nested list item (CommonMark §5.2 indent >= marker.length + 1),
+    // inheriting task/ordered traits (#963).
+    const existingListChildren = parentNode.children.filter((c) => c.kind === 'list');
+    if (existingListChildren.length > 0) {
+      const lastChild = existingListChildren[existingListChildren.length - 1];
+      childLine = buildInheritedListLine(lastChild, lastChild.listIndent, clean, 'next');
+    } else {
+      const indentStep = parentNode.listMarker
+        ? Math.max(2, parentNode.listMarker.length + 1)
+        : 2;
+      childLine = buildInheritedListLine(
+        parentNode,
+        Math.max(0, parentNode.listIndent) + indentStep,
+        clean,
+        'reset',
+      );
+    }
     wantBlankBefore = false;
   }
 
@@ -702,6 +898,8 @@ export function addChildNoteMindmapNode(
       lastNonBlank -= 1;
     }
     insertIdx = lastNonBlank < minIdx ? minIdx : lastNonBlank + 1;
+  } else if (attachAfterLine !== null) {
+    insertIdx = Math.min(nextLines.length, Math.max(0, attachAfterLine));
   } else {
     insertIdx = Math.min(nextLines.length, Math.max(0, parentNode.contentEndLine));
   }
@@ -722,6 +920,7 @@ export function addChildNoteMindmapNode(
 
 /**
  * Add a sibling node immediately after `node`'s full section/subtree.
+ * #963 — Inherits task list (`- [ ]`) and ordered list (`N+1.`) traits.
  */
 export function addSiblingNoteMindmapNode(
   markdown: string,
@@ -743,8 +942,7 @@ export function addSiblingNoteMindmapNode(
     siblingLine = `${'#'.repeat(Math.max(1, Math.min(6, node.headingLevel)))} ${clean}`;
     wantBlankBefore = true;
   } else {
-    const marker = node.listMarker && /^[-*+]$/.test(node.listMarker) ? node.listMarker : '-';
-    siblingLine = `${' '.repeat(Math.max(0, node.listIndent))}${marker} ${clean}`;
+    siblingLine = buildInheritedListLine(node, node.listIndent, clean, 'next');
     wantBlankBefore = false;
   }
 
@@ -991,6 +1189,8 @@ export function renderNoteMindmapSvg(
     layout: opts.layout,
     theme: opts.theme,
   });
+  const palette = markmapThemeById(opts.theme);
+  const isSolid = Boolean(palette.solid);
   const fg = opts.dark ? '#e5e7eb' : '#1f2937';
   const bg = opts.dark ? '#1e1e1e' : '#ffffff';
   const esc = (s: string) =>
@@ -1010,13 +1210,14 @@ export function renderNoteMindmapSvg(
   const nodeMarkup = items
     .map(({ layout: n }) => {
       const rx = n.depth === 0 ? 8 : 6;
-      const fillOpacity = n.depth === 0 ? '0.18' : '0.10';
+      const fillOpacity = isSolid ? '1' : n.depth === 0 ? '0.18' : '0.10';
+      const textFill = isSolid ? contrastTextForHex(n.color) : fg;
       const fontWeight = n.depth === 0 ? '600' : '500';
       const fontSize = n.depth === 0 ? 14 : n.depth === 1 ? 13 : 12;
       const textY = Math.round(n.y + n.height / 2 + fontSize * 0.35);
       return [
         `<rect x="${n.x}" y="${n.y}" width="${n.width}" height="${n.height}" rx="${rx}" fill="${n.color}" fill-opacity="${fillOpacity}" stroke="${n.color}" stroke-width="${n.depth === 0 ? 1.8 : 1.3}"/>`,
-        `<text x="${n.x + 12}" y="${textY}" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="${fontSize}" font-weight="${fontWeight}" fill="${fg}">${esc(n.label)}</text>`,
+        `<text x="${n.x + 12}" y="${textY}" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="${fontSize}" font-weight="${fontWeight}" fill="${textFill}">${esc(n.label)}</text>`,
       ].join('');
     })
     .join('\n  ');

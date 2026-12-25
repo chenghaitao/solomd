@@ -17,6 +17,14 @@ import { useI18n } from '../i18n';
 import { winTitleBar } from '../lib/chrome';
 import { quickCaptureError } from '../lib/quick-capture-status';
 import { previewGithubImagePath } from '../lib/image-upload';
+import {
+  CODE_FONT_PRESETS,
+  clearFontAvailabilityCache,
+  formatFontOptionLabel,
+  isFontStackInstalled,
+} from '../lib/font-availability';
+import PluginsV2Section from './PluginsV2Section.vue';
+import type { MermaidRenderStyle } from '../lib/mermaid-lazy';
 
 function openToolbarCustomize() {
   // #644 — Close Settings first so ToolbarCustomizeModal (same DsModal z-index,
@@ -223,7 +231,7 @@ function withChord(key: string, actionId: string): string {
 
 // v3.0 — left-side category nav. Settings was a 30+ item single scroll;
 // split into 6 groups so the user navigates by category, not by scroll.
-type SettingsCategory = 'basics' | 'writing' | 'sync' | 'integrations' | 'export' | 'keys' | 'advanced';
+type SettingsCategory = 'basics' | 'writing' | 'sync' | 'integrations' | 'plugins' | 'export' | 'keys' | 'advanced';
 type BasicsSubTab = 'appearance' | 'typography' | 'editor' | 'preview' | 'layout' | 'navigation';
 const activeCategory = ref<SettingsCategory>('basics');
 const activeBasicsBranch = ref<BasicsSubTab>('appearance');
@@ -514,6 +522,7 @@ const categories: { id: SettingsCategory; icon: string; labelKey: string }[] = [
   { id: 'writing', icon: 'pencil', labelKey: 'settings.catWriting' },
   { id: 'sync', icon: 'cloud', labelKey: 'settings.catSync' },
   { id: 'integrations', icon: 'plug', labelKey: 'settings.catIntegrations' },
+  { id: 'plugins', icon: 'sparkles', labelKey: 'settings.catPlugins' },
   { id: 'export', icon: 'export', labelKey: 'settings.catExport' },
   { id: 'keys', icon: 'keyboard', labelKey: 'settings.catKeys' },
   { id: 'advanced', icon: 'wrench', labelKey: 'settings.catAdvanced' },
@@ -595,7 +604,7 @@ async function setAsDefault() {
 // expiry guide, etc.) pass `initial-section` (and optionally `initial-sync-branch`)
 // to land directly on the target category and Sync sub-tab.
 const VALID_CATEGORIES = new Set<SettingsCategory>([
-  'basics', 'writing', 'sync', 'integrations', 'export', 'keys', 'advanced',
+  'basics', 'writing', 'sync', 'integrations', 'plugins', 'export', 'keys', 'advanced',
 ]);
 const VALID_SYNC_BRANCHES = new Set<SyncSubTab>([
   'git', 'vaults', 'cloud_api', 'local_vault', 'webdav', 'history',
@@ -1274,39 +1283,114 @@ function openThemeMarketplace() {
   themeMarketplaceOpen.value = true;
 }
 
+const fontCheckTick = ref(0);
 const baseFontFamilies = [
+  // Common Chinese writing faces (cross-platform stacks so KaiTi/SongTi/FangSong/HeiTi work on Windows, macOS & Linux)
+  { label: '宋体 (SimSun / Songti)', value: '"Songti SC", "SimSun", "STSong", "Noto Serif CJK SC", serif' },
+  { label: '楷体 (KaiTi / Kaiti)', value: '"Kaiti SC", "KaiTi", "STKaiti", "LXGW WenKai", serif' },
+  { label: '仿宋 (FangSong)', value: '"STFangsong", "FangSong", "FangSong_GB2312", serif' },
+  { label: '黑体 (SimHei / Heiti)', value: '"Heiti SC", "SimHei", "PingFang SC", "Microsoft YaHei", sans-serif' },
+  { label: '幼圆 / 圆体 (YouYuan / Yuanti)', value: '"Yuanti SC", "YouYuan", "PingFang SC", sans-serif' },
+  { label: '华文中宋 (STZhongsong)', value: '"STZhongsong", "Songti SC", "SimSun", serif' },
+  { label: '苹方 (PingFang SC)', value: 'PingFang SC' },
+  { label: '微软雅黑 (Microsoft YaHei)', value: 'Microsoft YaHei' },
+  { label: 'Noto Sans CJK SC (思源黑体)', value: 'Noto Sans CJK SC' },
+  { label: 'Noto Serif CJK SC (思源宋体)', value: 'Noto Serif CJK SC' },
+  { label: 'HarmonyOS Sans SC (鸿蒙黑体)', value: 'HarmonyOS Sans SC' },
+  { label: 'MiSans (小米兰亭)', value: 'MiSans' },
+  { label: 'Source Han Sans (思源黑体)', value: 'Source Han Sans SC' },
+  { label: 'Source Han Serif (思源宋体)', value: 'Source Han Serif SC' },
+  // Writing-friendly CJK faces (open source, install separately if missing)
+  { label: 'LXGW WenKai 霞鹜文楷', value: 'LXGW WenKai' },
+  { label: 'LXGW Bright 霞鹜新晨宋', value: 'LXGW Bright' },
+  { label: 'TsangerJinKai 仓耳今楷', value: 'TsangerJinKai03 W04' },
+  // Proportional — for prose / long-form writing
+  { label: 'System Sans (系统默认无衬线)', value: '-apple-system, "Segoe UI", system-ui, sans-serif', alwaysAvailable: true },
+  { label: 'Georgia (Serif)', value: 'Georgia' },
+  { label: 'Times New Roman (Serif)', value: 'Times New Roman' },
+  { label: 'Roboto', value: 'Roboto' },
   // Monospace — for code-heavy editing
   { label: 'JetBrains Mono', value: 'JetBrains Mono' },
   { label: 'SF Mono', value: 'SF Mono' },
   { label: 'Menlo', value: 'Menlo' },
   { label: 'Consolas', value: 'Consolas' },
   { label: 'Fira Code', value: 'Fira Code' },
-  // Proportional — for prose / long-form writing
-  { label: 'System Sans', value: '-apple-system, "Segoe UI", system-ui, sans-serif' },
-  { label: 'Georgia (Serif)', value: 'Georgia' },
-  { label: 'Times New Roman (Serif)', value: 'Times New Roman' },
-  // Common CJK faces that already ship on the OS
-  { label: 'PingFang SC', value: 'PingFang SC' },
-  { label: 'Microsoft YaHei', value: 'Microsoft YaHei' },
-  { label: 'Noto Sans CJK SC (思源黑体)', value: 'Noto Sans CJK SC' },
-  { label: 'Noto Serif CJK SC (思源宋体)', value: 'Noto Serif CJK SC' },
-  { label: 'HarmonyOS Sans SC (鸿蒙黑体)', value: 'HarmonyOS Sans SC' },
-  { label: 'MiSans (小米兰亭)', value: 'MiSans' },
-  { label: 'Roboto', value: 'Roboto' },
-  { label: 'Source Han Sans', value: 'Source Han Sans SC' },
-  { label: 'Source Han Serif', value: 'Source Han Serif SC' },
-  // Writing-friendly CJK faces (open source, install separately if missing)
-  { label: 'LXGW WenKai 霞鹜文楷', value: 'LXGW WenKai' },
-  { label: 'LXGW Bright 霞鹜新晨宋', value: 'LXGW Bright' },
-  { label: 'TsangerJinKai 仓耳今楷', value: 'TsangerJinKai03 W04' },
 ];
-const localDiscoveredFonts = ref<Array<{ label: string; value: string }>>([]);
+const localDiscoveredFonts = ref<Array<{ label: string; value: string; alwaysAvailable?: boolean }>>([]);
 const fontFamilies = computed(() => {
+  void fontCheckTick.value;
+  const zh = isZhLocale.value;
+  const localSet = new Set(localDiscoveredFonts.value.map((f) => f.value.toLowerCase()));
   const existing = new Set(baseFontFamilies.map((f) => f.value.toLowerCase()));
-  const extras = localDiscoveredFonts.value.filter((f) => !existing.has(f.value.toLowerCase()));
-  return [...baseFontFamilies, ...extras];
+  const extras = localDiscoveredFonts.value
+    .filter((f) => !existing.has(f.value.toLowerCase()))
+    .map((f) => ({ ...f, alwaysAvailable: true }));
+  return [...baseFontFamilies, ...extras].map((f) => {
+    const installed =
+      Boolean(f.alwaysAvailable) ||
+      localSet.has(f.value.toLowerCase()) ||
+      isFontStackInstalled(f.value, false);
+    return {
+      ...f,
+      installed,
+      displayLabel: formatFontOptionLabel(f.label, installed, zh),
+    };
+  });
 });
 const fontFamilyPresetValues = computed(() => new Set(fontFamilies.value.map((f) => f.value)));
+
+// #956 — Code font preset dropdown with installed-status badge + custom fallback.
+const codeFontFamilies = computed(() => {
+  void fontCheckTick.value;
+  const zh = isZhLocale.value;
+  return CODE_FONT_PRESETS.map((f) => {
+    const installed = isFontStackInstalled(f.value, Boolean(f.alwaysAvailable));
+    const baseLabel =
+      f.value === ''
+        ? (zh ? '系统默认等宽 (System Mono)' : 'System Default Monospace')
+        : f.label;
+    return {
+      ...f,
+      installed,
+      displayLabel: formatFontOptionLabel(baseLabel, installed, zh),
+    };
+  });
+});
+const codeFontPresetValues = computed(() => new Set(codeFontFamilies.value.map((f) => f.value)));
+const inCustomCodeFontMode = ref(!codeFontPresetValues.value.has(settings.codeFontFamily));
+const customCodeFontFamily = ref(
+  inCustomCodeFontMode.value ? settings.codeFontFamily : '',
+);
+const codeFontSelectValue = computed(() =>
+  inCustomCodeFontMode.value ? '__custom__' : settings.codeFontFamily,
+);
+function onSelectCodeFontFamily(v: string) {
+  if (v === '__custom__') {
+    inCustomCodeFontMode.value = true;
+    return;
+  }
+  inCustomCodeFontMode.value = false;
+  customCodeFontFamily.value = '';
+  settings.setCodeFontFamily(v);
+}
+function onCustomCodeFontInput(v: string) {
+  customCodeFontFamily.value = v;
+  settings.setCodeFontFamily(v.trim());
+}
+watch(
+  () => settings.codeFontFamily,
+  (val) => {
+    if (codeFontPresetValues.value.has(val)) {
+      if (val !== '' || !inCustomCodeFontMode.value) {
+        inCustomCodeFontMode.value = false;
+        customCodeFontFamily.value = '';
+      }
+    } else {
+      inCustomCodeFontMode.value = true;
+      customCodeFontFamily.value = val;
+    }
+  },
+);
 // Track custom-mode independently of settings.fontFamily so selecting
 // "自定义…" reveals the input even before user types anything.
 const inCustomMode = ref(!fontFamilyPresetValues.value.has(settings.fontFamily));
@@ -1333,7 +1417,18 @@ void refreshLocalFonts(false);
 watch(
   () => props.open,
   (open) => {
-    if (open) void refreshLocalFonts(true);
+    if (open) {
+      clearFontAvailabilityCache();
+      fontCheckTick.value += 1;
+      if (codeFontPresetValues.value.has(settings.codeFontFamily)) {
+        inCustomCodeFontMode.value = false;
+        customCodeFontFamily.value = '';
+      } else {
+        inCustomCodeFontMode.value = true;
+        customCodeFontFamily.value = settings.codeFontFamily;
+      }
+      void refreshLocalFonts(true);
+    }
   },
 );
 function onSelectFontFamily(v: string) {
@@ -1361,6 +1456,8 @@ async function onFontFilePicked(e: Event) {
     const { persistPickedFontFile } = await import('../lib/custom-font');
     const buf = await file.arrayBuffer();
     const cleanFamily = await persistPickedFontFile(file.name, buf);
+    clearFontAvailabilityCache();
+    fontCheckTick.value += 1;
     await refreshLocalFonts(true);
     inCustomMode.value = !fontFamilyPresetValues.value.has(cleanFamily);
     customFontFamily.value = inCustomMode.value ? cleanFamily : '';
@@ -1638,6 +1735,17 @@ function onSelectPdfFont(v: string) {
           >
             <option v-for="th in themeOptions(t)" :key="th.value" :value="th.value">{{ th.label }}</option>
           </select>
+          <div style="margin-top:10px;">
+            <label style="display:block;margin-bottom:4px;">{{ t('settings.mermaidStyle') }}</label>
+            <select
+              :value="settings.mermaidStyle"
+              @change="settings.setMermaidStyle(($event.target as HTMLSelectElement).value as MermaidRenderStyle)"
+            >
+              <option value="soft">{{ t('settings.mermaidStyleSoft') }}</option>
+              <option value="sharp">{{ t('settings.mermaidStyleSharp') }}</option>
+              <option value="native">{{ t('settings.mermaidStyleNative') }}</option>
+            </select>
+          </div>
           <div class="settings__custom-colors" style="display:flex;align-items:center;gap:12px;margin-top:8px;flex-wrap:wrap;font-size:12px;">
             <label style="display:inline-flex;align-items:center;gap:6px;margin:0;cursor:pointer;">
               <span>{{ settings.language === 'zh' ? '背景色' : 'Background' }}</span>
@@ -1749,7 +1857,14 @@ function onSelectPdfFont(v: string) {
               style="flex:1;min-width:180px;"
               @change="onSelectFontFamily(($event.target as HTMLSelectElement).value)"
             >
-              <option v-for="f in fontFamilies" :key="f.label" :value="f.value">{{ f.label }}</option>
+              <option
+                v-for="f in fontFamilies"
+                :key="f.label"
+                :value="f.value"
+                :style="f.installed ? undefined : 'color: var(--text-muted);'"
+              >
+                {{ f.displayLabel }}
+              </option>
               <option value="__custom__">{{ t('settings.customFont') }}</option>
             </select>
             <button type="button" class="hint-btn" @click="triggerFontFilePick">
@@ -1776,12 +1891,28 @@ function onSelectPdfFont(v: string) {
 
         <section data-cat="basics" data-basics="typography">
           <label>{{ t('settings.codeFontFamily') }}</label>
+          <select
+            :value="codeFontSelectValue"
+            class="settings__field"
+            @change="onSelectCodeFontFamily(($event.target as HTMLSelectElement).value)"
+          >
+            <option
+              v-for="f in codeFontFamilies"
+              :key="f.label"
+              :value="f.value"
+              :style="f.installed ? undefined : 'color: var(--text-muted);'"
+            >
+              {{ f.displayLabel }}
+            </option>
+            <option value="__custom__">{{ t('settings.customFont') }}</option>
+          </select>
           <input
+            v-if="codeFontSelectValue === '__custom__'"
             type="text"
             :placeholder="t('settings.codeFontFamilyPlaceholder')"
-            :value="settings.codeFontFamily"
-            @input="settings.setCodeFontFamily(($event.target as HTMLInputElement).value)"
-            class="settings__field"
+            :value="customCodeFontFamily"
+            @input="onCustomCodeFontInput(($event.target as HTMLInputElement).value)"
+            class="settings__field settings__field--sub"
           />
           <p class="setting-hint">{{ t('settings.codeFontFamilyHint') }}</p>
         </section>
@@ -1840,6 +1971,29 @@ function onSelectPdfFont(v: string) {
             step="0.05"
             :value="settings.paragraphSpacing ?? 0.9"
             @input="settings.setParagraphSpacing(+($event.target as HTMLInputElement).value)"
+          />
+        </section>
+
+        <section data-cat="basics" data-basics="typography">
+          <label>
+            {{ t('settings.letterSpacing') }}: {{ (settings.letterSpacing ?? 0.02).toFixed(2) }}em
+            <button
+              v-if="Math.abs((settings.letterSpacing ?? 0.02) - 0.02) > 0.001"
+              type="button"
+              class="link-button"
+              style="margin-left: 8px;"
+              @click="settings.resetLetterSpacing()"
+            >
+              {{ t('settings.globalZoomReset') }}
+            </button>
+          </label>
+          <input
+            type="range"
+            min="-0.02"
+            max="0.15"
+            step="0.01"
+            :value="settings.letterSpacing ?? 0.02"
+            @input="settings.setLetterSpacing(+($event.target as HTMLInputElement).value)"
           />
         </section>
 
@@ -2310,16 +2464,17 @@ function onSelectPdfFont(v: string) {
           <p class="setting-hint">{{ t('settings.foldingHint') }}</p>
         </section>
 
-        <section data-cat="basics" data-basics="editor" v-show="settings.foldingEnabled">
+        <section data-cat="basics" data-basics="editor">
           <label>
             <input
               type="checkbox"
-              :checked="settings.previewFoldButtons"
-              @change="settings.togglePreviewFoldButtons()"
+              :checked="settings.showPreviewHeadingFold"
+              :disabled="!settings.foldingEnabled"
+              @change="settings.togglePreviewHeadingFold()"
             />
-            {{ t('settings.previewFoldButtons') }}
+            {{ t('settings.previewHeadingFold') }}
           </label>
-          <p class="setting-hint">{{ t('settings.previewFoldButtonsHint') }}</p>
+          <p class="setting-hint">{{ t('settings.previewHeadingFoldHint') }}</p>
         </section>
 
         <section data-cat="basics" data-basics="editor">
@@ -2855,7 +3010,9 @@ function onSelectPdfFont(v: string) {
           </p>
         </section>
 
-        <section data-cat="integrations">
+        <PluginsV2Section v-if="!IS_APP_STORE_BUILD" />
+
+        <section data-cat="plugins">
           <h3 class="settings__group-title">
             {{ isZhLocale ? '轻量扩展与自定义脚本 (.solomd/plugins)' : 'User Extensions & Custom Scripts (.solomd/plugins)' }}
           </h3>
@@ -4566,6 +4723,7 @@ function onSelectPdfFont(v: string) {
 .settings__body[data-active-cat="writing"] > [data-cat="writing"],
 .settings__body[data-active-cat="sync"] > [data-cat="sync"],
 .settings__body[data-active-cat="integrations"] > [data-cat="integrations"],
+.settings__body[data-active-cat="plugins"] > [data-cat="plugins"],
 .settings__body[data-active-cat="export"] > [data-cat="export"],
 .settings__body[data-active-cat="keys"] > [data-cat="keys"],
 .settings__body[data-active-cat="advanced"] > [data-cat="advanced"] {
@@ -4575,6 +4733,7 @@ function onSelectPdfFont(v: string) {
 .settings__body[data-active-cat="writing"] > section[data-cat="writing"],
 .settings__body[data-active-cat="sync"] > section[data-cat="sync"],
 .settings__body[data-active-cat="integrations"] > section[data-cat="integrations"],
+.settings__body[data-active-cat="plugins"] > section[data-cat="plugins"],
 .settings__body[data-active-cat="export"] > section[data-cat="export"],
 .settings__body[data-active-cat="keys"] > section[data-cat="keys"],
 .settings__body[data-active-cat="advanced"] > section[data-cat="advanced"],

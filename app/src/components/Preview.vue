@@ -467,6 +467,8 @@ async function processMermaid() {
         if (pre.dataset.sourceLine) {
           err.dataset.sourceLine = pre.dataset.sourceLine;
         }
+        // 保存原始源码，切换 Mermaid 渲染风格/引擎后可自动重试恢复
+        err.dataset.mermaidSource = code;
         err.textContent = `Mermaid error: ${result.error ?? 'unknown error'}`;
         pre.replaceWith(err);
       }
@@ -709,9 +711,13 @@ async function processWhiteboards() {
 // on screen were drawn for the old theme and processMermaid skips them, so put
 // their source back as a fence first and let it render them again (#354).
 // A note with no diagrams still never loads the renderer.
-watch(() => settings.theme, () => {
+watch(() => [settings.theme, settings.mermaidStyle], () => {
   if (host.value) {
-    for (const wrap of Array.from(host.value.querySelectorAll<HTMLElement>('.mermaid-block[data-mermaid-source]'))) {
+    for (const wrap of Array.from(
+      host.value.querySelectorAll<HTMLElement>(
+        '.mermaid-block[data-mermaid-source], .mermaid-error[data-mermaid-source]',
+      ),
+    )) {
       const pre = document.createElement('pre');
       const code = document.createElement('code');
       code.className = 'language-mermaid';
@@ -982,22 +988,13 @@ function attachHeadingFolds() {
   const article = host.value;
   if (!article) return;
   const children = Array.from(article.children) as HTMLElement[];
-  if (!settings.foldingEnabled) {
+  if (!settings.foldingEnabled || !settings.showPreviewHeadingFold) {
     for (const el of children) {
       el.classList.remove('preview-heading--foldable', 'preview-heading--folded', 'preview-fold-hidden');
       el.querySelector(':scope > .preview-fold-btn')?.remove();
       el.querySelector(':scope > .preview-fold-badge')?.remove();
     }
     return;
-  }
-  // #937 — The fold chevrons are optional in Preview / Reading: hide them for a
-  // cleaner typographic layout while folding commands (and the folded badge)
-  // keep working.
-  const showFoldButtons = settings.previewFoldButtons;
-  if (!showFoldButtons) {
-    for (const el of children) {
-      el.querySelector(':scope > .preview-fold-btn')?.remove();
-    }
   }
   for (let i = 0; i < children.length; i += 1) {
     const el = children[i];
@@ -1029,7 +1026,7 @@ function attachHeadingFolds() {
       syncPreviewHeadingVisibility(article);
     };
     let btn = el.querySelector<HTMLButtonElement>(':scope > .preview-fold-btn');
-    if (showFoldButtons && !btn) {
+    if (!btn) {
       btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'preview-fold-btn';
@@ -1062,6 +1059,10 @@ function applyFold(
   }
   if (action === 'unfoldCodeBlocks') {
     setAllCodeBlocksFolded(article, false);
+    return;
+  }
+  if (!settings.showPreviewHeadingFold) {
+    if (action === 'none') setAllCodeBlocksFolded(article, false);
     return;
   }
   const headings = Array.from(article.querySelectorAll<HTMLElement>('.preview-heading--foldable'));
@@ -1112,7 +1113,7 @@ function applyFold(
 watch(
   () => [
     settings.foldingEnabled,
-    settings.previewFoldButtons,
+    settings.showPreviewHeadingFold,
     settings.codeBlockRunEnabled,
     settings.codeBlockRunTimeoutSec,
     settings.codeBlockRunMaxLines,
@@ -1913,6 +1914,7 @@ defineExpose({ scrollToLine, openSearch, stepSearch, applyFold });
      via the `--content-font-size` CSS custom property set in App.vue. */
   font-size: var(--content-font-size, 16px);
   line-height: var(--editor-line-height, 1.8);
+  letter-spacing: var(--editor-letter-spacing, 0.02em);
   /* #293 — prose must never push past the column. Text pasted out of Word, a
      web page or a chat transcript often joins its words with NO-BREAK SPACE
      (U+00A0) instead of U+0020; the reporter's file had 119 of them against 23
@@ -2432,6 +2434,7 @@ defineExpose({ scrollToLine, openSearch, stepSearch, applyFold });
      setting so reading view honours the same preference as the editor. */
   font-size: var(--content-font-size, 15px);
   line-height: var(--editor-line-height, 1.8);
+  letter-spacing: var(--editor-letter-spacing, 0.02em);
   color: var(--text);
   /* #384 — a soft shadow down both sides reads the column as a "page" resting
      on the canvas (the PDF-reader look) without darkening the surrounding
@@ -2445,6 +2448,11 @@ defineExpose({ scrollToLine, openSearch, stepSearch, applyFold });
     1px 0 0 0 color-mix(in srgb, var(--text) 10%, transparent),
     -14px 0 22px -14px color-mix(in srgb, var(--text) 22%, transparent),
     14px 0 22px -14px color-mix(in srgb, var(--text) 22%, transparent);
+}
+:where(.preview-content) code,
+:where(.preview-content) pre,
+:where(.preview-content) .katex {
+  letter-spacing: 0;
 }
 /* #117 — let the Fit-Width toggle widen reading mode too (full-bleed reading
    column instead of the fixed 720px). Needs higher specificity than the plain

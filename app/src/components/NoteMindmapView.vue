@@ -33,12 +33,29 @@ import {
   toggleNoteMindmapTask,
   type NoteMindmapNode,
 } from '../lib/note-mindmap';
-import { svgToPngBlob } from '../lib/mermaid-export';
 import {
-  MARKMAP_THEMES,
+  contrastTextForHex,
+  isValidMarkmapThemeId,
+  markmapThemeById,
   type MarkmapLayoutMode,
   type MarkmapThemeId,
 } from '../lib/markmap-render';
+import {
+  collectCollapsedIdsForLevel,
+  isMindmapZh,
+  readMindmapShowGrid,
+  writeMindmapShowGrid,
+  type MindmapFoldLevel,
+} from '../lib/mindmap-toolbar';
+import {
+  hasLeadingEmoji,
+  prependLeadingEmoji,
+  stripLeadingEmoji,
+} from '../lib/mindmap-emoji';
+import MindmapToolbar from './MindmapToolbar.vue';
+import MindmapFoldPreview, { type MindmapFoldPreviewItem } from './MindmapFoldPreview.vue';
+import MindmapEmojiPanel from './MindmapEmojiPanel.vue';
+import { svgToPngBlob } from '../lib/mermaid-export';
 import { copyDiagramSvgToClipboard } from '../lib/diagram-actions';
 
 const props = defineProps<{
@@ -47,13 +64,14 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'jump-to-line', line: number): void;
+  (e: 'select-line', line: number): void;
 }>();
 
 const tabs = useTabsStore();
 const settings = useSettingsStore();
 const toasts = useToastsStore();
 
-const isZh = computed(() => settings.language === 'zh');
+const isZh = computed(() => isMindmapZh(settings.language));
 const labels = computed(() =>
   isZh.value
     ? {
@@ -108,62 +126,137 @@ const selectedPaths = ref<number[][]>([[]]);
 const editingPath = ref<number[] | null>(null);
 const editText = ref('');
 const collapsedIds = ref<Set<string>>(new Set());
-
-// #935 — Mindmap layout & theme options, aligned with the ```markmap editor.
-const NOTE_LAYOUT_KEY = 'solomd.noteMindmap.layout';
-const NOTE_THEME_KEY = 'solomd.noteMindmap.theme';
-function readLayoutMode(): MarkmapLayoutMode {
-  try {
-    const raw = localStorage.getItem(NOTE_LAYOUT_KEY);
-    if (raw === 'right' || raw === 'balanced' || raw === 'org') return raw;
-  } catch {
-    /* ignore */
-  }
-  return 'right';
-}
-function readThemeId(): MarkmapThemeId {
-  try {
-    const raw = localStorage.getItem(NOTE_THEME_KEY);
-    if (MARKMAP_THEMES.some((t) => t.id === raw)) return raw as MarkmapThemeId;
-  } catch {
-    /* ignore */
-  }
-  return 'default';
-}
-const layoutMode = ref<MarkmapLayoutMode>(readLayoutMode());
-const themeId = ref<MarkmapThemeId>(readThemeId());
-function setLayoutMode(next: MarkmapLayoutMode): void {
-  if (layoutMode.value === next) return;
-  layoutMode.value = next;
-  try {
-    localStorage.setItem(NOTE_LAYOUT_KEY, next);
-  } catch {
-    /* ignore */
-  }
-  void nextTick(() => centerAndFit(true));
-}
-function setThemeId(next: MarkmapThemeId): void {
-  if (themeId.value === next) return;
-  themeId.value = next;
-  try {
-    localStorage.setItem(NOTE_THEME_KEY, next);
-  } catch {
-    /* ignore */
-  }
-}
+const activeFoldLevel = ref<MindmapFoldLevel>(null);
 
 const zoom = ref(1);
 const panX = ref(40);
 const panY = ref(40);
 const panning = ref(false);
-// #926 — Toggleable dot-grid background shared across all mindmap views.
-const MINDMAP_GRID_KEY = 'solomd.mindmap.showGrid';
-const showGrid = ref((() => {
-  try { return localStorage.getItem(MINDMAP_GRID_KEY) !== '0'; } catch { return true; }
+// #926 / #935 / #945 — Persisted dot-grid, layout mode (right/balanced/org), and theme (5 palettes).
+const NOTE_MINDMAP_LAYOUT_KEY = 'solomd.noteMindmap.layout';
+const NOTE_MINDMAP_THEME_KEY = 'solomd.noteMindmap.theme';
+const showGrid = ref(readMindmapShowGrid());
+function setShowGrid(next: boolean): void {
+  showGrid.value = next;
+  writeMindmapShowGrid(next);
+}
+const layoutMode = ref<MarkmapLayoutMode>((() => {
+  try {
+    const raw = localStorage.getItem(NOTE_MINDMAP_LAYOUT_KEY);
+    if (raw === 'right' || raw === 'balanced' || raw === 'org') return raw;
+  } catch { /* ignore */ }
+  return 'right';
 })());
-function toggleGrid(): void {
-  showGrid.value = !showGrid.value;
-  try { localStorage.setItem(MINDMAP_GRID_KEY, showGrid.value ? '1' : '0'); } catch { /* ignore */ }
+const themeId = ref<MarkmapThemeId>((() => {
+  try {
+    const raw = localStorage.getItem(NOTE_MINDMAP_THEME_KEY);
+    if (isValidMarkmapThemeId(raw)) return raw;
+  } catch { /* ignore */ }
+  return 'default';
+})());
+const activeTheme = computed(() => markmapThemeById(themeId.value));
+const showEmojiPanel = ref(false);
+const foldPreview = ref<{
+  open: boolean;
+  anchorX: number;
+  anchorY: number;
+  node: NoteMindmapNode | null;
+  totalHidden: number;
+  items: MindmapFoldPreviewItem[];
+}>({ open: false, anchorX: 0, anchorY: 0, node: null, totalHidden: 0, items: [] });
+let foldPreviewHideTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearFoldPreviewTimer(): void {
+  if (foldPreviewHideTimer !== null) {
+    clearTimeout(foldPreviewHideTimer);
+    foldPreviewHideTimer = null;
+  }
+}
+
+function hideFoldPreviewImmediate(): void {
+  clearFoldPreviewTimer();
+  foldPreview.value = { open: false, anchorX: 0, anchorY: 0, node: null, totalHidden: 0, items: [] };
+}
+
+function scheduleHideFoldPreview(): void {
+  clearFoldPreviewTimer();
+  foldPreviewHideTimer = setTimeout(() => {
+    foldPreviewHideTimer = null;
+    foldPreview.value = { ...foldPreview.value, open: false };
+  }, 180);
+}
+
+function countNoteSubtree(n: NoteMindmapNode): number {
+  let total = 0;
+  for (const c of n.children) total += 1 + countNoteSubtree(c);
+  return total;
+}
+
+function onFoldBadgeEnter(item: (typeof items.value)[number], ev: MouseEvent): void {
+  if (item.hiddenCount <= 0 || item.node.children.length === 0) return;
+  clearFoldPreviewTimer();
+  const rect = (ev.currentTarget as HTMLElement | null)?.getBoundingClientRect();
+  foldPreview.value = {
+    open: true,
+    anchorX: rect ? rect.right : ev.clientX,
+    anchorY: rect ? rect.top + rect.height / 2 : ev.clientY,
+    node: item.node,
+    totalHidden: item.hiddenCount,
+    items: item.node.children.map((c) => ({
+      id: c.id,
+      label: c.label,
+      childCount: countNoteSubtree(c),
+      done: c.checked,
+      color: item.layout.color,
+    })),
+  };
+}
+
+function expandPreviewedNode(): void {
+  const n = foldPreview.value.node;
+  hideFoldPreviewImmediate();
+  if (n && collapsedIds.value.has(n.id)) {
+    toggleCollapse(n);
+  }
+}
+
+function onSelectPreviewItem(previewItem: MindmapFoldPreviewItem): void {
+  const parent = foldPreview.value.node;
+  hideFoldPreviewImmediate();
+  if (!parent) return;
+  if (collapsedIds.value.has(parent.id)) {
+    const next = new Set(collapsedIds.value);
+    next.delete(parent.id);
+    collapsedIds.value = next;
+    if (next.size === 0) activeFoldLevel.value = null;
+  }
+  const child = parent.children.find((c) => c.id === previewItem.id);
+  if (child && child.line > 0) {
+    void nextTick(() => {
+      const p = findNoteMindmapPathByLine(parsed.value.root, child.line);
+      if (p) {
+        setSingleSelection(p);
+        scrollSelectedIntoView();
+      }
+    });
+  }
+}
+function onLayoutChange(next: MarkmapLayoutMode): void {
+  hideFoldPreviewImmediate();
+  layoutMode.value = next;
+  try { localStorage.setItem(NOTE_MINDMAP_LAYOUT_KEY, next); } catch { /* ignore */ }
+  void nextTick(() => {
+    // #962 — Preserve a readable zoom (default 100%) instead of shrinking wide org charts to ~35%.
+    if (zoom.value < 0.85) zoom.value = 1;
+    centerAndFit(false);
+    scrollSelectedIntoView();
+    rootEl.value?.focus({ preventScroll: true });
+  });
+}
+function onThemeChange(next: MarkmapThemeId): void {
+  themeId.value = next;
+  try { localStorage.setItem(NOTE_MINDMAP_THEME_KEY, next); } catch { /* ignore */ }
+  rootEl.value?.focus({ preventScroll: true });
 }
 const marquee = ref<{ x: number; y: number; w: number; h: number } | null>(null);
 
@@ -192,6 +285,36 @@ const selectedKeySet = computed(() => new Set(selectedPaths.value.map(pathKey)))
 const selectedNode = computed<NoteMindmapNode | null>(() =>
   getNoteMindmapNodeAtPath(parsed.value.root, selectedPath.value),
 );
+
+const canRemoveSelectedIcon = computed(() => {
+  const node = selectedNode.value;
+  if (!node || node.kind === 'root' || node.line <= 0) return false;
+  const currentText = node.rawText || node.label;
+  return hasLeadingEmoji(currentText) && stripLeadingEmoji(currentText).trim().length > 0;
+});
+
+function applyEmojiToSelected(emoji: string): void {
+  if (editingPath.value !== null) commitEdit(true);
+  const node = selectedNode.value;
+  if (!node || node.kind === 'root' || node.line <= 0) return;
+  const currentText = node.rawText || node.label;
+  const nextText = prependLeadingEmoji(currentText, emoji);
+  const res = renameNoteMindmapNode(props.tab.content || '', node, nextText, parsed.value);
+  if (res) applyMarkdownMutation(res.markdown, res.targetLine);
+  rootEl.value?.focus({ preventScroll: true });
+}
+
+function removeLeadingEmojiFromSelected(): void {
+  if (editingPath.value !== null) commitEdit(true);
+  const node = selectedNode.value;
+  if (!node || node.kind === 'root' || node.line <= 0) return;
+  const currentText = node.rawText || node.label;
+  const stripped = stripLeadingEmoji(currentText).trim();
+  if (!stripped || stripped === currentText.trim()) return;
+  const res = renameNoteMindmapNode(props.tab.content || '', node, stripped, parsed.value);
+  if (res) applyMarkdownMutation(res.markdown, res.targetLine);
+  rootEl.value?.focus({ preventScroll: true });
+}
 
 const hasDeletableSelection = computed(() =>
   selectedPaths.value.some((p) => {
@@ -225,6 +348,17 @@ const stageStyle = computed(() => ({
 function nodeCardStyle(item: (typeof items.value)[number]): Record<string, string> {
   const n = item.layout;
   const editing = isEditing(item.path);
+  if (activeTheme.value.solid) {
+    return {
+      left: `${n.x}px`,
+      top: `${n.y}px`,
+      width: `${editing ? Math.max(n.width, 200) : n.width}px`,
+      height: `${n.height}px`,
+      borderColor: n.color,
+      background: n.color,
+      color: contrastTextForHex(n.color),
+    };
+  }
   return {
     left: `${n.x}px`,
     top: `${n.y}px`,
@@ -249,7 +383,18 @@ function centerAndFit(fitToCanvas = true): void {
     const fitScale = Math.min(1, (cw - pad) / lw, (ch - pad) / lh);
     zoom.value = Math.max(0.35, Math.min(1.4, Math.round(fitScale * 20) / 20));
   }
-  panX.value = Math.round((cw - lw * zoom.value) / 2);
+  if (!fitToCanvas && layoutMode.value === 'org') {
+    const root = layout.value.root;
+    panX.value = Math.round(cw / 2 - (root.x + root.width / 2) * zoom.value);
+    panY.value = Math.round(Math.min(72, ch * 0.14) - root.y * zoom.value);
+    return;
+  }
+  const centeredX = Math.round((cw - lw * zoom.value) / 2);
+  if (!fitToCanvas && layoutMode.value === 'right' && lw * zoom.value > cw) {
+    panX.value = Math.round(36 - layout.value.root.x * zoom.value);
+  } else {
+    panX.value = centeredX;
+  }
   panY.value = Math.round((ch - lh * zoom.value) / 2);
 }
 
@@ -300,6 +445,7 @@ function applyMarkdownMutation(
   // Clear line-keyed collapse IDs when line counts shift so collapsed state never attaches to wrong lines.
   if (prev.split('\n').length !== nextMarkdown.split('\n').length && collapsedIds.value.size > 0) {
     collapsedIds.value = new Set();
+    activeFoldLevel.value = null;
   }
   lastSelfWrittenContent = nextMarkdown;
   tabs.setContent(props.tab.id, nextMarkdown);
@@ -323,6 +469,7 @@ function applyMarkdownMutation(
 }
 
 function undo(): void {
+  hideFoldPreviewImmediate();
   if (editingPath.value !== null) commitEdit(true);
   const prev = undoStack.value.pop();
   if (prev === undefined) return;
@@ -331,6 +478,7 @@ function undo(): void {
 }
 
 function redo(): void {
+  hideFoldPreviewImmediate();
   if (editingPath.value !== null) commitEdit(true);
   const next = redoStack.value.pop();
   if (next === undefined) return;
@@ -435,34 +583,34 @@ function ensureSelectionVisible(): void {
 
 function toggleCollapse(node: NoteMindmapNode, ev?: Event): void {
   ev?.stopPropagation();
+  hideFoldPreviewImmediate();
   if (node.children.length === 0) return;
   const next = new Set(collapsedIds.value);
   if (next.has(node.id)) next.delete(node.id);
   else next.add(node.id);
   collapsedIds.value = next;
+  activeFoldLevel.value = next.size === 0 ? null : activeFoldLevel.value;
   void nextTick(ensureSelectionVisible);
 }
 
-function expandAll(): void {
-  collapsedIds.value = new Set();
-  void nextTick(() => centerAndFit(true));
-}
-
-function collapseLevel2(): void {
-  const next = new Set<string>();
-  const walk = (n: NoteMindmapNode, depth: number) => {
-    if (depth >= 2 && n.children.length > 0) {
-      next.add(n.id);
-      return;
-    }
-    for (const c of n.children) walk(c, depth + 1);
-  };
-  walk(parsed.value.root, 0);
-  collapsedIds.value = next;
+// #952 / #953 — Fold to any depth (1–5 or null = All) while preserving the
+// user's current zoom level (default 100%) instead of shrinking to fit-to-window.
+function foldToLevel(level: MindmapFoldLevel): void {
+  hideFoldPreviewImmediate();
+  activeFoldLevel.value = level;
+  collapsedIds.value = collectCollapsedIdsForLevel(parsed.value.root, level, (n) => n.id);
   void nextTick(() => {
     ensureSelectionVisible();
-    centerAndFit(true);
+    centerAndFit(false);
+    scrollSelectedIntoView();
   });
+}
+
+function resetZoom(): void {
+  hideFoldPreviewImmediate();
+  zoom.value = 1;
+  centerAndFit(false);
+  scrollSelectedIntoView();
 }
 
 function addChild(): void {
@@ -473,6 +621,7 @@ function addChild(): void {
     const next = new Set(collapsedIds.value);
     next.delete(parent.id);
     collapsedIds.value = next;
+    if (next.size === 0) activeFoldLevel.value = null;
   }
   const res = addChildNoteMindmapNode(
     props.tab.content || '',
@@ -534,6 +683,7 @@ function jumpToSelectedSource(): void {
 }
 
 function zoomBy(delta: number): void {
+  hideFoldPreviewImmediate();
   const prev = zoom.value;
   const next = Math.min(2.4, Math.max(0.35, Math.round((prev + delta) * 10) / 10));
   if (next === prev) return;
@@ -549,6 +699,7 @@ function zoomBy(delta: number): void {
 
 function onCanvasWheel(e: WheelEvent): void {
   e.preventDefault();
+  hideFoldPreviewImmediate();
   if (e.ctrlKey || e.metaKey) {
     zoomBy(e.deltaY < 0 ? 0.1 : -0.1);
   } else if (e.shiftKey) {
@@ -607,6 +758,7 @@ function onPanEnd(): void {
 }
 
 function onCanvasMouseDown(e: MouseEvent): void {
+  hideFoldPreviewImmediate();
   if ((e.target as HTMLElement | null)?.closest?.('.note-mm__node')) return;
   if (editingPath.value !== null) commitEdit(true);
   rootEl.value?.focus({ preventScroll: true });
@@ -641,7 +793,16 @@ function onKeydown(e: KeyboardEvent): void {
   if (e.isComposing || e.keyCode === 229) return;
   if (editingPath.value !== null) return;
   const target = e.target as HTMLElement | null;
-  if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+  if (target?.closest?.('[data-mindmap-modal]') || document.querySelector('[data-mindmap-modal]')) {
+    return;
+  }
+  if (
+    target &&
+    (target.tagName === 'INPUT' ||
+      target.tagName === 'TEXTAREA' ||
+      target.tagName === 'SELECT' ||
+      target.isContentEditable)
+  ) {
     return;
   }
   const isMod = e.ctrlKey || e.metaKey;
@@ -673,6 +834,13 @@ function onKeydown(e: KeyboardEvent): void {
   }
 
   switch (e.key) {
+    case 'Escape':
+      if (showEmojiPanel.value) {
+        handled(() => {
+          showEmojiPanel.value = false;
+        });
+      }
+      return;
     case 'Tab':
       handled(addChild);
       return;
@@ -745,7 +913,11 @@ function onKeydown(e: KeyboardEvent): void {
 async function exportSvg(): Promise<void> {
   try {
     const isDark = themeFamily(settings.theme) === 'dark';
-    const svg = renderNoteMindmapSvg(parsed.value.root, collapsedIds.value, { dark: isDark, layout: layoutMode.value, theme: themeId.value });
+    const svg = renderNoteMindmapSvg(parsed.value.root, collapsedIds.value, {
+      dark: isDark,
+      layout: layoutMode.value,
+      theme: themeId.value,
+    });
     const stem = (props.tab.fileName || 'mindmap').replace(/\.[^.]+$/, '');
     const defaultName = `${stem}-mindmap.svg`;
     if (isIOS()) {
@@ -768,7 +940,11 @@ async function exportSvg(): Promise<void> {
 async function copyAsImage(): Promise<void> {
   try {
     const isDark = themeFamily(settings.theme) === 'dark';
-    const svgStr = renderNoteMindmapSvg(parsed.value.root, collapsedIds.value, { dark: isDark, layout: layoutMode.value, theme: themeId.value });
+    const svgStr = renderNoteMindmapSvg(parsed.value.root, collapsedIds.value, {
+      dark: isDark,
+      layout: layoutMode.value,
+      theme: themeId.value,
+    });
     const doc = new DOMParser().parseFromString(svgStr, 'image/svg+xml');
     const svgEl = doc.documentElement as unknown as SVGElement;
     const ok = await copyDiagramSvgToClipboard(svgEl, isZh.value);
@@ -785,7 +961,11 @@ async function copyAsImage(): Promise<void> {
 async function exportPng(): Promise<void> {
   try {
     const isDark = themeFamily(settings.theme) === 'dark';
-    const svgStr = renderNoteMindmapSvg(parsed.value.root, collapsedIds.value, { dark: isDark, layout: layoutMode.value, theme: themeId.value });
+    const svgStr = renderNoteMindmapSvg(parsed.value.root, collapsedIds.value, {
+      dark: isDark,
+      layout: layoutMode.value,
+      theme: themeId.value,
+    });
     const parser = new DOMParser();
     const doc = parser.parseFromString(svgStr, 'image/svg+xml');
     const svgEl = doc.documentElement as unknown as SVGElement;
@@ -838,19 +1018,35 @@ function scrollToLine(line: number): void {
       cur = cur.children[idx] ?? null;
     }
     if (cur && next.delete(cur.id)) changed = true;
-    if (changed) collapsedIds.value = next;
+    if (changed) {
+      collapsedIds.value = next;
+      if (next.size === 0) activeFoldLevel.value = null;
+    }
   }
   setSingleSelection(bestPath);
+  emit('select-line', bestLine > 0 ? bestLine : line);
   scrollSelectedIntoView();
 }
+
+// #951 — Sync selected mindmap node back to Outline panel highlight.
+watch(
+  selectedNode,
+  (node) => {
+    if (!node) return;
+    emit('select-line', node.line > 0 ? node.line : 0);
+  },
+  { immediate: true },
+);
 
 watch(
   () => props.tab.id,
   () => {
+    hideFoldPreviewImmediate();
     undoStack.value = [];
     redoStack.value = [];
     lastSelfWrittenContent = null;
     collapsedIds.value = new Set();
+    activeFoldLevel.value = null;
     editingPath.value = null;
     setSingleSelection([]);
     void nextTick(() => {
@@ -870,12 +1066,17 @@ watch(
       lastSelfWrittenContent = null;
       return;
     }
+    hideFoldPreviewImmediate();
     undoStack.value = [];
     redoStack.value = [];
     lastSelfWrittenContent = null;
     void nextTick(() => {
       ensureSelectionVisible();
-      centerAndFit(true);
+      if (layoutMode.value === 'org' && zoom.value >= 0.85) {
+        centerAndFit(false);
+      } else {
+        centerAndFit(true);
+      }
     });
   },
 );
@@ -889,6 +1090,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  hideFoldPreviewImmediate();
   onPanEnd();
 });
 
@@ -902,67 +1104,52 @@ defineExpose({ scrollToLine, centerAndFit });
     tabindex="0"
     @keydown="onKeydown"
   >
-    <header class="note-mm__bar">
-      <div class="note-mm__group">
-        <button type="button" class="note-mm__btn" :title="labels.addChild" @click="addChild">+ {{ isZh ? '子节点' : 'Child' }}</button>
-        <button type="button" class="note-mm__btn" :title="labels.addSibling" @click="addSibling">+ {{ isZh ? '同级' : 'Sibling' }}</button>
-        <button type="button" class="note-mm__btn" :title="labels.rename" @click="startEdit(selectedPath)">{{ isZh ? '编辑' : 'Rename' }}</button>
-        <button type="button" class="note-mm__btn" :title="labels.moveUp" :disabled="selectedPath.length === 0" @click="moveSelected(-1)">↑</button>
-        <button type="button" class="note-mm__btn" :title="labels.moveDown" :disabled="selectedPath.length === 0" @click="moveSelected(1)">↓</button>
-        <button type="button" class="note-mm__btn" :title="labels.promote" :disabled="selectedPath.length === 0" @click="relevelSelected(-1)">←</button>
-        <button type="button" class="note-mm__btn" :title="labels.demote" :disabled="selectedPath.length === 0" @click="relevelSelected(1)">→</button>
-        <button
-          type="button"
-          class="note-mm__btn note-mm__btn--danger"
-          :title="labels.del"
-          :disabled="!hasDeletableSelection"
-          @click="deleteSelected"
-        >{{ isZh ? '删除' : 'Del' }}</button>
-        <span class="note-mm__sep" />
-        <button type="button" class="note-mm__btn" :title="labels.undo" :disabled="undoStack.length === 0" @click="undo">↶</button>
-        <button type="button" class="note-mm__btn" :title="labels.redo" :disabled="redoStack.length === 0" @click="redo">↷</button>
-        <span class="note-mm__sep" />
-        <select
-          class="note-mm__select"
-          :value="layoutMode"
-          :title="isZh ? '导图布局' : 'Layout'"
-          @change="setLayoutMode(($event.target as HTMLSelectElement).value as MarkmapLayoutMode)"
-        >
-          <option value="right">{{ isZh ? '向右布局' : 'Right' }}</option>
-          <option value="balanced">{{ isZh ? '平衡布局' : 'Balanced' }}</option>
-          <option value="org">{{ isZh ? '组织结构图' : 'Org Chart' }}</option>
-        </select>
-        <select
-          class="note-mm__select"
-          :value="themeId"
-          :title="isZh ? '主题配色' : 'Theme'"
-          @change="setThemeId(($event.target as HTMLSelectElement).value as MarkmapThemeId)"
-        >
-          <option v-for="th in MARKMAP_THEMES" :key="th.id" :value="th.id">
-            {{ isZh ? th.labelZh : th.labelEn }}
-          </option>
-        </select>
-        <span class="note-mm__sep" />
-        <button type="button" class="note-mm__btn" @click="collapseLevel2">{{ labels.collapseL2 }}</button>
-        <button type="button" class="note-mm__btn" @click="expandAll">{{ labels.expandAll }}</button>
-      </div>
-
-      <div class="note-mm__group">
-        <button type="button" class="note-mm__btn note-mm__btn--accent" @click="jumpToSelectedSource">
+    <MindmapToolbar
+      :is-zh="isZh"
+      editable
+      show-relevel
+      :can-move="selectedPath.length > 0"
+      :can-delete="hasDeletableSelection"
+      :selected-count="selectedPaths.length"
+      :can-undo="undoStack.length > 0"
+      :can-redo="redoStack.length > 0"
+      :fold-level="activeFoldLevel"
+      :layout-mode="layoutMode"
+      :theme-id="themeId"
+      :zoom="zoom"
+      :show-grid="showGrid"
+      :show-emoji-panel="showEmojiPanel"
+      :can-remove-icon="canRemoveSelectedIcon"
+      @add-child="addChild"
+      @add-sibling="addSibling"
+      @edit-node="startEdit(selectedPath)"
+      @move-up="moveSelected(-1)"
+      @move-down="moveSelected(1)"
+      @promote="relevelSelected(-1)"
+      @demote="relevelSelected(1)"
+      @delete="deleteSelected"
+      @undo="undo"
+      @redo="redo"
+      @fold-level="foldToLevel"
+      @update:layout-mode="onLayoutChange"
+      @update:theme-id="onThemeChange"
+      @zoom-out="zoomBy(-0.1)"
+      @zoom-reset="resetZoom"
+      @zoom-in="zoomBy(0.1)"
+      @fit="centerAndFit(true)"
+      @update:show-grid="setShowGrid"
+      @update:show-emoji-panel="showEmojiPanel = $event"
+      @remove-icon="removeLeadingEmojiFromSelected"
+      @copy-image="copyAsImage"
+      @export-svg="exportSvg"
+      @export-png="exportPng"
+    >
+      <template #extra-actions>
+        <button type="button" class="note-mm__source-btn" @click="jumpToSelectedSource">
           {{ labels.jumpSource }}
         </button>
-        <span class="note-mm__sep" />
-        <button type="button" class="note-mm__btn" @click="zoomBy(-0.1)">−</button>
-        <span class="note-mm__zoom">{{ Math.round(zoom * 100) }}%</span>
-        <button type="button" class="note-mm__btn" @click="zoomBy(0.1)">+</button>
-        <button type="button" class="note-mm__btn" :title="labels.fit" @click="centerAndFit(true)">{{ isZh ? '适应' : 'Fit' }}</button>
-        <button type="button" class="note-mm__btn" :class="{ 'note-mm__btn--accent': showGrid }" :title="isZh ? '显示/隐藏画布网格' : 'Toggle grid'" @click="toggleGrid">{{ isZh ? '网格' : 'Grid' }}</button>
-        <span class="note-mm__sep" />
-        <button type="button" class="note-mm__btn" @click="copyAsImage">{{ isZh ? '复制图片' : 'Copy Image' }}</button>
-        <button type="button" class="note-mm__btn" @click="exportSvg">SVG</button>
-        <button type="button" class="note-mm__btn" @click="exportPng">PNG</button>
-      </div>
-    </header>
+      </template>
+    </MindmapToolbar>
 
     <div
       ref="canvasRef"
@@ -1039,11 +1226,37 @@ defineExpose({ scrollToLine, centerAndFit });
               :class="{ 'is-collapsed': item.hiddenCount > 0 }"
               @mousedown.stop
               @click.stop="toggleCollapse(item.node, $event)"
+              @mouseenter="onFoldBadgeEnter(item, $event)"
+              @mouseleave="scheduleHideFoldPreview"
             >{{ item.hiddenCount > 0 ? `+${item.hiddenCount}` : '−' }}</button>
           </template>
         </div>
       </div>
+
+      <MindmapEmojiPanel
+        :open="showEmojiPanel"
+        :is-zh="isZh"
+        :can-remove-icon="canRemoveSelectedIcon"
+        :selected-label="selectedNode?.label"
+        @pick="applyEmojiToSelected"
+        @remove-icon="removeLeadingEmojiFromSelected"
+        @close="showEmojiPanel = false"
+      />
     </div>
+
+    <MindmapFoldPreview
+      :open="foldPreview.open"
+      :anchor-x="foldPreview.anchorX"
+      :anchor-y="foldPreview.anchorY"
+      :title="foldPreview.node?.label || ''"
+      :total-hidden="foldPreview.totalHidden"
+      :items="foldPreview.items"
+      :is-zh="isZh"
+      @mouseenter="clearFoldPreviewTimer"
+      @mouseleave="scheduleHideFoldPreview"
+      @expand="expandPreviewedNode"
+      @select-item="onSelectPreviewItem"
+    />
 
     <footer class="note-mm__foot">
       <span>{{ labels.hint }}</span>
@@ -1080,19 +1293,6 @@ defineExpose({ scrollToLine, centerAndFit });
   gap: 4px;
   flex-wrap: wrap;
 }
-.note-mm__select {
-  height: 26px;
-  padding: 0 6px;
-  border: 1px solid var(--border, #d0d7de);
-  border-radius: 6px;
-  background: var(--bg, #fff);
-  color: var(--text, #1f2937);
-  font: 12px/1.2 inherit;
-  cursor: pointer;
-}
-.note-mm__select:hover {
-  border-color: var(--accent, #2563eb);
-}
 .note-mm__sep {
   width: 1px;
   height: 16px;
@@ -1110,6 +1310,16 @@ defineExpose({ scrollToLine, centerAndFit });
   line-height: 1;
   cursor: pointer;
   transition: background 0.12s ease, border-color 0.12s ease;
+}
+.note-mm__select {
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--bd-hair, rgba(128, 128, 128, 0.25));
+  background: var(--bg, transparent);
+  color: var(--text, inherit);
+  font-size: 12px;
+  cursor: pointer;
 }
 .note-mm__btn:hover:not(:disabled) {
   background: color-mix(in srgb, var(--text, #888) 8%, transparent);
@@ -1132,6 +1342,21 @@ defineExpose({ scrollToLine, centerAndFit });
   font-size: 11.5px;
   color: var(--text-3, #6b7280);
   font-variant-numeric: tabular-nums;
+}
+.note-mm__source-btn {
+  appearance: none;
+  border: 1px solid var(--accent, #2563eb);
+  background: var(--bg);
+  color: var(--accent, #2563eb);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+  line-height: 1.3;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.note-mm__source-btn:hover {
+  background: color-mix(in srgb, var(--accent, #2563eb) 10%, var(--bg));
 }
 .note-mm__canvas {
   position: relative;
@@ -1218,8 +1443,8 @@ defineExpose({ scrollToLine, centerAndFit });
   width: 5px;
   height: 5px;
   border-radius: 50%;
-  background: var(--text-3, #6b7280);
-  opacity: 0.55;
+  background: currentColor;
+  opacity: 0.65;
   flex-shrink: 0;
 }
 .note-mm__fold {
