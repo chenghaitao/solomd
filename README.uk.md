@@ -28,7 +28,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/chenghaitao/solomd/releases/latest"><strong>⬇ Завантажити v5.6.6</strong></a>
+  <a href="https://github.com/chenghaitao/solomd/releases/latest"><strong>⬇ Завантажити v5.7.0</strong></a>
 </p>
 
 <p>
@@ -84,11 +84,11 @@
 
 ## Швидке встановлення
 
-Остання версія (**v5.6.6**): [**GitHub Releases**](https://github.com/chenghaitao/solomd/releases/latest)
+Остання версія (**v5.7.0**): [**GitHub Releases**](https://github.com/chenghaitao/solomd/releases/latest)
 
 | Платформа | Пряме завантаження |
 |---|---|
-| **Windows** (x64 і ARM64) | [`x64 .msi`](https://github.com/chenghaitao/solomd/releases/download/v5.6.6/SoloMD_5.6.6_x64_en-US.msi) · [`arm64 .msi`](https://github.com/chenghaitao/solomd/releases/download/v5.6.6/SoloMD_5.6.6_arm64_en-US.msi) · [`x64 портативний .zip`](https://github.com/chenghaitao/solomd/releases/download/v5.6.6/SoloMD_5.6.6_x64-portable.zip) · [`arm64 портативний .zip`](https://github.com/chenghaitao/solomd/releases/download/v5.6.6/SoloMD_5.6.6_arm64-portable.zip) |
+| **Windows** (x64 і ARM64) | [`x64 .msi`](https://github.com/chenghaitao/solomd/releases/download/v5.7.0/SoloMD_5.7.0_x64_en-US.msi) · [`arm64 .msi`](https://github.com/chenghaitao/solomd/releases/download/v5.7.0/SoloMD_5.7.0_arm64_en-US.msi) · [`x64 портативний .zip`](https://github.com/chenghaitao/solomd/releases/download/v5.7.0/SoloMD_5.7.0_x64-portable.zip) · [`arm64 портативний .zip`](https://github.com/chenghaitao/solomd/releases/download/v5.7.0/SoloMD_5.7.0_arm64-portable.zip) |
 | **Linux** (x86_64 і aarch64) | `.AppImage` (+ `.zsync`) · `.deb` · `.rpm` · `.flatpak` на [Releases](https://github.com/chenghaitao/solomd/releases/latest) |
 
 До кожного випуску також додаються: `solomd-clipper-*.zip` (веб-кліпер для Chrome / Firefox), `solomd-mcp-*.zip` (автономний сервер MCP для Windows / Linux) і `SHA256SUMS.txt`.

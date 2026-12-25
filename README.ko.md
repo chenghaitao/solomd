@@ -28,7 +28,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/chenghaitao/solomd/releases/latest"><strong>⬇ v5.6.6 다운로드</strong></a>
+  <a href="https://github.com/chenghaitao/solomd/releases/latest"><strong>⬇ v5.7.0 다운로드</strong></a>
 </p>
 
 <p>
@@ -84,11 +84,11 @@
 
 ## 빠른 설치
 
-최신 릴리스 (**v5.6.6**): [**GitHub Releases**](https://github.com/chenghaitao/solomd/releases/latest)
+최신 릴리스 (**v5.7.0**): [**GitHub Releases**](https://github.com/chenghaitao/solomd/releases/latest)
 
 | 플랫폼 | 직접 다운로드 |
 |---|---|
-| **Windows** (x64 &amp; ARM64) | [`x64 .msi`](https://github.com/chenghaitao/solomd/releases/download/v5.6.6/SoloMD_5.6.6_x64_en-US.msi) · [`arm64 .msi`](https://github.com/chenghaitao/solomd/releases/download/v5.6.6/SoloMD_5.6.6_arm64_en-US.msi) · [`x64 포터블 .zip`](https://github.com/chenghaitao/solomd/releases/download/v5.6.6/SoloMD_5.6.6_x64-portable.zip) · [`arm64 포터블 .zip`](https://github.com/chenghaitao/solomd/releases/download/v5.6.6/SoloMD_5.6.6_arm64-portable.zip) |
+| **Windows** (x64 &amp; ARM64) | [`x64 .msi`](https://github.com/chenghaitao/solomd/releases/download/v5.7.0/SoloMD_5.7.0_x64_en-US.msi) · [`arm64 .msi`](https://github.com/chenghaitao/solomd/releases/download/v5.7.0/SoloMD_5.7.0_arm64_en-US.msi) · [`x64 포터블 .zip`](https://github.com/chenghaitao/solomd/releases/download/v5.7.0/SoloMD_5.7.0_x64-portable.zip) · [`arm64 포터블 .zip`](https://github.com/chenghaitao/solomd/releases/download/v5.7.0/SoloMD_5.7.0_arm64-portable.zip) |
 | **Linux** (x86_64 &amp; aarch64) | `.AppImage` (+ `.zsync`) · `.deb` · `.rpm` · `.flatpak` — [Releases](https://github.com/chenghaitao/solomd/releases/latest) |
 
 모든 릴리스에는 다음도 함께 첨부됩니다: `solomd-clipper-*.zip` (Chrome / Firefox 웹 클리퍼), `solomd-mcp-*.zip` (Windows / Linux용 독립 MCP 서버), `SHA256SUMS.txt`.

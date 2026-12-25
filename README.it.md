@@ -28,7 +28,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/chenghaitao/solomd/releases/latest"><strong>⬇ Scarica v5.6.6</strong></a>
+  <a href="https://github.com/chenghaitao/solomd/releases/latest"><strong>⬇ Scarica v5.7.0</strong></a>
 </p>
 
 <p>
@@ -84,11 +84,11 @@
 
 ## Installazione rapida
 
-Ultima versione (**v5.6.6**): [**GitHub Releases**](https://github.com/chenghaitao/solomd/releases/latest)
+Ultima versione (**v5.7.0**): [**GitHub Releases**](https://github.com/chenghaitao/solomd/releases/latest)
 
 | Piattaforma | Download diretto |
 |---|---|
-| **Windows** (x64 e ARM64) | [`.msi` x64](https://github.com/chenghaitao/solomd/releases/download/v5.6.6/SoloMD_5.6.6_x64_en-US.msi) · [`.msi` arm64](https://github.com/chenghaitao/solomd/releases/download/v5.6.6/SoloMD_5.6.6_arm64_en-US.msi) · [`.zip` portabile x64](https://github.com/chenghaitao/solomd/releases/download/v5.6.6/SoloMD_5.6.6_x64-portable.zip) · [`.zip` portabile arm64](https://github.com/chenghaitao/solomd/releases/download/v5.6.6/SoloMD_5.6.6_arm64-portable.zip) |
+| **Windows** (x64 e ARM64) | [`.msi` x64](https://github.com/chenghaitao/solomd/releases/download/v5.7.0/SoloMD_5.7.0_x64_en-US.msi) · [`.msi` arm64](https://github.com/chenghaitao/solomd/releases/download/v5.7.0/SoloMD_5.7.0_arm64_en-US.msi) · [`.zip` portabile x64](https://github.com/chenghaitao/solomd/releases/download/v5.7.0/SoloMD_5.7.0_x64-portable.zip) · [`.zip` portabile arm64](https://github.com/chenghaitao/solomd/releases/download/v5.7.0/SoloMD_5.7.0_arm64-portable.zip) |
 | **Linux** (x86_64 e aarch64) | `.AppImage` (+ `.zsync`) · `.deb` · `.rpm` · `.flatpak` su [Releases](https://github.com/chenghaitao/solomd/releases/latest) |
 
 Ogni release include anche: `solomd-clipper-*.zip` (web clipper Chrome / Firefox), `solomd-mcp-*.zip` (server MCP autonomo per Windows / Linux) e `SHA256SUMS.txt`.

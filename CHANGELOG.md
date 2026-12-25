@@ -19,6 +19,29 @@
 
 ---
 
+## [5.7.0] — 2026-12-25
+
+同步上游至 **v5.7.0**（`99d55425` → `4b7403c1`，19 个提交，v5.6.7–v5.7.0）。
+
+### 同步上游内容
+
+- **v5.6.7**：修复 #933–#937、#939（新建类型对话框、百度分类目录改名、脑图布局主题导出、脑图跳转定位、预览标题折叠箭头等）与 #916 多设备删除重建后同步目录顺序错乱。
+- **v5.6.8**（`8a55b67b`、`48bca57b`）：沙箱目录保存回退直接写入（#943）；可配置字间距、经典中文字体、文字颜色、格式栏顺序与窄窗口布局。
+- **v5.7.0**（`fafe303b`–`44414fe1`）：Plugin System v2 宿主、Unzoo 社交发布流水线、工具栏发布入口与独立插件设置页；批量插件安装/发布、脑图主题、悬停预览与表情面板（#947、#954、#955）；修复 #956–#961、#962–#965（脑图缩放/列表/表情溢出/图标管理）；Mermaid 可选 Soft Modern & Minimal Clean 样式（零依赖 Pele，#949）；统一脑图实现（#945–#953）。
+
+### 冲突处理与本地保持
+
+- 冲突统一采用上游实现：`webdav_sync.rs`（#934）、`PaneContent.vue`（#936）、`Preview.vue` / `settings.ts` / `SettingsPanel.vue`（#937 使用 `showPreviewHeadingFold`，移除本分支旧 `previewFoldButtons` 字段与设置区块）、脑图 6 文件（布局/主题/SVG/PNG 导出统一实现）、`Slideshow.vue`（合并上游 Mermaid 样式同步与本分支语言判断）。
+- 保留本分支去遥测/去星标提示定制与 15 个 `README*.md`（版本号更新为 v5.7.0，下载链接指向本 fork）；`useCommands.ts` 保留本分支 #933 修复；`FormatBar.vue` 取注释合并；新增依赖 `pele`。
+- 版本号：`app/package.json`、`app/src-tauri/Cargo.toml`、`tauri.conf.json`、`mcp-server` 均随上游为 5.7.0；`server.json` 版本更新为 5.7.0。
+
+### 验证
+
+- `vue-tsc --noEmit` 0 错误；`node:test` **1199/1199** 通过；`quality-gate.mjs --static` 通过。
+- Rust `cargo test --lib` **356/356** 通过。
+
+---
+
 ## [5.6.6] — 2026-12-22
 
 同步上游至 **v5.6.6**（`2a896f71` → `99d55425`，26 个提交，v5.6.3–v5.6.6），并修复上游 issue #933–#938。

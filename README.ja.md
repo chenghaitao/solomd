@@ -28,7 +28,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/chenghaitao/solomd/releases/latest"><strong>⬇ v5.6.6 をダウンロード</strong></a>
+  <a href="https://github.com/chenghaitao/solomd/releases/latest"><strong>⬇ v5.7.0 をダウンロード</strong></a>
 </p>
 
 <p>
@@ -84,11 +84,11 @@
 
 ## クイックインストール
 
-最新リリース（**v5.6.6**）：[**GitHub Releases**](https://github.com/chenghaitao/solomd/releases/latest)
+最新リリース（**v5.7.0**）：[**GitHub Releases**](https://github.com/chenghaitao/solomd/releases/latest)
 
 | プラットフォーム | 直接ダウンロード |
 |---|---|
-| **Windows**（x64 &amp; ARM64） | [`x64 .msi`](https://github.com/chenghaitao/solomd/releases/download/v5.6.6/SoloMD_5.6.6_x64_en-US.msi) · [`arm64 .msi`](https://github.com/chenghaitao/solomd/releases/download/v5.6.6/SoloMD_5.6.6_arm64_en-US.msi) · [`x64 ポータブル .zip`](https://github.com/chenghaitao/solomd/releases/download/v5.6.6/SoloMD_5.6.6_x64-portable.zip) · [`arm64 ポータブル .zip`](https://github.com/chenghaitao/solomd/releases/download/v5.6.6/SoloMD_5.6.6_arm64-portable.zip) |
+| **Windows**（x64 &amp; ARM64） | [`x64 .msi`](https://github.com/chenghaitao/solomd/releases/download/v5.7.0/SoloMD_5.7.0_x64_en-US.msi) · [`arm64 .msi`](https://github.com/chenghaitao/solomd/releases/download/v5.7.0/SoloMD_5.7.0_arm64_en-US.msi) · [`x64 ポータブル .zip`](https://github.com/chenghaitao/solomd/releases/download/v5.7.0/SoloMD_5.7.0_x64-portable.zip) · [`arm64 ポータブル .zip`](https://github.com/chenghaitao/solomd/releases/download/v5.7.0/SoloMD_5.7.0_arm64-portable.zip) |
 | **Linux**（x86_64 &amp; aarch64） | `.AppImage`（+ `.zsync`）· `.deb` · `.rpm` · `.flatpak` は [Releases](https://github.com/chenghaitao/solomd/releases/latest) から |
 
 各リリースには以下も添付されます：`solomd-clipper-*.zip`（Chrome / Firefox 用ウェブクリッパー）、`solomd-mcp-*.zip`（Windows / Linux 用スタンドアロン MCP サーバー）、`SHA256SUMS.txt`。
