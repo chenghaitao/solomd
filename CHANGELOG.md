@@ -19,6 +19,35 @@
 
 ---
 
+## [5.8.3] — 2026-12-31
+
+同步上游至 **v5.8.3**（`ed2b6c0e` → `a728d965`，66 个提交，v5.7.x–v5.8.3），并构建本 fork 的 MCPB。
+
+### 同步上游内容
+
+- **v5.8.0**：多语言扩展至 35 种（含 `zh-TW`、阿拉伯语 RTL 支持与多语言文档）、触感视觉重设计、可配置滚动条样式与默认关闭编辑器缩略图、插件生态与发布平台升级、性能优化（索引/渲染/i18n 拆分）、以及 #853 / #975–#1000 系列的 UI、编辑器与同步修复。
+- **v5.8.1–v5.8.3**：iOS/Android/WebDAV 修复（#995–#999）、快捷键/链接/UI 修复（#1000–#1004）、Windows/日更/Android 修复（#993 #994 #1005 #1006）与 `@codemirror/view` 6.44.5（#1007）。
+- **插件与社区**：应用内创作者署名、共创者招募、GitHub 治理与赞助鸣谢；官网与 App Store 发布说明同步。
+
+### 冲突处理与本地保持
+
+- 保持本分支的**去遥测 / 去星标提示**：上游再次带入的 `telemetry.ts`、`TelemetryBanner.vue`、`StarPromptBanner.vue`、`star-prompt.*` 保持删除；`App.vue`、`Toolbar.vue`、`SettingsPanel.vue` 等不含遥测调用；新增 20 个语言包去除 `starPrompt` 与遥测文案（缺失的 fork 专属键以英文兜底补齐，保证类型完整）。
+- 冲突文件处理：`Editor.vue` 同时保留本分支表格右键选区菜单与上游 #990 内嵌笔记复制；`Toolbar.vue` 保留标题居中测量逻辑并加入上游侧栏按钮；`useShortcuts.ts` 保留上游 `tableEditor` 守卫与片段快捷键；`Slideshow.vue` 合并 Mermaid 样式同步与 `isZh` 语言判断；`pdf-export.ts` 保留白板样式并加入 RTL 覆盖；`PaneTabBar.vue` / `SettingsPanel.vue` / `tokens.css` / `scrollbars.css` / `i18n/index.ts` / `main.ts` / `markdown.ts` 采用上游新版；`link-open.ts` 采用上游 #1000 本地路径与锚点解析；README 系列保留 fork 版本。
+- `welcome.en.md` / `welcome.zh.md` 采用上游新增亮点并保留「无遥测」说明；删除已由上游移除/替换的赞助脚本与旧资源。
+
+### MCPB 与 server.json
+
+- `scripts/build-mcpb.sh` 增加 Windows（Git Bash）/Linux 主机支持：本机构建当前平台二进制、从 release 获取其它平台二进制、非 macOS 主机从上游 `.mcpb` 提取已签名 macOS 通用二进制，并用 Python 生成兼容 zip。
+- 本机（Windows x64）运行 `bash scripts/build-mcpb.sh 5.8.3` 产出 `dist/solomd-mcp-5.8.3.mcpb`（5,902,235 字节，sha256 `d568d6dc…980c0b`，含 win x64 / linux x64 / macOS universal，16 个工具）与 Smithery 变体。
+- `server.json`：版本更新为 `5.8.3`，mcpb `identifier` 改为指向本 fork 发布地址 `https://github.com/chenghaitao/solomd/releases/download/v5.8.3/solomd-mcp-5.8.3.mcpb`，`fileSha256` 回填上述校验值。
+
+### 验证
+
+- `vue-tsc --noEmit` 0 错误；`node:test` **1296/1296** 通过；`quality-gate.mjs --static` 通过；`vite build` 通过。
+- Rust `cargo test --lib` **367/367** 通过（需将 PowerShell 加入 PATH）。
+
+---
+
 ## [5.7.0] — 2026-12-25
 
 同步上游至 **v5.7.0**（`99d55425` → `4b7403c1`，19 个提交，v5.6.7–v5.7.0）。
