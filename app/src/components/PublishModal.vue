@@ -1,11 +1,14 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { writeText as writeClipboardTextPlugin } from '@tauri-apps/plugin-clipboard-manager';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { IS_APP_STORE_BUILD } from '../lib/app-build';
 import { useTabsStore } from '../stores/tabs';
 import { useWorkspaceStore } from '../stores/workspace';
 import { useSettingsStore } from '../stores/settings';
 import { useToastsStore } from '../stores/toasts';
+import { useI18n } from '../i18n';
 import {
   getUnzooStatus,
   launchUnzooBrowser,
@@ -14,6 +17,10 @@ import {
   type PluginPublisherSpec,
   type UnzooStatus,
 } from '../lib/plugin-v2';
+import {
+  validatePublisherConfig,
+  type ConfigValidationIssue,
+} from '../lib/publish-diagnostics';
 import {
   executePublish,
   extractLocalImageRefs,
@@ -60,15 +67,19 @@ function saveRememberedKeys(keys: string[]) {
 }
 
 const open = defineModel<boolean>({ required: true });
+const dialogEl = ref<HTMLElement | null>(null);
 const tabs = useTabsStore();
 const workspace = useWorkspaceStore();
 const settings = useSettingsStore();
 const toasts = useToastsStore();
+const { t } = useI18n();
 
 const isZh = computed(() => (settings.language || '').startsWith('zh'));
 
 const loading = ref(false);
 const publishing = ref(false);
+const loginWaitBanner = ref<{ platform: string; message?: string } | null>(null);
+let unlistenLoginState: UnlistenFn | null = null;
 const launchingUnzoo = ref(false);
 const plugins = ref<InstalledPluginV2Info[]>([]);
 const unzoo = ref<UnzooStatus | null>(null);
@@ -117,22 +128,8 @@ const publisherOptions = computed<PublisherOption[]>(() => {
   return out;
 });
 
-function missingFieldsFor(opt: PublisherOption): string[] {
-  const missing: string[] = [];
-  for (const field of opt.plugin.manifest.config?.fields ?? []) {
-    if (!field.required) continue;
-    if (field.type === 'secret') {
-      if (!opt.plugin.configuredSecrets.includes(field.key)) {
-        missing.push(field.label);
-      }
-    } else {
-      const val = opt.plugin.configValues?.[field.key];
-      if (val === undefined || val === null || String(val).trim() === '') {
-        missing.push(field.label);
-      }
-    }
-  }
-  return missing;
+function configIssuesFor(opt: PublisherOption): ConfigValidationIssue[] {
+  return validatePublisherConfig(opt.plugin, { locale: settings.language }).issues;
 }
 
 const selectedOptions = computed<PublisherOption[]>(() =>
@@ -145,7 +142,7 @@ const activeOption = computed<PublisherOption | null>(() => {
 });
 
 const readyOptions = computed<PublisherOption[]>(() =>
-  publisherOptions.value.filter((o) => missingFieldsFor(o).length === 0),
+  publisherOptions.value.filter((o) => configIssuesFor(o).length === 0),
 );
 
 const needsUnzoo = computed(() =>
@@ -213,11 +210,35 @@ const existingPostId = computed(() =>
   selectedOptions.value.length === 1 ? existingPostEntries.value[0]?.postId : undefined,
 );
 
-const missingRequiredByPlatform = computed(() =>
+const configIssuesByPlatform = computed(() =>
   selectedOptions.value
-    .map((opt) => ({ opt, fields: missingFieldsFor(opt) }))
-    .filter((x) => x.fields.length > 0),
+    .map((opt) => ({ opt, issues: configIssuesFor(opt) }))
+    .filter((x) => x.issues.length > 0),
 );
+
+async function copyTextReliable(text: string): Promise<void> {
+  try {
+    await writeClipboardTextPlugin(text);
+    return;
+  } catch {
+    /* fall back to Web Clipboard API */
+  }
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  throw new Error(isZh.value ? '当前环境无法写入剪贴板' : 'Clipboard write unavailable');
+}
+
+async function copyDiagnosticLog(report?: string) {
+  if (!report) return;
+  try {
+    await copyTextReliable(report);
+    toasts.success(t('publish.logCopiedToast'));
+  } catch (err) {
+    toasts.error(err instanceof Error ? err.message : String(err));
+  }
+}
 
 function hydrateFromActiveTab() {
   window.dispatchEvent(new CustomEvent('solomd:flush-content-sync'));
@@ -348,7 +369,7 @@ async function copyFallbackForRow(key: string) {
         : opt.publisher.contentFormat === 'plainText'
           ? payload.plainText
           : payload.markdown;
-    await navigator.clipboard.writeText(textToCopy);
+    await copyTextReliable(textToCopy);
     toasts.success(
       isZh.value
         ? `已复制「${opt.publisher.name}」对应格式正文到剪贴板`
@@ -363,11 +384,13 @@ async function runForTargets(targets: PublisherOption[], opts?: { preserveBatch?
   const tab = tabs.activeTab;
   if (targets.length === 0 || !tab || publishing.value) return;
 
-  const unconfigured = targets.filter((opt) => missingFieldsFor(opt).length > 0);
+  const unconfigured = targets
+    .map((opt) => ({ opt, issues: configIssuesFor(opt) }))
+    .filter((x) => x.issues.length > 0);
   if (unconfigured.length > 0) {
-    errorMsg.value = isZh.value
-      ? `请先在「设置 → 插件与发布」中配置必填项：${unconfigured.map((o) => o.publisher.name).join('、')}`
-      : `Please configure required fields in Settings -> Plugins & Publish: ${unconfigured.map((o) => o.publisher.name).join(', ')}`;
+    errorMsg.value = `${t('publish.missingOrInvalidConfig')}: ${unconfigured
+      .map((x) => `${x.opt.publisher.name} (${x.issues.map((i) => i.message).join('; ')})`)
+      .join(' | ')}`;
     return;
   }
 
@@ -467,8 +490,9 @@ async function runForTargets(targets: PublisherOption[], opts?: { preserveBatch?
         payload,
         unzooStatus: snapUnzoo,
         signal,
+        locale: settings.language,
         onProgress: (pct, msg) => {
-          if (unmounted) return;
+          if (unmounted || signal.aborted) return;
           if (entry) {
             entry.percent = Math.max(0, Math.min(99, pct));
             entry.message = msg;
@@ -477,7 +501,7 @@ async function runForTargets(targets: PublisherOption[], opts?: { preserveBatch?
           updateOverallProgress();
         },
         onToast: (msg) => {
-          if (!unmounted) toasts.info(msg);
+          if (!unmounted && !signal.aborted) toasts.info(msg);
         },
       });
       if (entry) {
@@ -527,7 +551,8 @@ async function runForTargets(targets: PublisherOption[], opts?: { preserveBatch?
     const allResults = [...openApiResults, ...browserResults];
 
     // Write back all succeeded postId/url records atomically if note wasn't edited mid-flight
-    if (snapWriteBack) {
+    // and the user did not cancel the publish run.
+    if (snapWriteBack && !signal.aborted) {
       const currentTab = tabs.tabs.find((t) => t.id === liveTabId);
       if (currentTab && currentTab.content === liveContent) {
         let nextContent = liveContent;
@@ -574,12 +599,13 @@ async function runForTargets(targets: PublisherOption[], opts?: { preserveBatch?
           ? `批量分发完成：成功 ${okCount}/${allResults.length} 个平台`
           : `Batch publish: ${okCount}/${allResults.length} succeeded`,
       );
-    } else if (allResults.length === 1) {
+    } else if (allResults.length === 1 && !publishResult.value) {
       errorMsg.value = allResults[0].res.message;
     }
   } finally {
     if (!unmounted) {
       publishing.value = false;
+      loginWaitBanner.value = null;
       publishAbort = null;
     }
   }
@@ -615,8 +641,10 @@ watch(
     if (isOpen) {
       hydrateFromActiveTab();
       void refreshState();
+      void nextTick(() => dialogEl.value?.focus());
     } else {
       publishAbort?.abort();
+      loginWaitBanner.value = null;
       if (launchRefreshTimer !== null) {
         clearTimeout(launchRefreshTimer);
         launchRefreshTimer = null;
@@ -628,8 +656,30 @@ watch(
 
 onMounted(() => {
   window.addEventListener('keydown', onKeydown);
+  void listen<{ state: string; platform?: string; message?: string }>(
+    'solomd://publish-login-state',
+    (ev) => {
+      if (unmounted) return;
+      const p = ev.payload;
+      if (p?.state === 'waiting') {
+        loginWaitBanner.value = {
+          platform: p.platform || '',
+          message: p.message || '',
+        };
+      } else {
+        loginWaitBanner.value = null;
+      }
+    },
+  )
+    .then((fn) => {
+      if (unmounted) fn();
+      else unlistenLoginState = fn;
+    })
+    .catch(() => {});
 });
 onBeforeUnmount(() => {
+  unlistenLoginState?.();
+  unlistenLoginState = null;
   unmounted = true;
   window.removeEventListener('keydown', onKeydown);
   publishAbort?.abort();
@@ -642,20 +692,20 @@ onBeforeUnmount(() => {
 
 <template>
   <Teleport to="body">
-    <div v-if="open" class="pub-overlay" role="dialog" aria-modal="true" :aria-label="isZh ? '发布到社交平台 / 博客' : 'Publish to Social / Blog'">
-      <div class="pub-dialog">
+    <div v-if="open" class="pub-overlay" role="dialog" aria-modal="true" :aria-label="t('publish.title')">
+      <div ref="dialogEl" class="pub-dialog" tabindex="-1">
         <header class="pub-header">
           <div>
-            <h2 class="pub-title">{{ isZh ? '发布到社交平台 / 博客' : 'Publish to Social / Blog' }}</h2>
+            <h2 class="pub-title">{{ t('publish.title') }}</h2>
             <p class="pub-subtitle">
-              {{ isZh ? '插件化多平台发布 · 绝不改动本地原稿图片路径 · 默认草稿箱模式' : 'Plugin-powered publishing · Never mutates local image paths · Draft-first by default' }}
+              {{ t('publish.subtitle') }}
             </p>
           </div>
           <button
             type="button"
             class="pub-close"
             :disabled="publishing"
-            :aria-label="isZh ? '关闭' : 'Close'"
+            :aria-label="t('publish.close')"
             @click="open = false"
           >
             ✕
@@ -664,23 +714,19 @@ onBeforeUnmount(() => {
 
         <div class="pub-body">
           <div v-if="loading" class="pub-empty">
-            {{ isZh ? '正在读取已安装的发布插件与 Unzoo 状态…' : 'Loading installed publisher plugins & Unzoo status…' }}
+            {{ t('publish.loading') }}
           </div>
 
           <div v-else-if="publisherOptions.length === 0" class="pub-empty">
             <p v-if="IS_APP_STORE_BUILD" style="margin: 0;">
-              {{ isZh
-                ? 'App Store 沙盒版不支持外部发布插件，请使用「导出 → 复制为 HTML / 富文本」粘贴至目标平台。'
-                : 'External publisher plugins are unavailable in the App Store sandboxed edition. Use Export → Copy as HTML / Word instead.' }}
+              {{ t('publish.emptyAppStore') }}
             </p>
             <template v-else>
               <p style="margin: 0 0 10px;">
-                {{ isZh
-                  ? '尚未安装任何发布插件。所有社交媒体/博客发布器均托管在独立插件仓库，按需安装并支持独立热更新。'
-                  : 'No publisher plugins installed yet. All social/blog publishers live in the standalone plugin registry for instant updates.' }}
+                {{ t('publish.emptyNoPlugins') }}
               </p>
               <button type="button" class="pub-btn pub-btn--primary" @click="openPluginSettings">
-                {{ isZh ? '前往「设置 → 插件与发布」安装发布插件' : 'Open Settings → Plugins & Publish' }}
+                {{ t('publish.openPluginSettings') }}
               </button>
             </template>
           </div>
@@ -690,7 +736,7 @@ onBeforeUnmount(() => {
             <div class="pub-section">
               <div class="pub-section__head">
                 <label class="pub-label">
-                  {{ isZh ? `目标平台（支持多选，已选 ${selectedOptions.length}/${publisherOptions.length}）` : `Target Platforms (multi-select, ${selectedOptions.length}/${publisherOptions.length} selected)` }}
+                  {{ t('publish.targetPlatforms', { selected: selectedOptions.length, total: publisherOptions.length }) }}
                 </label>
                 <div class="pub-head-links">
                   <button
@@ -700,10 +746,10 @@ onBeforeUnmount(() => {
                     :disabled="publishing"
                     @click="selectAllReady"
                   >
-                    {{ isZh ? '全选已就绪' : 'Select All Ready' }}
+                    {{ t('publish.selectAllReady') }}
                   </button>
                   <button type="button" class="pub-link-btn" :disabled="publishing" @click="openPluginSettings">
-                    {{ isZh ? '管理插件 / 配置账号' : 'Manage Plugins & Accounts' }}
+                    {{ t('publish.managePlugins') }}
                   </button>
                 </div>
               </div>
@@ -811,44 +857,45 @@ onBeforeUnmount(() => {
               </details>
             </div>
 
-            <!-- Missing config warning -->
-            <div v-if="missingRequiredByPlatform.length > 0" class="pub-warn-box">
-              <span>
-                {{ isZh
-                  ? `缺少必填配置：${missingRequiredByPlatform.map((x) => `${x.opt.publisher.name}（${x.fields.join('、')}）`).join('；')}`
-                  : `Missing required configuration: ${missingRequiredByPlatform.map((x) => `${x.opt.publisher.name} (${x.fields.join(', ')})`).join('; ')}` }}
-              </span>
+            <!-- Missing or invalid config warning -->
+            <div v-if="configIssuesByPlatform.length > 0" class="pub-warn-box">
+              <div class="pub-warn-box__body">
+                <strong>{{ t('publish.missingOrInvalidConfig') }}</strong>
+                <ul class="pub-warn-box__list">
+                  <li v-for="entry in configIssuesByPlatform" :key="entry.opt.key">
+                    <strong>{{ entry.opt.publisher.name }}{{ isZh ? '：' : ': ' }}</strong>{{ entry.issues.map((i) => i.message).join(isZh ? '；' : '; ') }}
+                  </li>
+                </ul>
+              </div>
               <button type="button" class="pub-link-btn" :disabled="publishing" @click="openPluginSettings">
-                {{ isZh ? '去配置 →' : 'Configure →' }}
+                {{ t('publish.goFixConfig') }}
               </button>
             </div>
 
             <!-- Metadata fields -->
             <div class="pub-grid">
               <div class="pub-field">
-                <label class="pub-label">{{ isZh ? '标题' : 'Title' }}</label>
+                <label class="pub-label">{{ t('publish.titleField') }}</label>
                 <input v-model="title" type="text" class="pub-input" :disabled="publishing" />
               </div>
               <div class="pub-field">
-                <label class="pub-label">{{ isZh ? '标签（逗号分隔）' : 'Tags (comma separated)' }}</label>
+                <label class="pub-label">{{ t('publish.tagsField') }}</label>
                 <input v-model="tagsInput" type="text" class="pub-input" placeholder="SoloMD, Markdown" :disabled="publishing" />
               </div>
             </div>
 
             <div class="pub-field">
-              <label class="pub-label">{{ isZh ? '摘要' : 'Summary' }}</label>
+              <label class="pub-label">{{ t('publish.summaryField') }}</label>
               <textarea v-model="summary" rows="2" class="pub-input pub-textarea" :disabled="publishing" />
             </div>
 
             <!-- Assets & publish mode -->
             <div class="pub-meta-row">
               <span class="pub-chip">
-                {{ isZh
-                  ? `检测到 ${detectedAssets.length} 张本地图片（仅在发布副本中处理，原稿不动）`
-                  : `${detectedAssets.length} local image(s) detected (original note untouched)` }}
+                {{ t('publish.localImagesChip', { count: detectedAssets.length }) }}
               </span>
               <span v-if="existingPostId" class="pub-chip pub-chip--accent">
-                {{ isZh ? `将更新已有文章 #${existingPostId}` : `Will update post #${existingPostId}` }}
+                {{ t('publish.updateExistingOne', { id: existingPostId }) }}
               </span>
               <span v-else-if="existingPostEntries.length > 0" class="pub-chip pub-chip--accent">
                 {{ isZh
@@ -860,18 +907,26 @@ onBeforeUnmount(() => {
             <div class="pub-mode-row">
               <label class="pub-radio">
                 <input v-model="publishMode" type="radio" value="draft" :disabled="publishing" />
-                <span>{{ isZh ? '仅存为草稿箱（推荐，可先预览防风控）' : 'Save to Drafts (Recommended)' }}</span>
+                <span>{{ t('publish.modeDraft') }}</span>
               </label>
               <label class="pub-radio">
                 <input v-model="publishMode" type="radio" value="publish" :disabled="publishing" />
-                <span>{{ isZh ? '立即正式发布' : 'Publish Immediately' }}</span>
+                <span>{{ t('publish.modePublish') }}</span>
               </label>
             </div>
 
             <label class="pub-check">
               <input v-model="writeBackFrontmatter" type="checkbox" :disabled="publishing" />
-              <span>{{ isZh ? '发布成功后将文章 ID 与链接记录到笔记 Frontmatter' : 'Record post ID & URL in note Frontmatter after publishing' }}</span>
+              <span>{{ t('publish.writeBackFrontmatter') }}</span>
             </label>
+
+            <!-- #989 — Universal real-time login guidance banner for all Unzoo publishers -->
+            <div v-if="loginWaitBanner && publishing" class="pub-login-banner" role="status">
+              <strong class="pub-login-banner__title">
+                {{ t('publish.loginWaitTitle', { name: loginWaitBanner.platform }) }}
+              </strong>
+              <p class="pub-login-banner__desc">{{ t('publish.loginWaitDesc') }}</p>
+            </div>
 
             <!-- Progress -->
             <div v-if="publishing || progressPercent > 0" class="pub-progress">
@@ -889,50 +944,76 @@ onBeforeUnmount(() => {
               <div
                 v-for="item in batchStates"
                 :key="item.key"
-                class="pub-batch-row"
+                class="pub-batch-row-wrap"
                 :class="`pub-batch-row--${item.status}`"
               >
-                <div class="pub-batch-row__info">
-                  <span class="pub-step-badge" :class="item.status === 'success' ? 'pub-step-badge--ok' : item.status === 'failed' ? 'pub-step-badge--failed' : 'pub-step-badge--skipped'">
-                    {{
-                      item.status === 'queued'
-                        ? (isZh ? '排队' : 'QUEUED')
-                        : item.status === 'running'
-                          ? `${item.percent}%`
-                          : item.status === 'success'
-                            ? (isZh ? '成功' : 'OK')
-                            : (isZh ? '失败' : 'FAIL')
-                    }}
-                  </span>
-                  <strong>{{ item.name }}</strong>
-                  <span class="pub-step-detail">{{ item.message }}</span>
+                <div class="pub-batch-row">
+                  <div class="pub-batch-row__info">
+                    <span class="pub-step-badge" :class="item.status === 'success' ? 'pub-step-badge--ok' : item.status === 'failed' ? 'pub-step-badge--failed' : 'pub-step-badge--skipped'">
+                      {{
+                        item.status === 'queued'
+                          ? (isZh ? '排队' : 'QUEUED')
+                          : item.status === 'running'
+                            ? `${item.percent}%`
+                            : item.status === 'success'
+                              ? (isZh ? '成功' : 'OK')
+                              : (isZh ? '失败' : 'FAIL')
+                      }}
+                    </span>
+                    <strong>{{ item.name }}</strong>
+                    <span class="pub-step-detail">{{ item.message }}</span>
+                  </div>
+                  <div class="pub-batch-row__actions">
+                    <button
+                      v-if="item.result?.channel === 'fallback'"
+                      type="button"
+                      class="pub-btn"
+                      @click="copyFallbackForRow(item.key)"
+                    >
+                      {{ t('publish.copyBodyBtn') }}
+                    </button>
+                    <button
+                      v-if="item.result?.diagnosticReport && item.status === 'failed'"
+                      type="button"
+                      class="pub-btn"
+                      @click="copyDiagnosticLog(item.result.diagnosticReport)"
+                    >
+                      {{ t('publish.copyLogBtn') }}
+                    </button>
+                    <button
+                      v-if="item.result?.url"
+                      type="button"
+                      class="pub-btn"
+                      @click="openExternalLink(item.result.url!)"
+                    >
+                      {{ isZh ? '打开 →' : 'Open →' }}
+                    </button>
+                    <button
+                      v-if="item.status === 'failed' && !publishing"
+                      type="button"
+                      class="pub-btn"
+                      @click="retrySinglePlatform(item.key)"
+                    >
+                      {{ t('publish.retryBtn') }}
+                    </button>
+                  </div>
                 </div>
-                <div class="pub-batch-row__actions">
-                  <button
-                    v-if="item.result?.channel === 'fallback'"
-                    type="button"
-                    class="pub-btn"
-                    @click="copyFallbackForRow(item.key)"
-                  >
-                    {{ isZh ? '复制正文' : 'Copy' }}
-                  </button>
-                  <button
-                    v-if="item.result?.url"
-                    type="button"
-                    class="pub-btn"
-                    @click="openExternalLink(item.result.url!)"
-                  >
-                    {{ isZh ? '打开 →' : 'Open →' }}
-                  </button>
-                  <button
-                    v-if="item.status === 'failed' && !publishing"
-                    type="button"
-                    class="pub-btn"
-                    @click="retrySinglePlatform(item.key)"
-                  >
-                    {{ isZh ? '重试' : 'Retry' }}
+                <div v-if="item.status === 'failed' && item.result?.configHint" class="pub-hint-row">
+                  <span>{{ item.result.configHint }}</span>
+                  <button type="button" class="pub-link-btn" :disabled="publishing" @click="openPluginSettings">
+                    {{ t('publish.checkConfigBtn') }}
                   </button>
                 </div>
+                <details
+                  v-if="item.result?.logs && item.result.logs.length > 0 && item.status === 'failed'"
+                  class="pub-log-details"
+                >
+                  <summary class="pub-log-details__summary">
+                    {{ t('publish.diagnosticLogTitle', { count: item.result.logs.length }) }}
+                  </summary>
+                  <p class="pub-log-details__note">{{ t('publish.diagnosticRedactedNote') }}</p>
+                  <pre class="pub-log-pre">{{ item.result.diagnosticReport }}</pre>
+                </details>
               </div>
             </div>
 
@@ -940,15 +1021,28 @@ onBeforeUnmount(() => {
             <div v-if="publishResult && batchStates.length <= 1" class="pub-result" :class="publishResult.success ? 'pub-result--ok' : 'pub-result--err'">
               <div class="pub-result__head">
                 <strong>{{ publishResult.message }}</strong>
-                <button
-                  v-if="publishResult.url"
-                  type="button"
-                  class="pub-btn pub-btn--primary"
-                  @click="openExternalLink(publishResult.url!)"
-                >
-                  {{ isZh ? '在浏览器打开 →' : 'Open in Browser →' }}
-                </button>
+                <div class="pub-batch-row__actions">
+                  <button
+                    v-if="!publishResult.success && !publishResult.cancelled && !publishing"
+                    type="button"
+                    class="pub-btn"
+                    @click="openPluginSettings"
+                  >
+                    {{ t('publish.checkConfigBtn') }}
+                  </button>
+                  <button
+                    v-if="publishResult.url"
+                    type="button"
+                    class="pub-btn pub-btn--primary"
+                    @click="openExternalLink(publishResult.url!)"
+                  >
+                    {{ t('publish.openInBrowser') }}
+                  </button>
+                </div>
               </div>
+              <p v-if="!publishResult.success && publishResult.configHint" class="pub-hint-text">
+                {{ publishResult.configHint }}
+              </p>
               <ul v-if="publishResult.steps && publishResult.steps.length > 0" class="pub-steps">
                 <li v-for="(st, idx) in publishResult.steps" :key="idx">
                   <span class="pub-step-badge" :class="`pub-step-badge--${st.status}`">{{ st.status }}</span>
@@ -956,16 +1050,38 @@ onBeforeUnmount(() => {
                   <span v-if="st.detail" class="pub-step-detail">{{ st.detail }}</span>
                 </li>
               </ul>
+              <details
+                v-if="publishResult.logs && publishResult.logs.length > 0"
+                class="pub-log-details"
+                :open="!publishResult.success && !publishResult.cancelled"
+              >
+                <summary class="pub-log-details__summary">
+                  <span>{{ t('publish.diagnosticLogTitle', { count: publishResult.logs.length }) }}</span>
+                </summary>
+                <div class="pub-log-details__bar">
+                  <span class="pub-log-details__note">{{ t('publish.diagnosticRedactedNote') }}</span>
+                  <button
+                    v-if="publishResult.diagnosticReport"
+                    type="button"
+                    class="pub-btn"
+                    data-testid="publish-copy-log-btn"
+                    @click="copyDiagnosticLog(publishResult.diagnosticReport)"
+                  >
+                    {{ t('publish.copyLogBtn') }}
+                  </button>
+                </div>
+                <pre class="pub-log-pre">{{ publishResult.diagnosticReport }}</pre>
+              </details>
             </div>
           </template>
         </div>
 
         <footer class="pub-footer">
           <button v-if="publishing" type="button" class="pub-btn" @click="cancelPublish">
-            {{ isZh ? '取消发布' : 'Cancel' }}
+            {{ t('publish.cancel') }}
           </button>
           <button v-else type="button" class="pub-btn" @click="open = false">
-            {{ isZh ? '关闭' : 'Close' }}
+            {{ t('publish.close') }}
           </button>
           <button
             v-if="publisherOptions.length > 0"
@@ -976,14 +1092,14 @@ onBeforeUnmount(() => {
           >
             {{
               publishing
-                ? (isZh ? '发布中…' : 'Publishing…')
+                ? t('publish.publishing')
                 : selectedOptions.length > 1
                   ? publishMode === 'draft'
-                    ? (isZh ? `一键推送到 ${selectedOptions.length} 个平台草稿箱` : `Send Draft to ${selectedOptions.length} Platforms`)
-                    : (isZh ? `一键发布到 ${selectedOptions.length} 个平台` : `Publish to ${selectedOptions.length} Platforms`)
+                    ? t('publish.sendDraftBatchBtn', { count: selectedOptions.length })
+                    : t('publish.publishBatchBtn', { count: selectedOptions.length })
                   : publishMode === 'draft'
-                    ? (isZh ? `推送到 ${activeOption?.publisher.name || ''} 草稿箱` : `Send Draft to ${activeOption?.publisher.name || ''}`)
-                    : (isZh ? `立即发布到 ${activeOption?.publisher.name || ''}` : `Publish to ${activeOption?.publisher.name || ''}`)
+                    ? t('publish.sendDraftBtn', { name: activeOption?.publisher.name || '' })
+                    : t('publish.publishNowBtn', { name: activeOption?.publisher.name || '' })
             }}
           </button>
         </footer>
@@ -1356,22 +1472,118 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 6px;
 }
-.pub-batch-row {
+.pub-batch-row-wrap {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  flex-direction: column;
+  gap: 6px;
   padding: 7px 10px;
   border-radius: 7px;
   border: 1px solid var(--border);
   background: var(--bg-elev, var(--fill-1));
   font-size: 12px;
 }
+.pub-batch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
 .pub-batch-row--success {
   border-color: rgba(34, 197, 94, 0.45);
 }
 .pub-batch-row--failed {
   border-color: rgba(239, 68, 68, 0.45);
+}
+.pub-login-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--r-md, 8px);
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.pub-login-banner__title {
+  color: var(--accent-text, var(--accent));
+  font-size: 13px;
+}
+.pub-login-banner__desc {
+  margin: 0;
+  color: var(--text-2, var(--text-muted));
+}
+.pub-warn-box__body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+.pub-warn-box__list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.pub-hint-text {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.5;
+}
+.pub-hint-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-2);
+  padding-top: 4px;
+  border-top: 1px dashed var(--border);
+}
+.pub-log-details {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  font-size: 11.5px;
+}
+.pub-log-details__summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text-2);
+  user-select: none;
+}
+.pub-log-details__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 6px 0;
+  flex-wrap: wrap;
+}
+.pub-log-details__note {
+  margin: 4px 0;
+  font-size: 11px;
+  color: var(--text-2);
+}
+.pub-log-pre {
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+  line-height: 1.45;
+  max-height: 200px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: text;
 }
 .pub-batch-row__info {
   display: flex;

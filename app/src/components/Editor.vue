@@ -38,7 +38,7 @@ import { computeAutoCloseFence, filterFenceLanguages, isInsideFenceBefore, match
 import { vim, Vim, getCM } from '@replit/codemirror-vim';
 import { cmThemeFor, mermaidThemeFor, activeLineExtension } from '../lib/themes';
 import { registerPlainSelectionGetter } from '../lib/plain-selection';
-import { renderPlainVisibleMarkers, renderPlainMirror } from '../lib/plain-markers';
+import { applyTableCellMarkers, renderPlainVisibleMarkers, renderPlainMirror } from '../lib/plain-markers';
 import {
   parseClosedCodeFence,
   rebuildCodeFenceBody,
@@ -81,7 +81,7 @@ import {
   type EditorCommand,
 } from '../lib/editor-commands';
 import { CursorHistoryQueue } from '../lib/cursor-history';
-import { caretRowInfo, caretTopPx, caretPointPx, lastVisualRowStart, firstVisualRowEnd, measureLineHeights, offsetAtPoint, selectionBoxPx } from '../lib/textarea-metrics';
+import { caretRowInfo, caretTopPx, caretPointPx, lastVisualRowStart, firstVisualRowEnd, measureLineHeights, offsetAtPoint, selectionBoxPx, selectionClientRects } from '../lib/textarea-metrics';
 import {
   safeCursorLineBoundaryBackward,
   safeSelectLineBoundaryBackward,
@@ -96,9 +96,12 @@ import { useTabsStore } from '../stores/tabs';
 import { useSettingsStore, buildEditorFontStack, themeFamily } from '../stores/settings';
 import { useToastsStore } from '../stores/toasts';
 import { useWorkspaceStore } from '../stores/workspace';
+import { usePhoneStore } from '../stores/phone';
+import { isNarrowViewport } from '../composables/useViewport';
 import type { Tab } from '../types';
 import { livePreviewExtension, richHighlightOnly } from '../lib/cm-live-preview';
 import { liveEditExtension, setLiveEditCodeRunConfig, setLiveEditCopyLabel } from '../lib/cm-live-render';
+import { inlineMathSyntax } from '../lib/cm-inline-math';
 import { pdfPageBreaksExtension } from '../lib/pdf-page-breaks';
 import {
   liveBlocksExtension,
@@ -115,6 +118,7 @@ import {
   execClipboardActionInActiveTableCell,
   requestTableCellFocus,
   resetBlockFoldOverridesEffect,
+  getNoteEmbedSelectedText,
   type DomTableEditorHandle,
 } from '../lib/cm-live-blocks';
 import { installStableTextMetrics } from '../lib/cm-stable-scroll';
@@ -177,12 +181,13 @@ import { useRenderDepsVersion } from '../composables/useRenderDepsVersion';
 import { attachCodeCopyButtons, setAllCodeBlocksFolded } from '../lib/code-copy';
 import { plantumlSvgUrl } from '../lib/plantuml';
 import { stableClickSelection } from '../lib/cm-stable-click';
+import { isPointInDomSelection, isPointInRects, isTextareaMirrorRange, reliableTextDragExtension } from '../lib/cm-text-drag';
 import { focusCodeMirrorWithoutScroll, preservePointerFocusScroll } from '../lib/cm-preserve-focus';
 import { cjkDoubleClickSelection } from '../lib/cm-cjk-dblclick';
 import { installSvgImageFallbacks, rewriteImageUrls } from '../lib/image-resolve';
 import { computeMinimalTextChange, findNearestAnchorLine } from '../lib/external-reload-scroll';
 import { SLASH_BLOCKS, filterBlocks, expandSnippet, indentExpandedSnippet, slashCategoryTitle, type SlashCategory } from '../lib/slash-blocks';
-import { classifyProseLineText, convertLineBlockType, type BlockConvertTarget, type DetectedBlockKind } from '../lib/block-switcher';
+import { classifyProseLineText, convertLineBlockType, shouldAllowHoverBlockBadge, type BlockConvertTarget, type DetectedBlockKind } from '../lib/block-switcher';
 import BlockTypeMenu from './BlockTypeMenu.vue';
 import { useAgentPanelStore } from '../stores/agentPanel';
 import { useWorkspaceIndexStore } from '../stores/workspaceIndex';
@@ -299,6 +304,7 @@ const emit = defineEmits<{
 const tabs = useTabsStore();
 const settings = useSettingsStore();
 const workspace = useWorkspaceStore();
+const phone = usePhoneStore();
 const workspaceIndex = useWorkspaceIndexStore();
 const agentPanelStore = useAgentPanelStore();
 const toasts = useToastsStore();
@@ -1257,7 +1263,7 @@ function plainTocFingerprint(source: string): string {
   return `${sig.length}:${(hash >>> 0).toString(36)}`;
 }
 
-const PLAIN_RENDER_CACHE_MAX = 4000;
+const PLAIN_RENDER_CACHE_MAX = 1000;
 function putPlainRenderCache(key: string, html: string): void {
   if (plainRenderCache.has(key)) plainRenderCache.delete(key);
   plainRenderCache.set(key, html);
@@ -1361,7 +1367,20 @@ async function processPlainLiveRenderedBlocks(onlyBlockIndex?: number) {
     // new `<table>` DOM is immediately re-bound (and the previous handle's
     // listeners are torn down via `destroy()` instead of stacking!).
     const bindKey = `${block.start}:${textEnd}:d${renderDepsVersion.value}:${block.text}`;
-    if (renderEl.dataset.tableBoundKey === bindKey) continue;
+    const wantMarkers = settings.alwaysShowMarkers ? '1' : '0';
+    const hasMarkers = renderEl.dataset.tableMarkersApplied === '1' ? '1' : '0';
+    if (renderEl.dataset.tableBoundKey === bindKey && hasMarkers === wantMarkers) continue;
+    // Never tear down or mutate an actively edited table cell mid-edit.
+    if (renderEl.querySelector('.cm-live-table__cell--editing')) continue;
+    if (settings.alwaysShowMarkers) {
+      applyTableCellMarkers(renderEl, parseTable(block.text));
+      renderEl.dataset.tableMarkersApplied = '1';
+    } else if (renderEl.dataset.tableMarkersApplied === '1') {
+      // Restore cached pure renderMarkdown HTML when alwaysShowMarkers toggles true -> false
+      // because Vue's v-html patch skips rewriting identical block.html strings.
+      renderEl.innerHTML = block.html;
+      delete renderEl.dataset.tableMarkersApplied;
+    }
     plainTableHandles.get(renderEl)?.destroy();
     plainTableHandles.delete(renderEl);
     renderEl.dataset.tableBoundKey = bindKey;
@@ -1369,6 +1388,7 @@ async function processPlainLiveRenderedBlocks(onlyBlockIndex?: number) {
       source: block.text,
       from: block.start,
       to: textEnd,
+      filePath: props.tab.filePath ?? undefined,
       isReadOnly: () => false,
       commitMarkdown: (markdown, nextFocus) => {
         const nextCaret = nextFocus
@@ -1416,7 +1436,7 @@ async function processPlainLiveRenderedBlocks(onlyBlockIndex?: number) {
         renderEl.addEventListener('mousedown', (ev: MouseEvent) => {
           if (ev.button !== 0) return;
           const target = ev.target as Element | null;
-          if (target?.closest?.('a')) return;
+          if (target?.closest?.('a') && !target.closest('.cm-live-table__cell--editing')) return;
           const cell = target?.closest?.('th, td') as HTMLTableCellElement | null;
           const currentHandle = plainTableHandles.get(renderEl);
           const beginState = cell ? currentHandle?.begin(ev, cell) : false;
@@ -1971,7 +1991,8 @@ function onPlainTextareaMouseUp(event: MouseEvent) {
   ) {
     const match = findMarkdownLinkAt(el.value, el.selectionStart ?? 0);
     if (match) {
-      openMarkdownHref(match.href, props.tab.filePath, match.wikilink);
+      const paneId = (el.closest('[data-pane-id]') as HTMLElement | null)?.dataset.paneId;
+      openMarkdownHref(match.href, props.tab.filePath, match.wikilink, paneId);
     }
   }
 }
@@ -2645,9 +2666,14 @@ function handlePlainInput(event: Event) {
 
 // ---- Plain editor: document-level undo/redo (the WebView2-safe textarea path
 // has no CodeMirror history). Snapshots are the whole document + an absolute
-// caret offset, with rapid edits coalesced into one step. ----
+// caret offset, with rapid edits coalesced into one step and bounded by total
+// character budget so editing a large file cannot retain >100 MB in RAM. ----
 type PlainSnapshot = { content: string; caret: number };
+const PLAIN_UNDO_MAX_ENTRIES = 150;
+const PLAIN_UNDO_MAX_CHARS = 16_000_000;
+const PLAIN_UNDO_MIN_KEEP = 10;
 const plainUndoStack: PlainSnapshot[] = [];
+let plainUndoChars = 0;
 let plainRedoStack: PlainSnapshot[] = [];
 let plainHistoryTs = 0;
 
@@ -2662,6 +2688,31 @@ function plainAbsoluteCaret(): number {
   return el ? el.selectionStart ?? el.value.length : plainText.value.length;
 }
 
+function pushPlainUndo(snap: PlainSnapshot) {
+  plainUndoStack.push(snap);
+  plainUndoChars += snap.content.length;
+  while (
+    plainUndoStack.length > PLAIN_UNDO_MAX_ENTRIES ||
+    (plainUndoStack.length > PLAIN_UNDO_MIN_KEEP && plainUndoChars > PLAIN_UNDO_MAX_CHARS)
+  ) {
+    const dropped = plainUndoStack.shift();
+    if (dropped) plainUndoChars = Math.max(0, plainUndoChars - dropped.content.length);
+  }
+}
+
+function popPlainUndo(): PlainSnapshot | undefined {
+  const item = plainUndoStack.pop();
+  if (item) plainUndoChars = Math.max(0, plainUndoChars - item.content.length);
+  return item;
+}
+
+function clearPlainUndoHistory() {
+  plainUndoStack.length = 0;
+  plainUndoChars = 0;
+  plainRedoStack = [];
+  plainHistoryTs = 0;
+}
+
 function recordPlainHistory() {
   const now = Date.now();
   const top = plainUndoStack[plainUndoStack.length - 1];
@@ -2674,8 +2725,7 @@ function recordPlainHistory() {
     plainHistoryTs = now;
     return;
   }
-  plainUndoStack.push({ content: plainText.value, caret: plainAbsoluteCaret() });
-  if (plainUndoStack.length > 300) plainUndoStack.shift();
+  pushPlainUndo({ content: plainText.value, caret: plainAbsoluteCaret() });
   plainRedoStack = [];
   plainHistoryTs = now;
 }
@@ -2708,11 +2758,12 @@ function plainUndo() {
     plainUndoStack.length &&
     plainUndoStack[plainUndoStack.length - 1].content === plainText.value
   ) {
-    plainUndoStack.pop();
+    popPlainUndo();
   }
   if (!plainUndoStack.length) return;
   plainRedoStack.push({ content: plainText.value, caret: plainAbsoluteCaret() });
-  const prev = plainUndoStack.pop() as PlainSnapshot;
+  if (plainRedoStack.length > PLAIN_UNDO_MAX_ENTRIES) plainRedoStack.shift();
+  const prev = popPlainUndo() as PlainSnapshot;
   plainHistoryTs = 0;
   applyPlainContent(prev.content, prev.caret);
 }
@@ -2725,7 +2776,7 @@ function plainRedo() {
     plainRedoStack.pop();
   }
   if (!plainRedoStack.length) return;
-  plainUndoStack.push({ content: plainText.value, caret: plainAbsoluteCaret() });
+  pushPlainUndo({ content: plainText.value, caret: plainAbsoluteCaret() });
   const next = plainRedoStack.pop() as PlainSnapshot;
   plainHistoryTs = 0;
   applyPlainContent(next.content, next.caret);
@@ -3740,8 +3791,18 @@ function computePlainTabEdit(
  */
 function plainModLetter(event: KeyboardEvent): string {
   const raw = event.key;
-  if (raw && raw !== 'Process' && event.keyCode !== 229 && raw.length === 1) {
-    return raw.toLowerCase();
+  if (raw && raw !== 'Process' && event.keyCode !== 229) {
+    if (/^[a-zA-Z]$/.test(raw)) return raw.toLowerCase();
+    // #1004 — Non-Latin keyboard layouts (Cyrillic, Greek, Hebrew, Arabic…)
+    // emit localized glyphs in `event.key` while `event.code` stays `Key*`.
+    if (/^Key[A-Z]$/.test(event.code)) {
+      const isAltGraph =
+        typeof event.getModifierState === 'function' &&
+        event.getModifierState('AltGraph') &&
+        !event.metaKey;
+      if (!isAltGraph) return layoutLetterForCode(event.code).toLowerCase();
+    }
+    if (raw.length === 1) return raw.toLowerCase();
   }
   if ((raw === 'Process' || event.keyCode === 229) && /^Key[A-Z]$/.test(event.code)) {
     return layoutLetterForCode(event.code).toLowerCase();
@@ -3860,11 +3921,11 @@ function clearStrayDocumentSelection(keep: HTMLElement): void {
   try {
     const sel = window.getSelection?.();
     if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
-    const anchor = sel.anchorNode;
-    // A range anchored inside the field itself is the harmless mirror of the
-    // textarea's own selection; anything else is a page-level selection that
-    // shouldn't be there.
-    if (anchor && keep.contains(anchor) && anchor !== keep) return;
+    // Preserve ranges owned by `keep` itself or Chromium/WebView2's
+    // parent-anchored mirror of a `<textarea>` selection so native drag-out
+    // never loses the selection, while still stripping stray selections in
+    // other panes/blocks (#189/#210).
+    if (isTextareaMirrorRange(sel.getRangeAt(0), keep)) return;
     sel.removeAllRanges();
   } catch {
     /* getSelection unavailable — nothing to clear */
@@ -4646,6 +4707,14 @@ function plainDocOffsetAtPoint(x: number, y: number): { abs: number; block: numb
 let plainDrag: { abs: number; block: number; x: number; y: number; moved: boolean; gap: number | null } | null = null;
 let plainSwallowClick = false;
 
+function cancelPlainDrag() {
+  plainDrag = null;
+  window.removeEventListener('mousemove', onPlainDragMove);
+  window.removeEventListener('mouseup', onPlainDragEnd);
+  window.removeEventListener('dragstart', cancelPlainDrag, true);
+  window.removeEventListener('blur', cancelPlainDrag);
+}
+
 function onPlainLiveHostMouseDown(event: MouseEvent) {
   const host = plainLiveHost.value;
   if (!host || event.button !== 0) return;
@@ -4661,12 +4730,35 @@ function onPlainLiveHostMouseDown(event: MouseEvent) {
   if (maybeSelectPlainParagraph(event, clicks)) return;
   if (maybeExtendPlainSelectionByClick(event)) return;
   if (event.shiftKey || plainSelectAll.value) return;
+  // Pressing inside an existing selection (active textarea or rendered block
+  // text) may start a native cross-app text drag — do not arm multi-block
+  // range selection over it.
+  if (
+    target instanceof HTMLTextAreaElement &&
+    (target.selectionStart ?? 0) !== (target.selectionEnd ?? 0)
+  ) {
+    const selStart = Math.min(target.selectionStart ?? 0, target.selectionEnd ?? 0);
+    const selEnd = Math.max(target.selectionStart ?? 0, target.selectionEnd ?? 0);
+    let insideTextareaSel = false;
+    try {
+      const rects = selectionClientRects(target, target.value, selStart, selEnd);
+      insideTextareaSel = isPointInRects(rects, event.clientX, event.clientY, 2, 3);
+    } catch {
+      insideTextareaSel = false;
+    }
+    if (insideTextareaSel) return;
+  }
+  if (isPointInDomSelection(event.clientX, event.clientY, host)) {
+    return;
+  }
   const start = plainDocOffsetAtPoint(event.clientX, event.clientY);
   const onGap = target === host;
   if (start) {
     plainDrag = { ...start, x: event.clientX, y: event.clientY, moved: false, gap: onGap ? start.block : null };
     window.addEventListener('mousemove', onPlainDragMove);
     window.addEventListener('mouseup', onPlainDragEnd);
+    window.addEventListener('dragstart', cancelPlainDrag, true);
+    window.addEventListener('blur', cancelPlainDrag);
   }
   if (!onGap) return;
   // Keep the host from taking focus and the browser from starting a text
@@ -4685,10 +4777,8 @@ function onPlainDragMove(event: MouseEvent) {
 }
 
 function onPlainDragEnd(event: MouseEvent) {
-  window.removeEventListener('mousemove', onPlainDragMove);
-  window.removeEventListener('mouseup', onPlainDragEnd);
   const drag = plainDrag;
-  plainDrag = null;
+  cancelPlainDrag();
   if (!drag) return;
   if (!drag.moved) {
     if (drag.gap != null) {
@@ -5110,6 +5200,7 @@ const editorCtx = ref<{
   y: number;
   hasSelection: boolean;
   selectTable: boolean;
+  canCopy: boolean;
   hasImage: boolean;
   imageDims?: { width: number; height: number; naturalWidth: number; naturalHeight: number } | null;
   spell: EditorMenuSpell | null;
@@ -5131,12 +5222,31 @@ let ctxTableSession:
   | { kind: 'cell'; session: NonNullable<ReturnType<typeof getActiveTableCellSession>> }
   | null = null;
 let ctxTableTextRange: { from: number; to: number } | null = null;
+// #990 — Selected plain text inside a rendered `![[...]]` note embed card,
+// captured before right-click focus shifts can collapse the DOM selection.
+let ctxSavedEmbedText = '';
+let ctxEmbedSelectedText = '';
 
-/** Right mousedown: remember the textarea selection before anything can
- *  collapse it (on WebView2 a textarea selection is mirrored into the page
- *  selection, and page-selection cleanup used to wipe it on right-click). */
+function clearEditorCtxState() {
+  editorCtx.value = null;
+  ctxSpell = null;
+  ctxLt = null;
+  ctxTextarea = null;
+  ctxImage = null;
+  ctxSavedRange = null;
+  ctxSavedEmbedText = '';
+  ctxEmbedSelectedText = '';
+}
+
+/** Right mousedown: remember the textarea / embed selection before anything can
+ *  collapse it (on WebView2 a textarea or DOM selection can be wiped on right-click). */
 function onEditorMouseDownCapture(event: MouseEvent) {
   if (event.button !== 2) return;
+  const target = event.target instanceof Element ? event.target : null;
+  const inEmbedCard =
+    !(event.target instanceof HTMLTextAreaElement) &&
+    Boolean(target?.closest('.cm-live-block--note-embed, .md-note-embed-card'));
+  ctxSavedEmbedText = inEmbedCard ? getNoteEmbedSelectedText() : '';
   const el = event.target;
   if (el instanceof HTMLTextAreaElement) {
     ctxSavedRange = { el, start: el.selectionStart ?? 0, end: el.selectionEnd ?? 0 };
@@ -5178,12 +5288,25 @@ async function onEditorContextMenu(event: MouseEvent) {
       ctxTableTextRange = { from: hit.from, to: hit.to };
     }
   }
+  // #990 — Capture active text selection strictly when right-clicking inside a
+  // `![[...]]` note embed card (never hijack a textarea/editor right-click with
+  // a stale embed selection, and keep Cut / AI Rewrite disabled on read-only embeds).
+  const inEmbedCard =
+    !(event.target instanceof HTMLTextAreaElement) &&
+    Boolean(target?.closest('.cm-live-block--note-embed, .md-note-embed-card'));
+  const embedSelectedText = inEmbedCard
+    ? (getNoteEmbedSelectedText() || ctxSavedEmbedText)
+    : '';
+  ctxSavedEmbedText = '';
   // #376 — where to look for a misspelled word: the line under the pointer,
   // the pointer's offset in it, and where that line starts in the editor.
   let spellProbe: { el: HTMLTextAreaElement | null; line: string; offset: number; base: number; selFrom: number; selTo: number } | null = null;
   const spellOn = props.spellCheck || settings.spellcheckEnabled;
   let ltHit: LtHit | null = null;
-  if (!usePlainWindowsEditor) {
+  if (inEmbedCard) {
+    hasSelection = false;
+    ctxTextarea = null;
+  } else if (!usePlainWindowsEditor) {
     hasSelection = !!view && !view.state.selection.main.empty;
     ctxTextarea = null;
     const pos = view ? view.posAtCoords({ x: event.clientX, y: event.clientY }) : null;
@@ -5276,11 +5399,13 @@ async function onEditorContextMenu(event: MouseEvent) {
         };
       })()
     : null;
+  ctxEmbedSelectedText = embedSelectedText;
   editorCtx.value = {
     x: event.clientX,
     y: event.clientY,
     hasSelection: hasSelection || !!ctxTableSession,
     selectTable,
+    canCopy: hasSelection || embedSelectedText.length > 0,
     hasImage: !!ctxImage,
     imageDims,
     spell,
@@ -5290,12 +5415,8 @@ async function onEditorContextMenu(event: MouseEvent) {
 /** Replace the right-clicked misspelling with `word` (#376) — one undoable
  *  edit, through the same channels as typing on each editor path. */
 function onEditorMenuReplace(word: string) {
-  editorCtx.value = null;
   const target = ctxSpell;
-  ctxSpell = null;
-  ctxLt = null;
-  ctxTextarea = null;
-  ctxImage = null;
+  clearEditorCtxState();
   if (!target) return;
   if (!target.el) {
     const v = view;
@@ -5319,10 +5440,8 @@ function onEditorMenuReplace(word: string) {
 }
 
 async function onEditorMenuAddWord(word: string) {
-  editorCtx.value = null;
-  ctxSpell = null;
   const lt = ctxLt;
-  ctxLt = null;
+  clearEditorCtxState();
   try {
     if (lt) await ltAddWord(word);
     else await addToSpellDict(word);
@@ -5334,10 +5453,8 @@ async function onEditorMenuAddWord(word: string) {
 
 /** LanguageTool: ignore this match (session) or switch its rule off. */
 function onEditorMenuLtIgnore(disableRule: boolean) {
-  editorCtx.value = null;
-  ctxSpell = null;
   const lt = ctxLt;
-  ctxLt = null;
+  clearEditorCtxState();
   if (!lt) return;
   if (disableRule) ltDisableRule(lt.match.ruleId);
   else ltIgnore(lt.match, lt.text);
@@ -5366,12 +5483,8 @@ async function readClipboard(): Promise<string> {
 }
 
 function onEditorMenuResizeImage(size: string) {
-  editorCtx.value = null;
-  ctxSpell = null;
-  ctxLt = null;
   const img = ctxImage;
-  ctxImage = null;
-  ctxTextarea = null;
+  clearEditorCtxState();
   if (!img) return;
   if (!usePlainWindowsEditor) {
     const v = view;
@@ -5423,6 +5536,8 @@ async function onEditorMenuAction(id: EditorMenuAction) {
   const selectTable = editorCtx.value?.selectTable ?? false;
   editorCtx.value = null;
   ctxSpell = null;
+  const embedText = ctxEmbedSelectedText;
+  ctxEmbedSelectedText = '';
   if (id === 'copyImage') {
     const img = ctxImage;
     ctxImage = null;
@@ -5464,6 +5579,11 @@ async function onEditorMenuAction(id: EditorMenuAction) {
       const text = id === 'cut' ? session.cut() : session.copyText();
       await writeClipboard(text);
     }
+    return;
+  }
+  // #990 — Right-click Copy on selected text inside a `![[...]]` note embed card.
+  if (id === 'copy' && embedText) {
+    await writeClipboard(embedText);
     return;
   }
   // #913 — Support context-menu clipboard actions inside rendered DOM table
@@ -5742,7 +5862,7 @@ function markdownExt() {
         base: markdownLanguage,
         codeLanguages,
         addKeymap: true,
-        extensions: [cjkFriendlyEmphasis],
+        extensions: [cjkFriendlyEmphasis, inlineMathSyntax],
       }),
     }),
     listRenumberFilter,
@@ -5928,6 +6048,7 @@ function richExtensionsFor(tab: Tab) {
           // and fold their source code.
           keepSource: () => !settings.collapseBlockSource,
           pureWysiwyg: () => settings.hideActiveLineMarkers && !settings.alwaysShowMarkers,
+          showMarkers: () => settings.alwaysShowMarkers,
           chartClickToZoom: () => settings.chartClickToZoom,
           getBoardStrings: () => ({
             loading: t('whiteboard.loading'),
@@ -6211,6 +6332,10 @@ function buildExtensions() {
         : [],
     ),
     sessionRestoreExtension(props.tab.id),
+    // Keep native cross-app drag-and-drop of selected text reliable across
+    // `drawSelection()` line-height padding and brisk drags without breaking
+    // stationary click-to-deselect.
+    reliableTextDragExtension(),
     // #167 — clicks during async widget renders (post tab-switch) must not
     // turn into phantom multi-line selections when the layout shifts.
     stableClickSelection(),
@@ -6268,7 +6393,8 @@ function buildExtensions() {
         if (pos == null) return false;
         const match = findMarkdownLinkAt(v.state.doc.toString(), pos);
         if (!match) return false;
-        if (openMarkdownHref(match.href, props.tab.filePath, match.wikilink)) {
+        const paneId = (v.dom.closest('[data-pane-id]') as HTMLElement | null)?.dataset.paneId;
+        if (openMarkdownHref(match.href, props.tab.filePath, match.wikilink, paneId)) {
           event.preventDefault();
           return true;
         }
@@ -6535,11 +6661,20 @@ onMounted(() => {
   // Listen for an explicit relayout event and force a re-measure. Used
   // by the search pane toggle (PR #50) and the rs-pane-host stack.
   const onRelayout = () => view?.requestMeasure();
+  const cmScrollDOM = view.scrollDOM;
+  const onBlockBadgeScroll = () => clearHoveredBlockBadge();
+  const onBlockBadgeVisibility = () => {
+    if (document.visibilityState === 'hidden') clearHoveredBlockBadge();
+  };
+  cmScrollDOM.addEventListener('scroll', onBlockBadgeScroll, { passive: true });
+  document.addEventListener('visibilitychange', onBlockBadgeVisibility);
   window.addEventListener('solomd:relayout', onRelayout);
   window.addEventListener('solomd:flush-content-sync', flushContentSync);
   const prevCleanup = cleanupRelayout;
   cleanupRelayout = () => {
     prevCleanup?.();
+    cmScrollDOM.removeEventListener('scroll', onBlockBadgeScroll);
+    document.removeEventListener('visibilitychange', onBlockBadgeVisibility);
     window.removeEventListener('solomd:relayout', onRelayout);
     window.removeEventListener('solomd:flush-content-sync', flushContentSync);
   };
@@ -7658,6 +7793,8 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  clearEditorCtxState();
+  clearHoveredBlockBadge();
   mountedEditorsByUid.delete(editorUid);
   if (lastFocusedEditorUid === editorUid) lastFocusedEditorUid = 0;
   window.removeEventListener('solomd:split-hover-line', onSplitHoverFromPreview);
@@ -7673,8 +7810,7 @@ onBeforeUnmount(() => {
     clearTimeout(plainFindInputTimer);
     plainFindInputTimer = null;
   }
-  window.removeEventListener('mousemove', onPlainDragMove);
-  window.removeEventListener('mouseup', onPlainDragEnd);
+  cancelPlainDrag();
   cleanupRelayout?.();
   cleanupTransformCase?.();
   cleanupTransformCase = null;
@@ -8027,9 +8163,7 @@ watch(
       // re-focus — otherwise the new doc shows stale text and can't be typed in.
       plainSelectAll.value = false;
       plainSelectAllPending = false;
-      plainUndoStack.length = 0;
-      plainRedoStack = [];
-      plainHistoryTs = 0;
+      clearPlainUndoHistory();
       closePlainFind();
       // Update plainText first so `plainBlocks` recomputes for the incoming tab,
       // then select the target active block BEFORE syncing DOM to avoid mounting
@@ -8280,6 +8414,7 @@ watch(
   [() => settings.alwaysShowMarkers, () => settings.hideActiveLineMarkers],
   () => {
     view?.dispatch({ effects: richCompartment.reconfigure(richExtensionsFor(props.tab)) });
+    void processPlainLiveRenderedBlocks();
   },
 );
 
@@ -8310,7 +8445,12 @@ watch(
 );
 
 watch(
-  [() => settings.showPdfPageBreaks, () => settings.pdfDefaults, () => settings.language],
+  [
+    () => settings.showPdfPageBreaks,
+    () => settings.pdfDefaults,
+    () => settings.language,
+    () => t('settings.pdfPageBreakLabel'),
+  ],
   () => {
     view?.dispatch({
       effects: pdfPageBreaksCompartment.reconfigure(
@@ -9286,7 +9426,58 @@ function effectiveCssZoom(): number {
   return Number.isFinite(z) && z > 0 ? z : 1;
 }
 
+let lastEditorPointerType = '';
+
+function onEditorHostPointerDown(e: PointerEvent) {
+  markEditorFocused();
+  lastEditorPointerType = e.pointerType || '';
+  if (lastEditorPointerType === 'touch' || lastEditorPointerType === 'pen') {
+    clearHoveredBlockBadge();
+  }
+}
+
+function onEditorHostPointerMove(e: PointerEvent) {
+  if (e.pointerType === 'mouse') lastEditorPointerType = 'mouse';
+}
+
+function clearHoveredBlockBadge() {
+  hoveredBlockBadge.value = null;
+  blockMenuState.value.open = false;
+}
+
+function canShowHoverBlockBadge(e?: MouseEvent): boolean {
+  const supportsFineHover =
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(any-hover: hover) and (any-pointer: fine)').matches
+      : false;
+  const firesTouchEvents =
+    lastEditorPointerType === 'touch' ||
+    Boolean(
+      (e as { sourceCapabilities?: { firesTouchEvents?: boolean } } | undefined)
+        ?.sourceCapabilities?.firesTouchEvents,
+    );
+  return shouldAllowHoverBlockBadge({
+    supportsFineHover,
+    firesTouchEvents,
+    isPhoneNotEditor: isNarrowViewport() && phone.view !== 'editor',
+  });
+}
+
+// #997 — Clear the teleported floating block badge whenever leaving the phone
+// editor screen (which uses v-show and never unmounts Editor.vue), switching
+// tabs, or changing editor view mode.
+watch(
+  [() => phone.view, () => props.tab.id, () => activeEditorViewMode.value],
+  () => {
+    clearHoveredBlockBadge();
+  },
+);
+
 function onCmBlockBadgeMouseMove(e: MouseEvent) {
+  if (!canShowHoverBlockBadge(e)) {
+    clearHoveredBlockBadge();
+    return;
+  }
   if (blockMenuState.value.open) return;
   if (props.tab.language !== 'markdown' || activeEditorViewMode.value === 'edit' || !view || !host.value) {
     hoveredBlockBadge.value = null;
@@ -9337,6 +9528,10 @@ function onCmBlockBadgeMouseMove(e: MouseEvent) {
 }
 
 function onPlainBlockBadgeMouseMove(e: MouseEvent) {
+  if (!canShowHoverBlockBadge(e)) {
+    clearHoveredBlockBadge();
+    return;
+  }
   if (blockMenuState.value.open) return;
   if (props.tab.language !== 'markdown' || !plainLiveEnabled.value || !plainHostEl.value || !plainLiveHost.value) {
     hoveredBlockBadge.value = null;
@@ -9499,6 +9694,18 @@ function scriptApi(method: string, args?: unknown): unknown {
       selectPlainRange(pos, pos, true);
       return true;
     }
+    if (method === 'focus') {
+      markEditorFocused();
+      const target = plainLiveEnabled.value
+        ? (plainBlockEditors.value[plainActiveBlock.value] ?? null)
+        : plainEditor.value;
+      if (target) {
+        target.focus({ preventScroll: true });
+        return true;
+      }
+      focusPlainEditor(true);
+      return false;
+    }
     throw new Error(`Unknown editor method: ${method}`);
   }
   if (!view) throw new Error('Editor is not available');
@@ -9585,6 +9792,11 @@ function scriptApi(method: string, args?: unknown): unknown {
     v.focus();
     return true;
   }
+  if (method === 'focus') {
+    markEditorFocused();
+    focusCodeMirrorWithoutScroll(v);
+    return true;
+  }
   throw new Error(`Unknown editor method: ${method}`);
 }
 
@@ -9614,10 +9826,12 @@ const cls = computed(() => ({
     :class="cls"
     ref="host"
     @focusin="markEditorFocused"
-    @pointerdown="markEditorFocused"
+    @pointerdown="onEditorHostPointerDown"
+    @pointermove.passive="onEditorHostPointerMove"
     @mousemove="onCmBlockBadgeMouseMove"
     @mouseleave="onBlockBadgeMouseLeave"
     @wheel="onBlockBadgeMouseLeave"
+    @mousedown.capture="onEditorMouseDownCapture"
     @contextmenu="onEditorContextMenu"
   ></div>
   <div
@@ -9625,10 +9839,12 @@ const cls = computed(() => ({
     ref="plainHostEl"
     class="plain-host"
     @focusin="markEditorFocused"
-    @pointerdown="markEditorFocused"
+    @pointerdown="onEditorHostPointerDown"
+    @pointermove.passive="onEditorHostPointerMove"
     @mousemove="onPlainBlockBadgeMouseMove"
     @mouseleave="onBlockBadgeMouseLeave"
     @wheel="onBlockBadgeMouseLeave"
+    @scroll.capture="clearHoveredBlockBadge"
     @mousedown.capture="onEditorMouseDownCapture"
     @contextmenu="onEditorContextMenu"
   >
@@ -10037,6 +10253,7 @@ const cls = computed(() => ({
       :y="editorCtx.y"
       :has-selection="editorCtx.hasSelection"
       :select-table="editorCtx.selectTable"
+      :can-copy="editorCtx.canCopy"
       :has-image="editorCtx.hasImage"
       :image-dims="editorCtx.imageDims"
       :spell="editorCtx.spell"
@@ -10046,7 +10263,7 @@ const cls = computed(() => ({
       @add-word="onEditorMenuAddWord"
       @lt-ignore="onEditorMenuLtIgnore(false)"
       @lt-disable-rule="onEditorMenuLtIgnore(true)"
-      @close="editorCtx = null"
+      @close="clearEditorCtxState()"
     />
   </Teleport>
 </template>

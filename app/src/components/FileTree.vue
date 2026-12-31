@@ -11,6 +11,7 @@ import { useFiles } from '../composables/useFiles';
 import { useInbox } from '../composables/useInbox';
 import { useInboxView } from '../composables/useInboxView';
 import { useSettingsStore, resolveSyncTargetFolder } from '../stores/settings';
+import { resolveRenameGuardBackends } from '../lib/sync-backend-policy';
 import { useWorkspaceIndexStore } from '../stores/workspaceIndex';
 import { useToastsStore } from '../stores/toasts';
 import { useGithubSyncStore } from '../stores/githubSync';
@@ -19,6 +20,7 @@ import { useTabsStore } from '../stores/tabs';
 import { useI18n } from '../i18n';
 import { isIOS, isMobile, revealLabelKey, usesCommandKey } from '../lib/platform';
 import { usePendingDeletes, isDeletePending, UNDO_WINDOW_MS } from '../composables/usePendingDeletes';
+import { scrollElementIntoViewVertically } from '../lib/tree-scroll';
 import {
   isSafPath,
   fromSafPath,
@@ -252,9 +254,25 @@ async function grantAndroidAllFilesAccess() {
   await safRequestAllFilesAccess();
 }
 
+const SAF_RESUME_REFRESH_COOLDOWN_MS = 1500;
+let lastSafResumeRefreshAt = 0;
+
 function onAndroidStorageResume() {
   if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
   void checkAndroidAllFilesAccess(true);
+  // #998 — SAF vaults have no OS filesystem watcher, so re-list on foreground
+  // resume to drop files deleted by external apps (e.g. Obsidian / Syncthing).
+  const folder = workspace.currentFolder;
+  if (
+    folder &&
+    isSafPath(folder) &&
+    !editing.value &&
+    !root.value?.loading &&
+    Date.now() - lastSafResumeRefreshAt >= SAF_RESUME_REFRESH_COOLDOWN_MS
+  ) {
+    lastSafResumeRefreshAt = Date.now();
+    void refreshTreePreservingExpansion();
+  }
 }
 
 /**
@@ -887,7 +905,7 @@ async function refreshTreePreservingExpansion(renameMap?: { from: string; to: st
     }
   }
   await rehydrate(children);
-  if (gen !== refreshGen) return;
+  if (gen !== refreshGen || treeUnmounted || editing.value) return;
   if (root.value) {
     root.value.children = children;
     root.value.truncated = truncated;
@@ -1242,6 +1260,43 @@ async function expandForCreate(parent: string) {
  * plain focus() makes Chromium scroll the nearest horizontal scroller to
  * reveal the caret, which slides the tree sideways.
  */
+let cleanupInlineEditReveal: (() => void) | null = null;
+let inlineEditRevealSeq = 0;
+
+function stopInlineEditReveal() {
+  inlineEditRevealSeq++;
+  cleanupInlineEditReveal?.();
+  cleanupInlineEditReveal = null;
+}
+
+function revealInlineEditVertically(el: HTMLInputElement) {
+  stopInlineEditReveal();
+  const seq = inlineEditRevealSeq;
+  const doScroll = () => {
+    if (seq !== inlineEditRevealSeq || treeUnmounted || !el.isConnected || editInput.value !== el) return;
+    const container = (el.closest('.sb__scroll') as HTMLElement | null) ?? treeBody.value;
+    scrollElementIntoViewVertically(el, container, 16);
+  };
+  doScroll();
+  const rafId = requestAnimationFrame(doScroll);
+  const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+  const onVvResize = () => doScroll();
+  const onBlur = () => stopInlineEditReveal();
+  vv?.addEventListener('resize', onVvResize);
+  el.addEventListener('blur', onBlur, { once: true });
+  // Re-check after the mobile soft keyboard animation typically finishes, then
+  // tear down the listeners once the transition settles.
+  const delayedId = setTimeout(doScroll, 350);
+  const timerId = setTimeout(stopInlineEditReveal, 1200);
+  cleanupInlineEditReveal = () => {
+    cancelAnimationFrame(rafId);
+    clearTimeout(delayedId);
+    clearTimeout(timerId);
+    vv?.removeEventListener('resize', onVvResize);
+    el.removeEventListener('blur', onBlur);
+  };
+}
+
 async function focusInlineEdit(select: 'basename' | 'all') {
   await nextTick();
   let el = editInput.value;
@@ -1251,13 +1306,22 @@ async function focusInlineEdit(select: 'basename' | 'all') {
     el = editInput.value;
   }
   if (!el) return;
+  const container = (el.closest('.sb__scroll') as HTMLElement | null) ?? treeBody.value;
+  const prevScrollLeft = container?.scrollLeft ?? 0;
   el.focus({ preventScroll: true });
   if (select === 'all') {
     el.select();
-    return;
+  } else {
+    const dot = el.value.lastIndexOf('.');
+    el.setSelectionRange(0, dot > 0 ? dot : el.value.length);
   }
-  const dot = el.value.lastIndexOf('.');
-  el.setSelectionRange(0, dot > 0 ? dot : el.value.length);
+  if (container && container.scrollLeft !== prevScrollLeft) {
+    container.scrollLeft = prevScrollLeft;
+  }
+  // #995 — Preserve horizontal scroll (via `preventScroll: true` above), then
+  // scroll vertically only so the root edit row at the bottom of a long list
+  // stays visible above the mobile soft keyboard.
+  revealInlineEditVertically(el);
 }
 
 async function startNewFile(parent: string) {
@@ -2091,23 +2155,6 @@ interface LocalUnsyncedCheckResult {
   has_pending_push: boolean;
 }
 
-function hasAnyCloudSyncConfigured(): boolean {
-  const hasApi =
-    settings.cloudApiProvider === 'r2'
-      ? Boolean(
-          settings.cloudR2Endpoint.trim() &&
-            settings.cloudR2Bucket.trim() &&
-            settings.cloudR2AccessKeyId.trim() &&
-            settings.cloudR2SecretAccessKey.trim(),
-        )
-      : Boolean(settings.cloudApiToken.trim());
-  return Boolean(
-    (settings.webdavEnabled && settings.webdavUrl.trim()) ||
-      (hasApi && settings.cloudApiSyncMode !== 'bundle') ||
-      settings.cloudVaultDir.trim(),
-  );
-}
-
 /**
  * #903 — Online pre-rename guard: when cloud sync is enabled and online,
  * block renaming a file/folder that has unsaved open tabs or unsynced local
@@ -2121,7 +2168,8 @@ async function checkLocalUnsyncedBeforeRename(
   isDir: boolean,
 ): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
-  if (!hasAnyCloudSyncConfigured()) return true;
+  const guardBackends = resolveRenameGuardBackends(settings);
+  if (guardBackends.backendKeys.length === 0) return true;
 
   const folder = resolveSyncTargetFolder(
     originalPath,
@@ -2142,6 +2190,7 @@ async function checkLocalUnsyncedBeforeRename(
     workspace: folder,
     targetPath: originalPath,
     isDir,
+    backends: guardBackends.backendKeys,
   }).catch(() => ({ has_unsynced: false, unsynced_files: [], has_pending_push: false }));
 
   if (dirtyTabs.length === 0 && !localCheck.has_unsynced) return true;
@@ -2240,23 +2289,9 @@ async function checkRemoteBeforeRename(originalPath: string, isDir: boolean): Pr
   );
   if (!folder || isSafPath(folder) || isSafPath(originalPath)) return true;
 
-  const effectiveApiToken =
-    settings.cloudApiProvider === 'r2'
-      ? settings.cloudR2Endpoint.trim() &&
-        settings.cloudR2Bucket.trim() &&
-        settings.cloudR2AccessKeyId.trim() &&
-        settings.cloudR2SecretAccessKey.trim()
-        ? JSON.stringify({
-            endpoint: settings.cloudR2Endpoint.trim(),
-            bucket: settings.cloudR2Bucket.trim(),
-            access_key_id: settings.cloudR2AccessKeyId.trim(),
-            secret_access_key: settings.cloudR2SecretAccessKey.trim(),
-          })
-        : ''
-      : settings.cloudApiToken.trim();
-
+  const guard = resolveRenameGuardBackends(settings);
   const checks: Array<Promise<RemotePathFreshnessResult | null>> = [];
-  if (effectiveApiToken && settings.cloudApiSyncMode !== 'bundle') {
+  if (guard.cloudApi) {
     checks.push(
       invoke<RemotePathFreshnessResult>('sync_check_remote_updates_for_path', {
         workspace: folder,
@@ -2264,13 +2299,13 @@ async function checkRemoteBeforeRename(originalPath: string, isDir: boolean): Pr
         isDir,
         backend: 'cloud_api',
         provider: settings.cloudApiProvider,
-        accessToken: effectiveApiToken,
+        accessToken: guard.effectiveApiToken,
         remotePath: settings.cloudApiRemotePath || '/SoloMD',
         autoWorkspaceSubdir: settings.cloudApiAutoSubdir,
       }).catch(() => null),
     );
   }
-  if (settings.webdavEnabled && settings.webdavUrl.trim()) {
+  if (guard.webdav) {
     checks.push(
       invoke<RemotePathFreshnessResult>('sync_check_remote_updates_for_path', {
         workspace: folder,
@@ -2285,7 +2320,7 @@ async function checkRemoteBeforeRename(originalPath: string, isDir: boolean): Pr
       }).catch(() => null),
     );
   }
-  if (settings.cloudVaultDir.trim()) {
+  if (guard.cloudVault) {
     checks.push(
       invoke<RemotePathFreshnessResult>('sync_check_remote_updates_for_path', {
         workspace: folder,
@@ -2366,6 +2401,13 @@ async function commitEdit() {
         const { toSafPath } = await import('../lib/saf-fs');
         const newDocId = await safCreate(workspace.safTreeUri, fromSafPath(e.parent), finalName);
         scheduleRefresh();
+        // #996 — Let the inline tree <input> fully unmount and release Android
+        // WebView's InputConnection before opening the editor view; otherwise
+        // rapid double-tap '+' can leave the editor unable to receive IME commits.
+        if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+          document.activeElement.blur();
+        }
+        await new Promise((resolve) => setTimeout(resolve, 60));
         await files.openPath(toSafPath(newDocId), { bypassNewWindow: true });
         return;
       }
@@ -2386,6 +2428,24 @@ async function commitEdit() {
       await invoke('fs_create_dir', { path: joinPath(e.parent, name) });
       scheduleRefresh();
     } else if (e.kind === 'rename' && e.original) {
+      // #994 — Android SAF vault rename via DocumentsContract.renameDocument.
+      if (isSafPath(e.original) && workspace.safTreeUri) {
+        const { safRename, toSafPath } = await import('../lib/saf-fs');
+        const newDocId = await safRename(workspace.safTreeUri, fromSafPath(e.original), name);
+        const target = toSafPath(newDocId);
+        if (target !== e.original) {
+          if (selected.value) {
+            selected.value = {
+              ...selected.value,
+              path: remapPathPrefix(selected.value.path, e.original, target),
+            };
+          }
+          repointTabs(e.original, target, true);
+          await refreshTreePreservingExpansion({ from: e.original, to: target });
+          window.dispatchEvent(new CustomEvent('solomd:workspace-mutated', { detail: { path: target, source: e.isDir ? 'rename-dir' : 'rename-file' } }));
+        }
+        return;
+      }
       const target = joinPath(e.parent, name);
       if (target === e.original) {
         return;
@@ -3160,6 +3220,24 @@ function onWindowKey(e: KeyboardEvent) {
     if (editing.value) editing.value = null;
   }
 }
+const sectionEl = ref<HTMLElement | null>(null);
+const sectionStuck = ref(false);
+let scrollHostEl: HTMLElement | null = null;
+
+function updateSectionStuck() {
+  if (!props.embedded || !scrollHostEl || !sectionEl.value) {
+    sectionStuck.value = false;
+    return;
+  }
+  if (scrollHostEl.scrollTop <= 0) {
+    sectionStuck.value = false;
+    return;
+  }
+  const hostRect = scrollHostEl.getBoundingClientRect();
+  const secRect = sectionEl.value.getBoundingClientRect();
+  sectionStuck.value = secRect.top <= hostRect.top + 1;
+}
+
 onMounted(() => {
   window.addEventListener('click', onWindowClick);
   window.addEventListener('mousedown', onWindowPointerDown, true);
@@ -3169,15 +3247,24 @@ onMounted(() => {
   window.addEventListener('keydown', onWindowKey);
   window.addEventListener('solomd:android-storage-resume', onAndroidStorageResume);
   document.addEventListener('visibilitychange', onAndroidStorageResume);
+  if (props.embedded) {
+    scrollHostEl = treeEl.value?.closest('.sb__scroll') as HTMLElement | null;
+    if (scrollHostEl) {
+      scrollHostEl.addEventListener('scroll', updateSectionStuck, { passive: true });
+      updateSectionStuck();
+    }
+  }
   void checkAndroidAllFilesAccess(false);
 });
 watch(
   () => workspace.currentFolder,
   () => {
     void checkAndroidAllFilesAccess(false);
+    void nextTick(updateSectionStuck);
   },
 );
 onBeforeUnmount(() => {
+  stopInlineEditReveal();
   cancelLongPress();
   window.removeEventListener('click', onWindowClick);
   window.removeEventListener('mousedown', onWindowPointerDown, true);
@@ -3187,6 +3274,10 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onWindowKey);
   window.removeEventListener('solomd:android-storage-resume', onAndroidStorageResume);
   document.removeEventListener('visibilitychange', onAndroidStorageResume);
+  if (scrollHostEl) {
+    scrollHostEl.removeEventListener('scroll', updateSectionStuck);
+    scrollHostEl = null;
+  }
   // A tree unmounted mid-drag (workspace switch, sidebar hidden) must not
   // leave the ghost, the cursor override or the window listeners behind.
   if (pointerStart || dragActive) teardownDrag();
@@ -3216,10 +3307,12 @@ onBeforeUnmount(() => {
            "vault root" drop target and right-click target, as the old root
            pill was. -->
       <div
+        ref="sectionEl"
         class="ftree__section"
         :class="{
           'ftree__section--active': switcherOpen || sortOpen || filterOpen,
           'ftree__section--drop': dropTarget === root.path,
+          'ftree__section--stuck': props.embedded && sectionStuck,
         }"
         @contextmenu.prevent.stop="openCtx($event, root)"
       >
@@ -3990,7 +4083,7 @@ export const FileTreeNode = defineComponent({
               revealedPath.value === n.path ? 'ftree__item--revealed' : '',
               reorderTarget.value && reorderTarget.value.path === n.path ? `ftree__item--insert-${reorderTarget.value.pos}` : '',
             ],
-            style: { paddingLeft: indent + 'px' },
+            style: { paddingInlineStart: indent + 'px' },
             // Hit-testing during a drag reads these off whatever row is under
             // the pointer, so the drag logic never has to walk the tree.
             'data-path': n.path,
@@ -4140,9 +4233,46 @@ export const FileTreeNode = defineComponent({
   display: flex;
   flex-direction: column;
 }
+/* #941 — Keep the embedded Folders header & action buttons pinned at the top
+   of `.sb__scroll` with an opaque sidebar background so users never have to
+   scroll back up in long folder trees, without floating chrome over notes. */
 .ftree--embedded .ftree__section {
   position: sticky;
+  top: 0;
   left: 0;
+  z-index: 3;
+  box-sizing: border-box;
+  height: calc(28px + var(--sp-1));
+  margin: 0 0 2px;
+  padding: var(--sp-1) calc(var(--sp-2) + 2px) 0 var(--sp-2);
+  border-radius: 0;
+  background: var(--bg-sidebar);
+  box-shadow: inset 0 -1px 0 transparent;
+  transition: box-shadow var(--dur-fast) var(--ease-out);
+}
+.ftree--embedded .ftree__section.ftree__section--stuck {
+  box-shadow: inset 0 -1px 0 var(--border);
+}
+.ftree--embedded .ftree__section.ftree__section--drop,
+.ftree--embedded .ftree__section.ftree__section--stuck.ftree__section--drop {
+  background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--bg-sidebar);
+  box-shadow: inset 0 0 0 1px var(--accent);
+  border-radius: var(--r-sm);
+}
+.ftree__section--stuck .ftree__tool {
+  opacity: 0.82;
+}
+.ftree__section--stuck:hover .ftree__tool,
+.ftree__section--stuck:focus-within .ftree__tool,
+.ftree__section--stuck.ftree__section--active .ftree__tool,
+.ftree__section--stuck .ftree__tool--on,
+.ftree__section--stuck .ftree__tool--open {
+  opacity: 1;
+}
+@media (hover: none) {
+  .ftree__section--stuck .ftree__tool {
+    opacity: 1;
+  }
 }
 .ftree--embedded .ftree__list {
   flex: 1 0 auto;
@@ -4170,12 +4300,14 @@ export const FileTreeNode = defineComponent({
 :deep(.ftree__item--insert-after)::after { bottom: -1px; }
 
 /* ── Section row: 文件夹 · <workspace> ▾ ……… [+][sort][filter][refresh] ── */
+/* #973 — Match Virtual Workspace heading alignment (8px margin + 8px padding = 16px),
+   uniform UI font size, vertical centering, and compact gap. */
 .ftree__section {
   display: flex;
   align-items: center;
   gap: var(--sp-1);
   height: 28px;
-  margin: var(--sp-3) var(--sp-2) 2px;
+  margin: var(--sp-1) var(--sp-2) 2px;
   padding: 0 2px 0 0;
   border-radius: var(--r-sm);
 }
@@ -4189,12 +4321,12 @@ export const FileTreeNode = defineComponent({
   display: flex;
   align-items: center;
   gap: 6px;
-  height: 24px;
-  padding: 0 6px;
+  height: 28px;
+  padding: 0 8px;
   border: 0;
   border-radius: var(--r-sm);
   background: transparent;
-  color: var(--text-3);
+  color: var(--text-2);
   font: inherit;
   text-align: left;
   cursor: default;
@@ -4210,18 +4342,19 @@ export const FileTreeNode = defineComponent({
 }
 .ftree__section-label {
   flex: none;
-  font-size: 11px;
+  font-size: var(--ui-font-size, 13px);
   font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  line-height: 1.2;
+  color: var(--text-2);
 }
 .ftree__ws-name {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 11px;
+  font-size: calc(var(--ui-font-size, 13px) - 1px);
   font-weight: 500;
+  line-height: 1.2;
   color: var(--text-3);
 }
 .ftree__ws-name::before {
@@ -4594,6 +4727,7 @@ export const FileTreeNode = defineComponent({
   border-radius: 7px;
   /* Anchors the indent guides drawn by indentGuides(). */
   position: relative;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
 :deep(.ftree__item:hover) {
   background: var(--fill-1);
@@ -4619,6 +4753,17 @@ export const FileTreeNode = defineComponent({
 :deep(.ftree__item--selected:hover) {
   background: var(--accent-soft);
   color: var(--accent-text);
+  font-weight: 540;
+}
+:deep(.ftree__item--selected)::before {
+  content: '';
+  position: absolute;
+  left: 2px;
+  top: 6px;
+  bottom: 6px;
+  width: 3px;
+  border-radius: var(--r-full);
+  background: var(--accent);
 }
 :deep(.ftree__item--selected .ftree__icon),
 :deep(.ftree__item--selected .ftree__caret) {

@@ -1,10 +1,34 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { writeText as writeClipboardTextPlugin } from '@tauri-apps/plugin-clipboard-manager';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { IS_APP_STORE_BUILD } from '../lib/app-build';
+import { useI18n } from '../i18n';
 import { useSettingsStore } from '../stores/settings';
 import { useToastsStore } from '../stores/toasts';
+import {
+  createPublishLogSession,
+  extractRedactedErrorSnippet,
+  inferPublishConfigHint,
+  redactPublishText,
+  redactPublishUrl,
+  validatePublisherConfig,
+  type ConfigValidationIssue,
+  type PublishLogEntry,
+} from '../lib/publish-diagnostics';
+import {
+  buildSubmitPluginUrl,
+  classifyPluginRegion,
+  countMarketplaceCategories,
+  filterMarketplaceEntries,
+  PLUGINS_AI_GUIDE_URL,
+  PLUGINS_SUBMIT_SKILL_URL,
+  PLUGINS_WANTED_URL,
+  safeCreatorHomepageUrl,
+  type MarketplaceFilterCategory,
+} from '../lib/plugin-marketplace-filter';
+import { getInAppPluginsRecruitCopy } from '../lib/plugins-recruit-i18n';
 import {
   deletePluginSecret,
   fetchPluginRegistry,
@@ -16,26 +40,57 @@ import {
   launchUnzooBrowser,
   linkDevPluginDir,
   listInstalledPluginsV2,
+  pluginHttpRequest,
+  readPluginEntry,
+  runSandboxedAsyncPlugin,
   savePluginConfig,
   setCustomRegistryUrl,
   setPluginSecret,
   setUnzooEndpoint,
   uninstallPluginV2,
   type InstalledPluginV2Info,
+  type PluginPublisherSpec,
   type PluginRegistryEntry,
   type UnzooStatus,
 } from '../lib/plugin-v2';
 
+const props = withDefaults(
+  defineProps<{
+    /** #968 — Scope rendering when Settings shows separate sub-tabs for plugins. */
+    activeTab?: 'all' | 'installed' | 'marketplace';
+  }>(),
+  { activeTab: 'all' },
+);
+
+const emit = defineEmits<{
+  (e: 'open-marketplace'): void;
+}>();
+
 const settings = useSettingsStore();
 const toasts = useToastsStore();
+const { t } = useI18n();
 const isZh = computed(() => (settings.language || '').startsWith('zh'));
+const recruitCopy = computed(() => getInAppPluginsRecruitCopy(settings.language));
+
+interface PluginTestResultState {
+  ok: boolean;
+  message: string;
+  hint?: string;
+  logs?: PublishLogEntry[];
+  report?: string;
+}
 
 const installed = ref<InstalledPluginV2Info[]>([]);
 const loadingInstalled = ref(false);
 const expandedPluginId = ref<string | null>(null);
 const draftConfigs = ref<Record<string, Record<string, unknown>>>({});
 const draftSecrets = ref<Record<string, Record<string, string>>>({});
+const attemptedSubmitById = ref<Record<string, boolean>>({});
 const savingConfigId = ref<string | null>(null);
+const testingPluginId = ref<string | null>(null);
+const testResults = ref<Record<string, PluginTestResultState>>({});
+const testSeqById: Record<string, number> = {};
+let activeTestController: AbortController | null = null;
 
 const marketplaceOpen = ref(false);
 const loadingRegistry = ref(false);
@@ -45,6 +100,8 @@ const registryError = ref('');
 const installingId = ref<string | null>(null);
 const batchInstallProgress = ref<{ done: number; total: number; currentName: string } | null>(null);
 const customRegistryInput = ref(getCustomRegistryUrl());
+const marketplaceSearch = ref('');
+const marketplaceCategory = ref<MarketplaceFilterCategory>('all');
 
 const unzoo = ref<UnzooStatus | null>(null);
 const unzooEndpointInput = ref(getUnzooEndpoint());
@@ -163,6 +220,16 @@ async function openUnzooDownload() {
   }
 }
 
+async function openExternalSafe(url?: string | null) {
+  const safe = safeCreatorHomepageUrl(url);
+  if (!safe) return;
+  try {
+    await openUrl(safe);
+  } catch (err) {
+    toasts.error(err instanceof Error ? err.message : String(err));
+  }
+}
+
 async function handleInstallFromRegistry(entry: PluginRegistryEntry) {
   if (installingId.value !== null || batchInstallProgress.value !== null) return;
   installingId.value = entry.id;
@@ -190,9 +257,44 @@ async function handleInstallFromRegistry(entry: PluginRegistryEntry) {
   }
 }
 
+const installedVersionMap = computed(() => {
+  const m = new Map<string, string>();
+  for (const p of installed.value) {
+    m.set(p.manifest.id, p.manifest.version);
+  }
+  return m;
+});
+
 const uninstalledRegistryEntries = computed(() =>
-  registryEntries.value.filter((entry) => installedVersionOf(entry.id) !== entry.version),
+  registryEntries.value.filter((entry) => installedVersionMap.value.get(entry.id) !== entry.version),
 );
+
+const marketplaceCounts = computed(() =>
+  countMarketplaceCategories(registryEntries.value, installedVersionMap.value),
+);
+
+const filteredRegistryEntries = computed(() =>
+  filterMarketplaceEntries(registryEntries.value, {
+    query: marketplaceSearch.value,
+    category: marketplaceCategory.value,
+    installedVersions: installedVersionMap.value,
+  }),
+);
+
+const marketplaceFilterPills = computed<Array<{ id: MarketplaceFilterCategory; label: string; count: number }>>(() => [
+  { id: 'all', label: isZh.value ? '全部' : 'All', count: marketplaceCounts.value.all },
+  { id: 'global', label: isZh.value ? '海外平台' : 'Global', count: marketplaceCounts.value.global },
+  { id: 'china', label: isZh.value ? '国内平台' : 'China', count: marketplaceCounts.value.china },
+  { id: 'openapi', label: isZh.value ? 'OpenAPI 直连' : 'OpenAPI', count: marketplaceCounts.value.openapi },
+  { id: 'unzoo', label: isZh.value ? 'Unzoo 浏览器' : 'Unzoo', count: marketplaceCounts.value.unzoo },
+  { id: 'installed', label: isZh.value ? '已安装' : 'Installed', count: marketplaceCounts.value.installed },
+  { id: 'available', label: isZh.value ? '未安装/可更新' : 'Available', count: marketplaceCounts.value.available },
+]);
+
+function resetMarketplaceFilters() {
+  marketplaceSearch.value = '';
+  marketplaceCategory.value = 'all';
+}
 
 async function handleInstallAllFromRegistry() {
   const targets = [...uninstalledRegistryEntries.value];
@@ -297,9 +399,20 @@ async function handleUninstall(pl: InstalledPluginV2Info) {
     return;
   }
   const pluginId = pl.manifest.id;
+  testSeqById[pluginId] = (testSeqById[pluginId] ?? 0) + 1;
+  if (testingPluginId.value === pluginId) {
+    activeTestController?.abort();
+    activeTestController = null;
+    testingPluginId.value = null;
+  }
   try {
     await uninstallPluginV2(pluginId);
     if (expandedPluginId.value === pluginId) expandedPluginId.value = null;
+    if (pluginId in testResults.value) {
+      const next = { ...testResults.value };
+      delete next[pluginId];
+      testResults.value = next;
+    }
     toasts.info(isZh.value ? '已卸载插件并清理密钥' : 'Plugin uninstalled and secrets cleared');
     await refreshInstalled();
   } catch (err) {
@@ -307,34 +420,331 @@ async function handleUninstall(pl: InstalledPluginV2Info) {
   }
 }
 
+function getTestableOpenApiPublisher(pl: InstalledPluginV2Info): PluginPublisherSpec | null {
+  return (
+    pl.manifest.publishers?.find(
+      (p) => p.transport === 'openapi' && p.supportsConnectionTest === true,
+    ) ?? null
+  );
+}
+
+const validationByPluginId = computed<Record<string, ReturnType<typeof validatePublisherConfig>>>(() => {
+  const map: Record<string, ReturnType<typeof validatePublisherConfig>> = {};
+  for (const pl of installed.value) {
+    const id = pl.manifest.id;
+    map[id] = validatePublisherConfig(pl, {
+      draftValues: draftConfigs.value[id] ?? {},
+      draftSecrets: draftSecrets.value[id] ?? {},
+      locale: settings.language,
+    });
+  }
+  return map;
+});
+
+function validationForPlugin(pl: InstalledPluginV2Info) {
+  return (
+    validationByPluginId.value[pl.manifest.id] ??
+    validatePublisherConfig(pl, {
+      draftValues: draftConfigs.value[pl.manifest.id] ?? {},
+      draftSecrets: draftSecrets.value[pl.manifest.id] ?? {},
+      locale: settings.language,
+    })
+  );
+}
+
+function fieldIssueFor(pl: InstalledPluginV2Info, fieldKey: string): ConfigValidationIssue | null {
+  const res = validationForPlugin(pl);
+  const showRequired = Boolean(attemptedSubmitById.value[pl.manifest.id]);
+  for (const issue of res.issues) {
+    if (issue.fieldKey !== fieldKey) continue;
+    if (issue.code === 'required' && !showRequired) continue;
+    return issue;
+  }
+  return null;
+}
+
+function autoFixButtonLabel(fieldType: string, issue: ConfigValidationIssue): string {
+  if (issue.suggestedLabel) return issue.suggestedLabel;
+  // Defense-in-depth: never interpolate a secret value into visible DOM text.
+  if (fieldType === 'secret') return isZh.value ? '一键修正' : 'Auto-fix';
+  return t('publish.configAutoFixBtn', { value: issue.suggestedValue ?? '' });
+}
+
+function applySuggestedFieldValue(pl: InstalledPluginV2Info, fieldType: string, issue: ConfigValidationIssue) {
+  if (issue.suggestedValue === undefined) return;
+  const id = pl.manifest.id;
+  if (fieldType === 'secret') {
+    if (!draftSecrets.value[id]) draftSecrets.value[id] = {};
+    draftSecrets.value[id][issue.fieldKey] = issue.suggestedValue;
+  } else {
+    if (!draftConfigs.value[id]) draftConfigs.value[id] = {};
+    draftConfigs.value[id][issue.fieldKey] = issue.suggestedValue;
+  }
+}
+
+async function copyTestDiagnosticLog(report?: string) {
+  if (!report) return;
+  try {
+    try {
+      await writeClipboardTextPlugin(report);
+    } catch {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(report);
+      } else {
+        throw new Error(isZh.value ? '当前环境无法写入剪贴板' : 'Clipboard write unavailable');
+      }
+    }
+    toasts.success(t('publish.logCopiedToast'));
+  } catch (err) {
+    toasts.error(err instanceof Error ? err.message : String(err));
+  }
+}
+
+async function persistPluginForm(
+  pl: InstalledPluginV2Info,
+  isStale?: () => boolean,
+): Promise<Record<string, unknown>> {
+  const id = pl.manifest.id;
+  const rawDraft = draftConfigs.value[id] ?? {};
+  const configSnapshot: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rawDraft)) {
+    configSnapshot[k] = typeof v === 'string' ? v.trim() : v;
+  }
+  draftConfigs.value[id] = { ...configSnapshot };
+  // Snapshot pending secrets BEFORE any await so concurrent user edits are not wiped.
+  const secretEntries = Object.entries(draftSecrets.value[id] ?? {})
+    .filter(([, val]) => Boolean(val && val.trim()))
+    .map(([key, val]) => [key, val] as const);
+
+  await savePluginConfig(id, configSnapshot);
+  if (unmounted || isStale?.()) return configSnapshot;
+
+  for (const [key, rawSecret] of secretEntries) {
+    if (unmounted || isStale?.()) return configSnapshot;
+    await setPluginSecret(id, key, rawSecret.trim());
+    const liveSecrets = draftSecrets.value[id];
+    if (liveSecrets && liveSecrets[key] === rawSecret) {
+      liveSecrets[key] = '';
+    }
+  }
+  return configSnapshot;
+}
+
 async function handleSavePluginForm(pl: InstalledPluginV2Info) {
   const id = pl.manifest.id;
+  if (savingConfigId.value === id || testingPluginId.value === id) return;
+  const validation = validationForPlugin(pl);
+  const formatIssues = validation.issues.filter((i) => i.code !== 'required');
+  if (formatIssues.length > 0) {
+    attemptedSubmitById.value = { ...attemptedSubmitById.value, [id]: true };
+    const sep = isZh.value ? '：' : ': ';
+    toasts.error(`${t('publish.configFixBeforeSave')}${sep}${formatIssues[0].message}`);
+    return;
+  }
   savingConfigId.value = id;
   try {
-    await savePluginConfig(id, draftConfigs.value[id] ?? {});
-    const secretInputs = draftSecrets.value[id] ?? {};
-    for (const [key, val] of Object.entries(secretInputs)) {
-      if (val && val.trim()) {
-        await setPluginSecret(id, key, val.trim());
-        secretInputs[key] = '';
-      }
+    await persistPluginForm(pl);
+    if (unmounted) return;
+    // Clear stale test failure & validation banner after saving updated config.
+    if (id in testResults.value) {
+      const next = { ...testResults.value };
+      delete next[id];
+      testResults.value = next;
+    }
+    if (attemptedSubmitById.value[id]) {
+      const nextAttempted = { ...attemptedSubmitById.value };
+      delete nextAttempted[id];
+      attemptedSubmitById.value = nextAttempted;
     }
     toasts.success(isZh.value ? '插件配置已保存（密钥已加密存入系统钥匙串）' : 'Plugin configuration saved');
     await refreshInstalled();
   } catch (err) {
-    toasts.error(err instanceof Error ? err.message : String(err));
+    if (!unmounted) toasts.error(err instanceof Error ? err.message : String(err));
   } finally {
-    savingConfigId.value = null;
+    if (!unmounted) savingConfigId.value = null;
+  }
+}
+
+async function handleTestPluginConnection(pl: InstalledPluginV2Info) {
+  const pub = getTestableOpenApiPublisher(pl);
+  if (!pub) return;
+  const id = pl.manifest.id;
+  if (testingPluginId.value !== null || savingConfigId.value === id) return;
+
+  const validation = validationForPlugin(pl);
+  if (!validation.valid) {
+    attemptedSubmitById.value = { ...attemptedSubmitById.value, [id]: true };
+    const message = validation.issues.map((i) => i.message).join(isZh.value ? '；' : '; ');
+    testResults.value = { ...testResults.value, [id]: { ok: false, message } };
+    toasts.error(message);
+    return;
+  }
+
+  // Snapshot any unsaved draft secrets for extra redaction before persistPluginForm clears them.
+  const extraSecrets = Object.values(draftSecrets.value[id] ?? {})
+    .map((v) => v.trim())
+    .filter((v) => v.length >= 4);
+
+  const seq = (testSeqById[id] ?? 0) + 1;
+  testSeqById[id] = seq;
+  const isStale = () => unmounted || seq !== testSeqById[id];
+  const controller = new AbortController();
+  activeTestController = controller;
+  testingPluginId.value = id;
+
+  const log = createPublishLogSession(
+    {
+      pluginId: id,
+      pluginVersion: pl.manifest.version,
+      publisherId: pub.id,
+      publisherName: pub.name,
+      transport: pub.transport,
+      mode: 'test',
+      assetCount: 0,
+    },
+    extraSecrets,
+  );
+
+  try {
+    const configSnapshot = await persistPluginForm(pl, isStale);
+    if (isStale()) return;
+    await refreshInstalled();
+    if (isStale()) return;
+    log.info('load', `Reading plugin entrypoint ${pub.entry || 'main.js'}`);
+    const script = await readPluginEntry(id, pub.entry || 'main.js');
+    if (isStale()) return;
+    const raw = (await runSandboxedAsyncPlugin(script, {
+      pluginId: id,
+      capabilities: pl.manifest.capabilities ?? [],
+      config: configSnapshot,
+      payload: {
+        mode: 'test',
+        title: '',
+        markdown: '',
+        html: '',
+        plainText: '',
+        tags: [],
+        assets: [],
+        publishMode: 'draft',
+      },
+      allowedAssetPaths: new Set<string>(),
+      timeoutMs: 20_000,
+      signal: controller.signal,
+      rpc: {
+        httpRequest: async (req) => {
+          const method = (req.method || 'GET').toUpperCase();
+          const safeUrl = redactPublishUrl(req.url);
+          const t0 = Date.now();
+          log.info('http:req', `${method} ${safeUrl}`);
+          try {
+            const resp = await pluginHttpRequest({
+              ...req,
+              pluginId: id,
+              // Clamp below the 20s outer test timeout so Rust returns a clear HTTP/DNS error first.
+              timeoutMs: Math.min(Math.max(Number(req.timeoutMs) || 15_000, 1_000), 15_000),
+            });
+            const elapsed = Date.now() - t0;
+            if (!resp.ok) {
+              const snippet = extractRedactedErrorSnippet(resp.body, extraSecrets);
+              log.error(
+                'http:res',
+                `${method} ${safeUrl} failed${snippet ? ` — ${snippet}` : ''}`,
+                { httpStatus: resp.status, durationMs: elapsed },
+              );
+            } else {
+              const faultSnippet = /<name>faultString<\/name>/i.test(resp.body)
+                ? extractRedactedErrorSnippet(resp.body, extraSecrets)
+                : '';
+              if (faultSnippet) {
+                log.error('http:fault', `${method} ${safeUrl} XML-RPC fault — ${faultSnippet}`, {
+                  httpStatus: resp.status,
+                  durationMs: elapsed,
+                });
+              } else {
+                log.info('http:res', `${method} ${safeUrl} OK (${resp.body.length} bytes)`, {
+                  httpStatus: resp.status,
+                  durationMs: elapsed,
+                });
+              }
+            }
+            return resp;
+          } catch (err) {
+            const elapsed = Date.now() - t0;
+            log.error('http:err', `${method} ${safeUrl} — ${err instanceof Error ? err.message : String(err)}`, {
+              durationMs: elapsed,
+            });
+            throw err;
+          }
+        },
+        readAssetBase64: async () => {
+          throw new Error('Asset reads are disabled during connection tests');
+        },
+        onPhase: (phase) => {
+          if (!isStale()) log.info('sandbox', `phase -> ${phase}`);
+        },
+      },
+    })) as { success?: boolean; message?: string } | null;
+    if (isStale()) return;
+    const ok = Boolean(raw && raw.success);
+    const message = redactPublishText(
+      String(
+        raw?.message ||
+          (ok
+            ? (isZh.value ? '连接测试成功' : 'Connection test succeeded')
+            : (isZh.value ? '连接测试失败' : 'Connection test failed')),
+      ),
+      extraSecrets,
+      600,
+    );
+    if (ok) log.info('done', message);
+    else log.error('done', message);
+    const hint = ok ? undefined : inferPublishConfigHint(id, message, log.lastHttpStatus, settings.language);
+    if (hint) log.info('hint', hint);
+    const outcome = { success: ok, status: ok ? 'ok' : 'failed', message };
+    log.persistToAppLog(outcome);
+    const report = log.formatReport(outcome);
+    testResults.value = { ...testResults.value, [id]: { ok, message, hint, logs: [...log.entries], report } };
+    if (ok) toasts.success(message);
+    else toasts.error(message);
+  } catch (err) {
+    if (controller.signal.aborted) {
+      log.warn('cancelled', 'Connection test aborted before completion');
+      log.persistToAppLog({
+        success: false,
+        status: 'cancelled',
+        message: 'Connection test cancelled before completion',
+      });
+      return;
+    }
+    if (isStale()) return;
+    const message = redactPublishText(err instanceof Error ? err.message : String(err), extraSecrets, 600);
+    log.error('done', message);
+    const hint = inferPublishConfigHint(id, message, log.lastHttpStatus, settings.language);
+    if (hint) log.info('hint', hint);
+    const outcome = { success: false, status: 'failed', message };
+    log.persistToAppLog(outcome);
+    const report = log.formatReport(outcome);
+    testResults.value = { ...testResults.value, [id]: { ok: false, message, hint, logs: [...log.entries], report } };
+    toasts.error(message);
+  } finally {
+    if (activeTestController === controller) {
+      activeTestController = null;
+    }
+    if (!unmounted && testingPluginId.value === id && seq === testSeqById[id]) {
+      testingPluginId.value = null;
+    }
   }
 }
 
 async function handleClearSecret(pluginId: string, key: string) {
+  if (testingPluginId.value === pluginId || savingConfigId.value === pluginId) return;
   try {
     await deletePluginSecret(pluginId, key);
+    if (unmounted) return;
     toasts.info(isZh.value ? '已清除密钥' : 'Secret cleared');
     await refreshInstalled();
   } catch (err) {
-    toasts.error(err instanceof Error ? err.message : String(err));
+    if (!unmounted) toasts.error(err instanceof Error ? err.message : String(err));
   }
 }
 
@@ -346,12 +756,43 @@ function installedVersionOf(id: string): string | null {
   return installed.value.find((p) => p.manifest.id === id)?.manifest.version ?? null;
 }
 
+const showInstalledPane = computed(() => props.activeTab !== 'marketplace');
+const showMarketplacePane = computed(
+  () =>
+    props.activeTab === 'marketplace' ||
+    (props.activeTab === 'all' && (marketplaceOpen.value || registryEntries.value.length > 0)),
+);
+
+function handleBrowseMarketplaceClick() {
+  if (props.activeTab === 'installed') {
+    emit('open-marketplace');
+    return;
+  }
+  void loadMarketplace();
+}
+
+watch(
+  () => props.activeTab,
+  (tab) => {
+    if (tab === 'marketplace' && registryEntries.value.length === 0 && !loadingRegistry.value) {
+      void loadMarketplace();
+    }
+  },
+);
+
 onMounted(() => {
   void refreshInstalled();
   void refreshUnzoo();
+  if (props.activeTab === 'marketplace') {
+    void loadMarketplace();
+  }
 });
 onBeforeUnmount(() => {
   unmounted = true;
+  if (activeTestController) {
+    activeTestController.abort();
+    activeTestController = null;
+  }
   if (launchTimer !== null) {
     clearTimeout(launchTimer);
     launchTimer = null;
@@ -360,7 +801,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section data-cat="plugins" class="pv2-section">
+  <section data-cat="plugins" data-plugins="v2" class="pv2-section">
+    <template v-if="showInstalledPane">
     <h3 class="settings__group-title">
       {{ isZh ? '插件生态 v2 与社交媒体发布（独立插件仓 + Unzoo 整合）' : 'Plugin Ecosystem v2 & Social Publishers (Standalone Registry + Unzoo)' }}
     </h3>
@@ -370,9 +812,10 @@ onBeforeUnmount(() => {
         : 'External plugins (including social/blog publishers) live in the standalone zhitongblog/solomd-plugins repository with SHA-256 verification, OS Keychain secret injection, domain allowlists, and optional local Unzoo Browser automation.' }}
     </p>
 
-    <!-- Action bar -->
-    <div class="pv2-actions">
-      <button type="button" class="pv2-btn pv2-btn--primary" :disabled="batchInstallProgress !== null" @click="loadMarketplace">
+    <!-- #987 — Action bar only shown in combined search mode (`activeTab === 'all'`);
+         in tabbed mode, local install / dev-link live under Marketplace and Publish lives in the top-right header. -->
+    <div v-if="props.activeTab === 'all'" class="pv2-actions">
+      <button type="button" class="pv2-btn pv2-btn--primary" :disabled="batchInstallProgress !== null" @click="handleBrowseMarketplaceClick">
         {{ isZh ? '浏览在线插件市场' : 'Browse Plugin Marketplace' }}
       </button>
       <button type="button" class="pv2-btn" :disabled="installingId !== null || batchInstallProgress !== null" @click="handleInstallFromArchive">
@@ -382,7 +825,7 @@ onBeforeUnmount(() => {
         {{ isZh ? '挂载本地开发目录…' : 'Link Local Dev Folder…' }}
       </button>
       <button type="button" class="pv2-btn" @click="openPublishModal">
-        {{ isZh ? '打开发布弹窗' : 'Open Publish Dialog' }}
+        {{ isZh ? '发布...' : 'Publish...' }}
       </button>
     </div>
 
@@ -489,23 +932,45 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Online Marketplace drawer -->
-    <div v-if="marketplaceOpen" class="pv2-card">
+    </template>
+
+    <!-- Online Marketplace drawer / tab -->
+    <div v-if="showMarketplacePane" class="pv2-card">
       <div class="pv2-card__row" style="margin-bottom: 8px;">
         <strong>{{ isZh ? '在线插件市场' : 'Plugin Marketplace' }}</strong>
         <div class="pv2-inline-btns">
+          <button
+            v-if="props.activeTab === 'marketplace'"
+            type="button"
+            class="pv2-btn"
+            data-testid="pv2-install-archive-btn"
+            :disabled="installingId !== null || batchInstallProgress !== null"
+            @click="handleInstallFromArchive"
+          >
+            {{ isZh ? '安装本地 .solomd-plugin…' : 'Install .solomd-plugin…' }}
+          </button>
+          <button
+            v-if="props.activeTab === 'marketplace'"
+            type="button"
+            class="pv2-btn"
+            data-testid="pv2-link-dev-btn"
+            :disabled="installingId !== null || batchInstallProgress !== null"
+            @click="handleLinkDevFolder"
+          >
+            {{ isZh ? '挂载本地开发目录…' : 'Link Local Dev Folder…' }}
+          </button>
           <input
             v-model="customRegistryInput"
             type="text"
             class="pv2-input"
-            style="width: 220px;"
+            style="width: 200px;"
             :placeholder="isZh ? '自定义 registry.json 地址（可选）' : 'Custom registry.json URL (optional)'"
             spellcheck="false"
           />
           <button type="button" class="pv2-btn" :disabled="loadingRegistry || batchInstallProgress !== null" @click="loadMarketplace">
             ↻
           </button>
-          <button type="button" class="pv2-btn" @click="marketplaceOpen = false">✕</button>
+          <button v-if="props.activeTab === 'all'" type="button" class="pv2-btn" @click="marketplaceOpen = false">✕</button>
         </div>
       </div>
       <p v-if="registrySource" class="pv2-muted" style="margin: 0 0 8px; font-size: 11px;">
@@ -554,39 +1019,171 @@ onBeforeUnmount(() => {
             }}
           </button>
         </div>
-        <div v-for="entry in registryEntries" :key="entry.id" class="pv2-item">
-          <div class="pv2-item__info">
-            <div>
-              <strong>{{ entry.name }}</strong>
-              <span class="pv2-tag">v{{ entry.version }}</span>
-              <span v-if="entry.requiresUnzoo" class="pv2-tag pv2-tag--accent">Unzoo</span>
+        <!-- Search + Category Filter Pills for 28+ publishers -->
+        <div v-if="registryEntries.length > 0" class="pv2-market-toolbar">
+          <div class="pv2-market-search-wrap">
+            <input
+              v-model="marketplaceSearch"
+              type="search"
+              class="pv2-input pv2-market-search"
+              :placeholder="isZh ? `搜索 ${registryEntries.length} 个插件（如 X、小红书、微信公众号、CSDN…）` : `Search ${registryEntries.length} publishers (X, Instagram, Substack, WeChat…)`"
+              :aria-label="isZh ? '搜索插件市场' : 'Search plugin marketplace'"
+              spellcheck="false"
+            />
+            <button
+              v-if="marketplaceSearch"
+              type="button"
+              class="pv2-market-clear"
+              :aria-label="isZh ? '清空搜索' : 'Clear search'"
+              @click="marketplaceSearch = ''"
+            >✕</button>
+          </div>
+          <div class="pv2-filter-pills" role="tablist" :aria-label="isZh ? '插件分类筛选' : 'Filter plugins'">
+            <button
+              v-for="pill in marketplaceFilterPills"
+              :key="pill.id"
+              type="button"
+              role="tab"
+              class="pv2-pill"
+              :class="{ 'pv2-pill--active': marketplaceCategory === pill.id }"
+              :aria-selected="marketplaceCategory === pill.id"
+              @click="marketplaceCategory = pill.id"
+            >
+              <span>{{ pill.label }}</span>
+              <span class="pv2-pill__count">{{ pill.count }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div v-if="filteredRegistryEntries.length === 0" class="pv2-empty-filter">
+          <div class="pv2-empty-filter__text">
+            <strong>
+              {{
+                marketplaceSearch.trim()
+                  ? (isZh ? `未找到「${marketplaceSearch.trim()}」相关插件` : `${recruitCopy.inAppEmptyTitle}: "${marketplaceSearch.trim()}"`)
+                  : recruitCopy.inAppEmptyTitle
+              }}
+            </strong>
+            <span class="pv2-muted">{{ recruitCopy.inAppEmptyDesc }}</span>
+          </div>
+          <div class="pv2-inline-btns">
+            <button type="button" class="pv2-btn pv2-btn--xs" @click="resetMarketplaceFilters">
+              {{ isZh ? '重置筛选' : 'Reset Filters' }}
+            </button>
+            <button
+              type="button"
+              class="pv2-btn pv2-btn--xs pv2-btn--primary"
+              @click="openExternalSafe(buildSubmitPluginUrl(marketplaceSearch))"
+            >
+              {{ recruitCopy.inAppSubmitBtn }}
+            </button>
+            <button
+              type="button"
+              class="pv2-btn pv2-btn--xs"
+              @click="openExternalSafe(PLUGINS_AI_GUIDE_URL)"
+            >
+              {{ recruitCopy.inAppAiGuideBtn }} →
+            </button>
+          </div>
+        </div>
+        <div v-else class="pv2-grid">
+          <div
+            v-for="entry in filteredRegistryEntries"
+            :key="entry.id"
+            class="pv2-item pv2-item--grid"
+            :class="{ 'pv2-item--installed': installedVersionOf(entry.id) === entry.version }"
+          >
+            <div class="pv2-item__head">
+              <div class="pv2-item__title-wrap">
+                <strong class="pv2-item__name">{{ entry.name }}</strong>
+                <span class="pv2-tag">v{{ entry.version }}</span>
+              </div>
+              <span
+                v-if="installedVersionOf(entry.id) === entry.version"
+                class="pv2-badge pv2-badge--ok"
+              >
+                {{ isZh ? '已安装 ✓' : 'Installed ✓' }}
+              </span>
+            </div>
+            <div class="pv2-item__badges">
+              <span
+                class="pv2-badge"
+                :class="entry.requiresUnzoo ? 'pv2-badge--unzoo' : 'pv2-badge--openapi'"
+              >
+                {{ entry.requiresUnzoo ? 'Unzoo' : 'OpenAPI' }}
+              </span>
+              <span class="pv2-badge pv2-badge--region">
+                {{ classifyPluginRegion(entry) === 'china' ? (isZh ? '国内' : 'CN') : (isZh ? '海外' : 'Global') }}
+              </span>
+            </div>
+            <div class="pv2-item__author-row">
+              <button
+                v-if="safeCreatorHomepageUrl(entry.homepage)"
+                type="button"
+                class="pv2-author pv2-author--link"
+                :title="`${entry.author || 'SoloMD Official'} (${safeCreatorHomepageUrl(entry.homepage)})`"
+                @click="openExternalSafe(entry.homepage)"
+              >
+                by {{ entry.author || 'SoloMD Official' }} ↗
+              </button>
+              <span
+                v-else
+                class="pv2-author"
+                :title="entry.author || 'SoloMD Official'"
+              >
+                by {{ entry.author || 'SoloMD Official' }}
+              </span>
             </div>
             <p v-if="entry.description" class="pv2-desc">{{ entry.description }}</p>
-            <div v-if="entry.allowedDomains && entry.allowedDomains.length" class="pv2-caps">
-              <code v-for="d in entry.allowedDomains" :key="d">{{ d }}</code>
+            <div class="pv2-item__foot">
+              <div v-if="entry.allowedDomains && entry.allowedDomains.length" class="pv2-caps pv2-caps--compact">
+                <code v-for="d in entry.allowedDomains.slice(0, 2)" :key="d">{{ d }}</code>
+                <code v-if="entry.allowedDomains.length > 2">+{{ entry.allowedDomains.length - 2 }}</code>
+              </div>
+              <button
+                type="button"
+                class="pv2-btn"
+                :class="installedVersionOf(entry.id) === entry.version ? '' : 'pv2-btn--primary'"
+                :disabled="installingId !== null || batchInstallProgress !== null"
+                @click="handleInstallFromRegistry(entry)"
+              >
+                {{
+                  installingId === entry.id
+                    ? (isZh ? '安装中…' : 'Installing…')
+                    : installedVersionOf(entry.id) === entry.version
+                      ? (isZh ? '重装' : 'Reinstall')
+                      : installedVersionOf(entry.id)
+                        ? (isZh ? '更新' : 'Update')
+                        : (isZh ? '安装' : 'Install')
+                }}
+              </button>
             </div>
           </div>
-          <button
-            type="button"
-            class="pv2-btn pv2-btn--primary"
-            :disabled="installingId !== null"
-            @click="handleInstallFromRegistry(entry)"
-          >
-            {{
-              installingId === entry.id
-                ? (isZh ? '安装中…' : 'Installing…')
-                : installedVersionOf(entry.id) === entry.version
-                  ? (isZh ? '重装' : 'Reinstall')
-                  : installedVersionOf(entry.id)
-                    ? (isZh ? '更新' : 'Update')
-                    : (isZh ? '安装' : 'Install')
-            }}
-          </button>
+        </div>
+
+        <!-- Creator Recruitment Banner -->
+        <div v-if="registryEntries.length > 0" class="pv2-recruit-banner">
+          <div class="pv2-recruit-banner__copy">
+            <strong>🚀 {{ recruitCopy.inAppTitle }}</strong>
+            <span class="pv2-muted">{{ recruitCopy.inAppDesc }}</span>
+          </div>
+          <div class="pv2-inline-btns">
+            <button type="button" class="pv2-btn pv2-btn--xs pv2-btn--primary" @click="openExternalSafe(PLUGINS_WANTED_URL)">
+              {{ recruitCopy.inAppWantedBtn }}
+            </button>
+            <button type="button" class="pv2-btn pv2-btn--xs" @click="openExternalSafe(PLUGINS_AI_GUIDE_URL)">
+              {{ recruitCopy.inAppAiGuideBtn }}
+            </button>
+            <button type="button" class="pv2-btn pv2-btn--xs" @click="openExternalSafe(PLUGINS_SUBMIT_SKILL_URL)">
+              {{ recruitCopy.inAppSkillBtn }}
+            </button>
+          </div>
         </div>
       </div>
     </div>
 
     <!-- Installed v2 plugins -->
+    <template v-if="showInstalledPane">
     <div v-if="loadingInstalled" class="pv2-muted">
       {{ isZh ? '正在加载已安装插件…' : 'Loading installed plugins…' }}
     </div>
@@ -615,7 +1212,12 @@ onBeforeUnmount(() => {
             >
               {{ expandedPluginId === pl.manifest.id ? (isZh ? '收起配置' : 'Hide') : (isZh ? '配置' : 'Configure') }}
             </button>
-            <button type="button" class="pv2-btn" :disabled="installingId !== null || batchInstallProgress !== null" @click="handleUninstall(pl)">
+            <button
+              type="button"
+              class="pv2-btn"
+              :disabled="installingId !== null || batchInstallProgress !== null || savingConfigId === pl.manifest.id || testingPluginId === pl.manifest.id"
+              @click="handleUninstall(pl)"
+            >
               {{ pl.source === 'dev-link' ? (isZh ? '取消挂载' : 'Unlink') : (isZh ? '卸载' : 'Uninstall') }}
             </button>
           </div>
@@ -641,14 +1243,17 @@ onBeforeUnmount(() => {
                 v-model="draftSecrets[pl.manifest.id][field.key]"
                 type="password"
                 class="pv2-input"
+                :class="{ 'pv2-input--invalid': Boolean(fieldIssueFor(pl, field.key)) }"
                 style="flex: 1;"
-                :placeholder="pl.configuredSecrets.includes(field.key) ? '••••••••（留空保持不变）' : (field.placeholder || '')"
+                :disabled="savingConfigId === pl.manifest.id || testingPluginId === pl.manifest.id"
+                :placeholder="pl.configuredSecrets.includes(field.key) ? (isZh ? '••••••••（留空保持不变）' : '•••••••• (leave blank to keep)') : (field.placeholder || '')"
                 autocomplete="off"
               />
               <button
                 v-if="pl.configuredSecrets.includes(field.key)"
                 type="button"
                 class="pv2-btn"
+                :disabled="testingPluginId === pl.manifest.id || savingConfigId === pl.manifest.id"
                 @click="handleClearSecret(pl.manifest.id, field.key)"
               >
                 {{ isZh ? '清除' : 'Clear' }}
@@ -659,6 +1264,7 @@ onBeforeUnmount(() => {
               <input
                 v-model="draftConfigs[pl.manifest.id][field.key]"
                 type="checkbox"
+                :disabled="savingConfigId === pl.manifest.id || testingPluginId === pl.manifest.id"
               />
               <span>{{ field.description || field.label }}</span>
             </label>
@@ -667,6 +1273,8 @@ onBeforeUnmount(() => {
               v-else-if="field.type === 'select'"
               v-model="draftConfigs[pl.manifest.id][field.key]"
               class="pv2-input"
+              :class="{ 'pv2-input--invalid': Boolean(fieldIssueFor(pl, field.key)) }"
+              :disabled="savingConfigId === pl.manifest.id || testingPluginId === pl.manifest.id"
             >
               <option v-for="opt in field.options || []" :key="opt" :value="opt">{{ opt }}</option>
             </select>
@@ -676,6 +1284,8 @@ onBeforeUnmount(() => {
               v-model="(draftConfigs[pl.manifest.id][field.key] as string)"
               rows="3"
               class="pv2-input"
+              :class="{ 'pv2-input--invalid': Boolean(fieldIssueFor(pl, field.key)) }"
+              :disabled="savingConfigId === pl.manifest.id || testingPluginId === pl.manifest.id"
               :placeholder="field.placeholder || ''"
             />
 
@@ -684,24 +1294,84 @@ onBeforeUnmount(() => {
               v-model="(draftConfigs[pl.manifest.id][field.key] as string)"
               :type="field.type === 'number' ? 'number' : 'text'"
               class="pv2-input"
+              :class="{ 'pv2-input--invalid': Boolean(fieldIssueFor(pl, field.key)) }"
+              :disabled="savingConfigId === pl.manifest.id || testingPluginId === pl.manifest.id"
               :placeholder="field.placeholder || ''"
               spellcheck="false"
             />
+            <div v-if="fieldIssueFor(pl, field.key)" class="pv2-field-err" role="alert">
+              <span>{{ fieldIssueFor(pl, field.key)!.message }}</span>
+              <button
+                v-if="fieldIssueFor(pl, field.key)!.suggestedValue !== undefined"
+                type="button"
+                class="pv2-btn pv2-btn--xs"
+                :disabled="savingConfigId === pl.manifest.id || testingPluginId === pl.manifest.id"
+                @click="applySuggestedFieldValue(pl, field.type, fieldIssueFor(pl, field.key)!)"
+              >
+                {{ autoFixButtonLabel(field.type, fieldIssueFor(pl, field.key)!) }}
+              </button>
+            </div>
           </div>
 
-          <div style="display: flex; justify-content: flex-end; margin-top: 8px;">
+          <div class="pv2-form__actions">
+            <button
+              v-if="getTestableOpenApiPublisher(pl)"
+              type="button"
+              class="pv2-btn"
+              data-testid="plugin-test-btn"
+              :disabled="testingPluginId !== null || savingConfigId === pl.manifest.id"
+              @click="handleTestPluginConnection(pl)"
+            >
+              {{ testingPluginId === pl.manifest.id ? (isZh ? '测试中…' : 'Testing…') : (isZh ? '测试连接' : 'Test Connection') }}
+            </button>
             <button
               type="button"
               class="pv2-btn pv2-btn--primary"
-              :disabled="savingConfigId === pl.manifest.id"
+              :disabled="savingConfigId === pl.manifest.id || testingPluginId === pl.manifest.id"
               @click="handleSavePluginForm(pl)"
             >
               {{ savingConfigId === pl.manifest.id ? (isZh ? '保存中…' : 'Saving…') : (isZh ? '保存配置' : 'Save Config') }}
             </button>
           </div>
+          <div
+            v-if="testResults[pl.manifest.id]"
+            class="pv2-test-result"
+            :class="testResults[pl.manifest.id].ok ? 'pv2-test-result--ok' : 'pv2-test-result--err'"
+            role="status"
+          >
+            <div>
+              <strong>{{ testResults[pl.manifest.id].ok ? (isZh ? '✓ 测试通过：' : '✓ Connected: ') : (isZh ? '✕ 测试失败：' : '✕ Failed: ') }}</strong>
+              <span>{{ testResults[pl.manifest.id].message }}</span>
+            </div>
+            <p v-if="!testResults[pl.manifest.id].ok && testResults[pl.manifest.id].hint" class="pv2-test-hint">
+              {{ testResults[pl.manifest.id].hint }}
+            </p>
+            <details
+              v-if="testResults[pl.manifest.id].logs && testResults[pl.manifest.id].logs!.length > 0"
+              class="pv2-log-details"
+              :open="!testResults[pl.manifest.id].ok"
+            >
+              <summary class="pv2-log-details__summary">
+                {{ t('publish.testLogTitle', { count: testResults[pl.manifest.id].logs!.length }) }}
+              </summary>
+              <div class="pv2-log-details__bar">
+                <span class="pv2-muted">{{ t('publish.diagnosticRedactedNote') }}</span>
+                <button
+                  v-if="testResults[pl.manifest.id].report"
+                  type="button"
+                  class="pv2-btn pv2-btn--xs"
+                  @click="copyTestDiagnosticLog(testResults[pl.manifest.id].report)"
+                >
+                  {{ t('publish.copyLogBtn') }}
+                </button>
+              </div>
+              <pre class="pv2-log-pre">{{ testResults[pl.manifest.id].report }}</pre>
+            </details>
+          </div>
         </div>
       </div>
     </div>
+    </template>
   </section>
 </template>
 
@@ -716,26 +1386,37 @@ onBeforeUnmount(() => {
 }
 .pv2-btn {
   font-size: 11.5px;
+  font-weight: 500;
   padding: 4px 10px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  border: var(--bd-hair);
   background: var(--bg-elev, var(--bg));
   color: var(--text);
   cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), filter var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
 }
 .pv2-btn:hover:not(:disabled) {
   background: var(--fill-1);
 }
+.pv2-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
 .pv2-btn--primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--accent-fg, #fff);
+  background: var(--accent-strong, var(--accent));
+  border-color: transparent;
+  color: var(--accent-strong-fg, var(--accent-fg, #fff));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 1px 3px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+.pv2-btn--primary:hover:not(:disabled) {
+  background: var(--accent-strong, var(--accent));
+  filter: brightness(1.06);
 }
 .pv2-card {
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  padding: 12px 14px;
+  border: var(--bd-hair);
+  border-radius: var(--r-lg);
   background: var(--bg-elev, var(--bg));
+  box-shadow: var(--sh-card);
 }
 .pv2-card__row {
   display: flex;
@@ -797,9 +1478,14 @@ onBeforeUnmount(() => {
   gap: 8px;
   margin-top: 8px;
 }
+.pv2-endpoint-row > .pv2-muted {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
 .pv2-inline-btns {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
 }
 .pv2-input {
@@ -843,16 +1529,242 @@ onBeforeUnmount(() => {
   gap: 10px;
   padding: 8px;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: 8px;
+  background: var(--bg);
+  transition: border-color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
+}
+.pv2-market-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pv2-market-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.pv2-market-search {
+  padding-right: 28px;
+}
+.pv2-market-clear {
+  position: absolute;
+  right: 6px;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-3);
+  font-size: 11px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.pv2-market-clear:hover {
+  background: var(--fill-1);
+  color: var(--text);
+}
+.pv2-filter-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.pv2-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: var(--r-full);
+  border: var(--bd-hair);
+  background: var(--bg);
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+}
+.pv2-pill:hover {
+  background: var(--fill-1);
+  color: var(--text);
+}
+.pv2-pill--active {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--accent-text, var(--accent));
+  font-weight: 600;
+}
+.pv2-pill__count {
+  font-size: 10.5px;
+  opacity: 0.78;
+  font-variant-numeric: tabular-nums;
+}
+.pv2-empty-filter {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 20px 14px;
+  text-align: center;
+  border: 1px dashed color-mix(in srgb, var(--accent) 42%, var(--border));
+  border-radius: var(--r-lg);
+  background: color-mix(in srgb, var(--accent) 4%, var(--bg));
+}
+.pv2-empty-filter__text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 440px;
+  font-size: 12.5px;
+}
+.pv2-empty-filter .pv2-inline-btns {
+  justify-content: center;
+}
+.pv2-item__author-row {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.pv2-author {
+  font-size: 10.5px;
+  color: var(--text-3);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+.pv2-author--link {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--accent-text, var(--accent));
+  cursor: pointer;
+  font-family: inherit;
+}
+.pv2-author--link:hover {
+  text-decoration: underline;
+}
+.pv2-recruit-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+  padding: 11px 13px;
+  border-radius: var(--r-lg);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg));
+  box-shadow: var(--sh-card);
+}
+.pv2-recruit-banner__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 260px;
+  min-width: 0;
+  font-size: 12px;
+}
+.pv2-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(236px, 1fr));
+  gap: 8px;
+}
+.pv2-item--grid {
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 11px 12px;
+  border: var(--bd-hair);
+  box-shadow: var(--sh-card);
+  transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
+}
+.pv2-item--grid:hover {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  box-shadow: var(--sh-2);
+  transform: translateY(-1px);
+}
+.pv2-item--installed {
+  border-color: color-mix(in srgb, var(--success, #3a9d4e) 40%, var(--border));
+  background: color-mix(in srgb, var(--success, #3a9d4e) 5%, var(--bg));
+}
+.pv2-item__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+}
+.pv2-item__title-wrap {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+.pv2-item__name {
+  font-size: 12.5px;
+  line-height: 1.3;
+}
+.pv2-item__badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.pv2-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: var(--r-full);
+  white-space: nowrap;
+}
+.pv2-badge--ok {
+  background: color-mix(in srgb, var(--success, #3a9d4e) 16%, transparent);
+  color: var(--success, #3a9d4e);
+}
+.pv2-badge--openapi {
+  background: color-mix(in srgb, var(--success, #3a9d4e) 12%, transparent);
+  color: var(--success, #3a9d4e);
+}
+.pv2-badge--unzoo {
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+  color: var(--accent-text, var(--accent));
+}
+.pv2-badge--region {
+  background: var(--fill-1);
+  color: var(--text-2);
+}
+.pv2-item__foot {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 4px;
+}
+.pv2-caps--compact {
+  margin-top: 0;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 .pv2-item__info {
   flex: 1;
   min-width: 0;
 }
 .pv2-desc {
-  margin: 3px 0 0;
+  margin: 2px 0 0;
   font-size: 11.5px;
+  line-height: 1.45;
   color: var(--text-2);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 .pv2-tag {
   display: inline-block;
@@ -897,5 +1809,86 @@ onBeforeUnmount(() => {
 .pv2-form__label {
   font-size: 12px;
   font-weight: 600;
+}
+.pv2-form__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 8px;
+}
+.pv2-test-result {
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+.pv2-test-result--ok {
+  border: 1px solid color-mix(in srgb, #22c55e 45%, var(--border));
+  background: color-mix(in srgb, #22c55e 12%, var(--bg));
+  color: var(--text);
+}
+.pv2-test-result--err {
+  border: 1px solid color-mix(in srgb, #ef4444 45%, var(--border));
+  background: color-mix(in srgb, #ef4444 12%, var(--bg));
+  color: var(--text);
+}
+.pv2-input--invalid {
+  border-color: var(--danger, #ef4444);
+}
+.pv2-field-err {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--danger, #ef4444);
+}
+.pv2-btn--xs {
+  font-size: 11px;
+  padding: 2px 8px;
+}
+.pv2-test-hint {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+.pv2-log-details {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+  font-size: 11.5px;
+}
+.pv2-log-details__summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text-2);
+  user-select: none;
+}
+.pv2-log-details__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 5px 0;
+  flex-wrap: wrap;
+}
+.pv2-log-pre {
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 10.5px;
+  line-height: 1.45;
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: text;
 }
 </style>

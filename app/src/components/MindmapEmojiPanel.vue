@@ -9,8 +9,9 @@ import {
   MINDMAP_EMOJI_UPDATED_EVENT,
   addEmojiCategory,
   addIconsToCategory,
+  clampIconSelection,
   loadMindmapEmojiCategories,
-  moveIconInCategory,
+  moveIconWithSelection,
   removeEmojiCategory,
   removeIconFromCategory,
   resetMindmapEmojiCategories,
@@ -34,22 +35,176 @@ const emit = defineEmits<{
 const categories = ref<MindmapEmojiCategory[]>(loadMindmapEmojiCategories());
 const activeCatId = ref(categories.value[0]?.id ?? 'status');
 
+// #988 — Single-row horizontally scrollable category bar with left/right arrows & wheel scroll.
+const tabsTrackRef = ref<HTMLElement | null>(null);
+const canScrollTabsLeft = ref(false);
+const canScrollTabsRight = ref(false);
+let tabsResizeObserver: ResizeObserver | null = null;
+let tabsScrollTimer: number | null = null;
+
+function clearTabsScrollTimer(): void {
+  if (tabsScrollTimer !== null) {
+    window.clearTimeout(tabsScrollTimer);
+    tabsScrollTimer = null;
+  }
+}
+
+function updateTabsScrollState(): void {
+  const el = tabsTrackRef.value;
+  if (!el) {
+    canScrollTabsLeft.value = false;
+    canScrollTabsRight.value = false;
+    return;
+  }
+  const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
+  canScrollTabsLeft.value = el.scrollLeft > 1;
+  canScrollTabsRight.value = maxScroll - el.scrollLeft > 1;
+}
+
+function scrollTabsBy(delta: number): void {
+  const el = tabsTrackRef.value;
+  if (!el) return;
+  el.scrollBy({ left: delta, behavior: 'smooth' });
+  clearTabsScrollTimer();
+  tabsScrollTimer = window.setTimeout(() => {
+    tabsScrollTimer = null;
+    updateTabsScrollState();
+  }, 180);
+}
+
+function onTabsWheel(e: WheelEvent): void {
+  const el = tabsTrackRef.value;
+  if (!el) return;
+  const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+  if (delta === 0) return;
+  el.scrollLeft += delta;
+  updateTabsScrollState();
+}
+
+function attachTabsObserver(): void {
+  tabsResizeObserver?.disconnect();
+  tabsResizeObserver = null;
+  const el = tabsTrackRef.value;
+  if (!el) return;
+  updateTabsScrollState();
+  if (typeof ResizeObserver !== 'undefined') {
+    tabsResizeObserver = new ResizeObserver(() => updateTabsScrollState());
+    tabsResizeObserver.observe(el);
+  }
+}
+
 const managerOpen = ref(false);
 const managerDialogRef = ref<HTMLElement | null>(null);
+const resetDefaultsBtnRef = ref<HTMLButtonElement | null>(null);
+const deleteCategoryBtnRef = ref<HTMLButtonElement | null>(null);
+const deleteIconBtnRef = ref<HTMLButtonElement | null>(null);
+const confirmDialogRef = ref<HTMLElement | null>(null);
+const cancelConfirmBtnRef = ref<HTMLButtonElement | null>(null);
+const confirmDeleteBtnRef = ref<HTMLButtonElement | null>(null);
 let prevFocusedBeforeManager: HTMLElement | null = null;
 const newIconInput = ref('');
 const newCatName = ref('');
 const newCatIcon = ref('');
+const selectedIconIdx = ref<number | null>(null);
+
+type ConfirmAction =
+  | { kind: 'delete-icon'; catId: string; icon: string }
+  | { kind: 'delete-category'; catId: string; label: string; count: number }
+  | { kind: 'reset-defaults' };
+
+const confirmAction = ref<ConfirmAction | null>(null);
+const confirmDeleteOpen = computed(() => confirmAction.value !== null);
+
+const confirmAriaLabel = computed(() => {
+  const action = confirmAction.value;
+  if (!action) return '';
+  if (action.kind === 'reset-defaults') {
+    return props.isZh ? '确认恢复默认图标' : 'Confirm reset defaults';
+  }
+  if (action.kind === 'delete-category') {
+    return props.isZh ? '确认删除分类' : 'Confirm category deletion';
+  }
+  return props.isZh ? '确认删除图标' : 'Confirm icon deletion';
+});
+
+const confirmTitle = computed(() => {
+  const action = confirmAction.value;
+  if (!action) return '';
+  if (action.kind === 'reset-defaults') {
+    return props.isZh ? '确认恢复默认分类与图标？' : 'Reset all categories and icons to defaults?';
+  }
+  if (action.kind === 'delete-category') {
+    return props.isZh
+      ? `确认删除分类「${action.label}」？`
+      : `Delete category "${action.label}"?`;
+  }
+  return props.isZh ? '确认删除该图标？' : 'Delete this icon?';
+});
+
+const confirmDetailText = computed(() => {
+  const action = confirmAction.value;
+  if (!action) return '';
+  if (action.kind === 'reset-defaults') {
+    return props.isZh
+      ? '将覆盖所有自定义分类、图标及排序，恢复为内置默认配置。'
+      : 'All custom categories, icons, and ordering will be replaced with built-in defaults.';
+  }
+  if (action.kind === 'delete-category') {
+    return props.isZh
+      ? `该分类内的 ${action.count} 个图标将一并移除。`
+      : `All ${action.count} icon(s) inside this category will be removed.`;
+  }
+  return '';
+});
+
+const confirmOkLabel = computed(() => {
+  const action = confirmAction.value;
+  if (action?.kind === 'reset-defaults') {
+    return props.isZh ? '确认恢复' : 'Reset';
+  }
+  return props.isZh ? '确认删除' : 'Delete';
+});
 
 const activeCategory = computed(
   () => categories.value.find((c) => c.id === activeCatId.value) ?? categories.value[0],
 );
 
+const selectedIconValue = computed(() => {
+  const items = activeCategory.value?.items ?? [];
+  const idx = selectedIconIdx.value;
+  if (idx === null || idx < 0 || idx >= items.length) return null;
+  return items[idx];
+});
+
+function syncSelectionToActiveCategory(): void {
+  const len = activeCategory.value?.items.length ?? 0;
+  selectedIconIdx.value = clampIconSelection(len, selectedIconIdx.value);
+  if (confirmAction.value?.kind === 'delete-icon' && selectedIconIdx.value === null) {
+    confirmAction.value = null;
+  }
+}
+
 function syncFromStorage(): void {
+  const prevIcon = selectedIconValue.value;
   const loaded = loadMindmapEmojiCategories();
   categories.value = loaded;
   if (!loaded.some((c) => c.id === activeCatId.value)) {
     activeCatId.value = loaded[0]?.id ?? 'status';
+  }
+  syncSelectionToActiveCategory();
+  // #971 / #977 — Never keep an open confirmation aimed at a shifted/replaced icon or category.
+  const pending = confirmAction.value;
+  if (pending?.kind === 'delete-icon') {
+    if (selectedIconValue.value !== prevIcon || selectedIconValue.value !== pending.icon || activeCatId.value !== pending.catId) {
+      confirmAction.value = null;
+    }
+  } else if (pending?.kind === 'delete-category') {
+    const target = loaded.find((c) => c.id === pending.catId);
+    const labelChanged =
+      target !== undefined && target.labelZh !== pending.label && target.labelEn !== pending.label;
+    if (!target || loaded.length <= 1 || target.items.length !== pending.count || labelChanged) {
+      confirmAction.value = null;
+    }
   }
 }
 
@@ -59,6 +214,7 @@ function commitCategories(next: MindmapEmojiCategory[]): void {
     activeCatId.value = next[0]?.id ?? 'status';
   }
   saveMindmapEmojiCategories(next);
+  syncSelectionToActiveCategory();
 }
 
 function handleAddIcons(): void {
@@ -69,14 +225,94 @@ function handleAddIcons(): void {
   newIconInput.value = '';
 }
 
-function handleRemoveIconAt(idx: number): void {
-  if (!activeCategory.value) return;
-  commitCategories(removeIconFromCategory(categories.value, activeCategory.value.id, idx));
+function handleMoveSelectedIcon(delta: -1 | 1): void {
+  const cat = activeCategory.value;
+  const idx = selectedIconIdx.value;
+  if (!cat || idx === null) return;
+  const res = moveIconWithSelection(categories.value, cat.id, idx, delta);
+  selectedIconIdx.value = res.nextIndex;
+  commitCategories(res.categories);
 }
 
-function handleMoveIconAt(idx: number, delta: -1 | 1): void {
-  if (!activeCategory.value) return;
-  commitCategories(moveIconInCategory(categories.value, activeCategory.value.id, idx, delta));
+function focusReturnTargetForAction(action: ConfirmAction | null): void {
+  const preferred =
+    action?.kind === 'reset-defaults'
+      ? resetDefaultsBtnRef.value
+      : action?.kind === 'delete-category'
+        ? deleteCategoryBtnRef.value
+        : deleteIconBtnRef.value;
+  if (preferred && preferred.isConnected && !preferred.disabled) {
+    preferred.focus({ preventScroll: true });
+  } else {
+    managerDialogRef.value?.focus({ preventScroll: true });
+  }
+}
+
+function openConfirm(action: ConfirmAction): void {
+  confirmAction.value = action;
+  void nextTick(() => {
+    confirmDeleteBtnRef.value?.focus({ preventScroll: true });
+  });
+}
+
+function requestDeleteSelectedIcon(): void {
+  if (!activeCategory.value || selectedIconValue.value === null) return;
+  openConfirm({
+    kind: 'delete-icon',
+    catId: activeCategory.value.id,
+    icon: selectedIconValue.value,
+  });
+}
+
+function requestDeleteActiveCategory(): void {
+  const cat = activeCategory.value;
+  if (!cat || categories.value.length <= 1) return;
+  openConfirm({
+    kind: 'delete-category',
+    catId: cat.id,
+    label: props.isZh ? cat.labelZh : cat.labelEn,
+    count: cat.items.length,
+  });
+}
+
+function requestResetDefaults(): void {
+  openConfirm({ kind: 'reset-defaults' });
+}
+
+function cancelDeleteSelectedIcon(): void {
+  const prev = confirmAction.value;
+  confirmAction.value = null;
+  void nextTick(() => {
+    focusReturnTargetForAction(prev);
+  });
+}
+
+function confirmDeleteSelectedIcon(): void {
+  const action = confirmAction.value;
+  confirmAction.value = null;
+  if (!action) return;
+
+  if (action.kind === 'delete-icon') {
+    const cat = activeCategory.value;
+    const idx = selectedIconIdx.value;
+    if (cat && cat.id === action.catId && idx !== null && idx >= 0 && idx < cat.items.length && cat.items[idx] === action.icon) {
+      commitCategories(removeIconFromCategory(categories.value, cat.id, idx));
+    }
+  } else if (action.kind === 'delete-category') {
+    if (categories.value.length > 1 && categories.value.some((c) => c.id === action.catId)) {
+      selectedIconIdx.value = null;
+      commitCategories(removeEmojiCategory(categories.value, action.catId));
+    }
+  } else if (action.kind === 'reset-defaults') {
+    selectedIconIdx.value = null;
+    const defaults = resetMindmapEmojiCategories();
+    categories.value = defaults;
+    activeCatId.value = defaults[0]?.id ?? 'status';
+  }
+
+  void nextTick(() => {
+    focusReturnTargetForAction(action);
+  });
 }
 
 function handleAddCategory(): void {
@@ -92,14 +328,11 @@ function handleAddCategory(): void {
 }
 
 function handleDeleteActiveCategory(): void {
-  if (!activeCategory.value || categories.value.length <= 1) return;
-  commitCategories(removeEmojiCategory(categories.value, activeCategory.value.id));
+  requestDeleteActiveCategory();
 }
 
 function handleResetDefaults(): void {
-  const defaults = resetMindmapEmojiCategories();
-  categories.value = defaults;
-  activeCatId.value = defaults[0]?.id ?? 'status';
+  requestResetDefaults();
 }
 
 function onCatNameEnter(e: KeyboardEvent): void {
@@ -116,7 +349,59 @@ function onNewIconEnter(e: KeyboardEvent): void {
 
 function onManagerKeydown(e: KeyboardEvent): void {
   if (!managerOpen.value) return;
-  if (e.isComposing || e.keyCode === 229) return;
+  if (e.isComposing || e.keyCode === 229 || e.repeat) return;
+  if (confirmDeleteOpen.value) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      cancelDeleteSelectedIcon();
+      return;
+    }
+    if (e.key === 'Tab') {
+      const cancelEl = cancelConfirmBtnRef.value;
+      const okEl = confirmDeleteBtnRef.value;
+      if (cancelEl && okEl) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (document.activeElement === cancelEl) okEl.focus({ preventScroll: true });
+        else cancelEl.focus({ preventScroll: true });
+      }
+      return;
+    }
+    if (e.key === 'Enter' || e.key === ' ' || e.code === 'Space' || e.code === 'NumpadEnter') {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (
+        target &&
+        target !== document.body &&
+        target !== managerDialogRef.value &&
+        (!confirmDialogRef.value || !confirmDialogRef.value.contains(target))
+      ) {
+        return;
+      }
+      // Respect explicit focus on the Cancel button when pressing Enter/Space
+      if (target && target.dataset.emgrConfirm === 'cancel') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        cancelDeleteSelectedIcon();
+        return;
+      }
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      confirmDeleteSelectedIcon();
+      return;
+    }
+    return;
+  }
   if (e.key === 'Escape') {
     e.preventDefault();
     e.stopImmediatePropagation();
@@ -124,32 +409,62 @@ function onManagerKeydown(e: KeyboardEvent): void {
   }
 }
 
+watch(activeCatId, () => {
+  confirmAction.value = null;
+  selectedIconIdx.value = (activeCategory.value?.items.length ?? 0) > 0 ? 0 : null;
+  void nextTick(() => {
+    const activeBtn = tabsTrackRef.value?.querySelector<HTMLElement>('.mm-emoji__tab.is-active');
+    activeBtn?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    updateTabsScrollState();
+  });
+});
+
+watch(categories, () => {
+  void nextTick(updateTabsScrollState);
+});
+
 watch(managerOpen, (isOpen) => {
   if (isOpen) {
+    confirmAction.value = null;
+    selectedIconIdx.value = (activeCategory.value?.items.length ?? 0) > 0 ? 0 : null;
     prevFocusedBeforeManager = document.activeElement as HTMLElement | null;
     void nextTick(() => {
       managerDialogRef.value?.focus({ preventScroll: true });
     });
-  } else if (prevFocusedBeforeManager) {
-    const el = prevFocusedBeforeManager;
-    prevFocusedBeforeManager = null;
-    if (el.isConnected) el.focus({ preventScroll: true });
+  } else {
+    confirmAction.value = null;
+    if (prevFocusedBeforeManager) {
+      const el = prevFocusedBeforeManager;
+      prevFocusedBeforeManager = null;
+      if (el.isConnected) el.focus({ preventScroll: true });
+    }
   }
 });
 
 watch(
   () => props.open,
   (isOpen) => {
-    if (!isOpen) managerOpen.value = false;
-    else syncFromStorage();
+    if (!isOpen) {
+      managerOpen.value = false;
+      clearTabsScrollTimer();
+      tabsResizeObserver?.disconnect();
+      tabsResizeObserver = null;
+    } else {
+      syncFromStorage();
+      void nextTick(attachTabsObserver);
+    }
   },
 );
 
 onMounted(() => {
   window.addEventListener(MINDMAP_EMOJI_UPDATED_EVENT, syncFromStorage);
   window.addEventListener('keydown', onManagerKeydown, true);
+  if (props.open) void nextTick(attachTabsObserver);
 });
 onBeforeUnmount(() => {
+  clearTabsScrollTimer();
+  tabsResizeObserver?.disconnect();
+  tabsResizeObserver = null;
   window.removeEventListener(MINDMAP_EMOJI_UPDATED_EVENT, syncFromStorage);
   window.removeEventListener('keydown', onManagerKeydown, true);
 });
@@ -185,20 +500,50 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <div class="mm-emoji__tabs" role="tablist">
+    <!-- #988 — Single-row scrollable category strip with left/right arrows & mouse wheel scroll -->
+    <div class="mm-emoji__tabs-bar" @wheel.prevent="onTabsWheel">
       <button
-        v-for="cat in categories"
-        :key="cat.id"
         type="button"
-        role="tab"
-        class="mm-emoji__tab"
-        :class="{ 'is-active': cat.id === activeCategory?.id }"
-        :aria-selected="cat.id === activeCategory?.id"
-        :title="isZh ? cat.labelZh : cat.labelEn"
-        @click="activeCatId = cat.id"
+        class="mm-emoji__tabs-nav"
+        data-mm-tab-scroll="left"
+        :disabled="!canScrollTabsLeft"
+        :title="isZh ? '向左滚动分类' : 'Scroll categories left'"
+        :aria-label="isZh ? '向左滚动分类' : 'Scroll categories left'"
+        @click="scrollTabsBy(-140)"
       >
-        <span class="mm-emoji__tab-ico">{{ cat.icon }}</span>
-        <span>{{ isZh ? cat.labelZh : cat.labelEn }}</span>
+        «
+      </button>
+      <div
+        ref="tabsTrackRef"
+        class="mm-emoji__tabs"
+        role="tablist"
+        @scroll="updateTabsScrollState"
+      >
+        <button
+          v-for="cat in categories"
+          :key="cat.id"
+          type="button"
+          role="tab"
+          class="mm-emoji__tab"
+          :class="{ 'is-active': cat.id === activeCategory?.id }"
+          :aria-selected="cat.id === activeCategory?.id"
+          :title="isZh ? cat.labelZh : cat.labelEn"
+          @click="activeCatId = cat.id"
+        >
+          <span class="mm-emoji__tab-ico">{{ cat.icon }}</span>
+          <span>{{ isZh ? cat.labelZh : cat.labelEn }}</span>
+        </button>
+      </div>
+      <button
+        type="button"
+        class="mm-emoji__tabs-nav"
+        data-mm-tab-scroll="right"
+        :disabled="!canScrollTabsRight"
+        :title="isZh ? '向右滚动分类' : 'Scroll categories right'"
+        :aria-label="isZh ? '向右滚动分类' : 'Scroll categories right'"
+        @click="scrollTabsBy(140)"
+      >
+        »
       </button>
     </div>
 
@@ -249,8 +594,10 @@ onBeforeUnmount(() => {
             <strong>{{ isZh ? '图标管理（自定义分类与图标）' : 'Manage Custom Emoji Icons & Categories' }}</strong>
             <div class="mm-emgr__head-actions">
               <button
+                ref="resetDefaultsBtnRef"
                 type="button"
                 class="mm-emgr__btn"
+                data-emgr-action="reset-defaults"
                 :title="isZh ? '恢复为内置默认分类与图标' : 'Reset to default categories and icons'"
                 @click="handleResetDefaults"
               >
@@ -273,8 +620,10 @@ onBeforeUnmount(() => {
               <div class="mm-emgr__sec-head">
                 <span class="mm-emgr__label">{{ isZh ? '图标分类' : 'Categories' }}</span>
                 <button
+                  ref="deleteCategoryBtnRef"
                   type="button"
                   class="mm-emgr__btn mm-emgr__btn--danger"
+                  data-emgr-action="delete-category"
                   :disabled="categories.length <= 1"
                   @click="handleDeleteActiveCategory"
                 >
@@ -322,11 +671,13 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <!-- Active category icons: Add + Reorder + Delete -->
+            <!-- Active category icons: Add + Shared Reorder/Delete Toolbar -->
             <div v-if="activeCategory" class="mm-emgr__sec mm-emgr__sec--grow">
-              <span class="mm-emgr__label">
-                {{ isZh ? `「${activeCategory.labelZh}」中的图标（点击 ← / → 调整顺序，× 删除）` : `Icons in "${activeCategory.labelEn}" (reorder with ← / →, remove with ×)` }}
-              </span>
+              <div class="mm-emgr__sec-head">
+                <span class="mm-emgr__label">
+                  {{ isZh ? `「${activeCategory.labelZh}」中的图标（先选中图标，再使用操作按钮）` : `Icons in "${activeCategory.labelEn}" (select an icon to reorder or delete)` }}
+                </span>
+              </div>
               <div class="mm-emgr__row">
                 <input
                   v-model="newIconInput"
@@ -345,42 +696,66 @@ onBeforeUnmount(() => {
                 </button>
               </div>
 
-              <div class="mm-emgr__icons">
-                <div
+              <div class="mm-emgr__ops-bar" role="toolbar" :aria-label="isZh ? '选中图标操作' : 'Selected icon actions'">
+                <span class="mm-emgr__ops-status">
+                  <template v-if="selectedIconValue !== null && selectedIconIdx !== null">
+                    {{ isZh ? '已选：' : 'Selected: ' }}
+                    <span class="mm-emgr__ops-ico">{{ selectedIconValue }}</span>
+                    <span class="mm-emgr__cnt">#{{ selectedIconIdx + 1 }} / {{ activeCategory.items.length }}</span>
+                  </template>
+                  <template v-else>
+                    {{ isZh ? '点击下方任意图标以选中' : 'Click an icon below to select' }}
+                  </template>
+                </span>
+                <div class="mm-emgr__ops-btns">
+                  <button
+                    type="button"
+                    class="mm-emgr__btn"
+                    data-emgr-action="move-left"
+                    :disabled="selectedIconIdx === null || selectedIconIdx <= 0"
+                    :title="isZh ? '前移选中图标' : 'Move selected icon left'"
+                    @click="handleMoveSelectedIcon(-1)"
+                  >
+                    {{ isZh ? '← 前移' : '← Move Left' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="mm-emgr__btn"
+                    data-emgr-action="move-right"
+                    :disabled="selectedIconIdx === null || selectedIconIdx >= activeCategory.items.length - 1"
+                    :title="isZh ? '后移选中图标' : 'Move selected icon right'"
+                    @click="handleMoveSelectedIcon(1)"
+                  >
+                    {{ isZh ? '后移 →' : 'Move Right →' }}
+                  </button>
+                  <button
+                    ref="deleteIconBtnRef"
+                    type="button"
+                    class="mm-emgr__btn mm-emgr__btn--danger"
+                    data-emgr-action="delete"
+                    :disabled="selectedIconIdx === null"
+                    :title="isZh ? '删除选中图标' : 'Delete selected icon'"
+                    @click="requestDeleteSelectedIcon"
+                  >
+                    {{ isZh ? '删除' : 'Delete' }}
+                  </button>
+                </div>
+              </div>
+
+              <div class="mm-emgr__icons" role="listbox" :aria-label="isZh ? '图标列表' : 'Icon list'">
+                <button
                   v-for="(ico, idx) in activeCategory.items"
                   :key="`${activeCategory.id}-m-${idx}-${ico}`"
+                  type="button"
+                  role="option"
                   class="mm-emgr__chip"
+                  :class="{ 'is-selected': idx === selectedIconIdx }"
+                  :aria-selected="idx === selectedIconIdx"
+                  :title="`${ico} (#${idx + 1})`"
+                  @click="selectedIconIdx = idx"
                 >
                   <span class="mm-emgr__chip-ico">{{ ico }}</span>
-                  <div class="mm-emgr__chip-ops">
-                    <button
-                      type="button"
-                      class="mm-emgr__mini"
-                      :disabled="idx === 0"
-                      :title="isZh ? '前移' : 'Move left'"
-                      @click="handleMoveIconAt(idx, -1)"
-                    >
-                      ←
-                    </button>
-                    <button
-                      type="button"
-                      class="mm-emgr__mini"
-                      :disabled="idx === activeCategory.items.length - 1"
-                      :title="isZh ? '后移' : 'Move right'"
-                      @click="handleMoveIconAt(idx, 1)"
-                    >
-                      →
-                    </button>
-                    <button
-                      type="button"
-                      class="mm-emgr__mini mm-emgr__mini--del"
-                      :title="isZh ? '删除' : 'Delete'"
-                      @click="handleRemoveIconAt(idx)"
-                    >
-                      ×
-                    </button>
-                  </div>
-                </div>
+                </button>
                 <div v-if="activeCategory.items.length === 0" class="mm-emoji__empty">
                   {{ isZh ? '该分类目前没有图标，请在上方输入框粘贴或输入 Emoji 后点击「添加图标」。' : 'No icons in this category yet. Enter or paste emojis above to add.' }}
                 </div>
@@ -393,6 +768,49 @@ onBeforeUnmount(() => {
               {{ isZh ? '完成' : 'Done' }}
             </button>
           </footer>
+
+          <!-- #971 / #977 Secondary confirmation modal (Enter/Space confirms, Escape cancels) -->
+          <div
+            v-if="confirmDeleteOpen && confirmAction"
+            class="mm-emgr__confirm-mask"
+            role="alertdialog"
+            aria-modal="true"
+            :aria-label="confirmAriaLabel"
+            @mousedown.stop
+          >
+            <div ref="confirmDialogRef" class="mm-emgr__confirm">
+              <div class="mm-emgr__confirm-title">
+                {{ confirmTitle }}
+              </div>
+              <div class="mm-emgr__confirm-body">
+                <span v-if="confirmAction.kind === 'delete-icon'" class="mm-emgr__confirm-ico">{{ confirmAction.icon }}</span>
+                <span v-else-if="confirmDetailText" class="mm-emgr__confirm-detail">{{ confirmDetailText }}</span>
+                <span class="mm-emgr__confirm-hint">
+                  {{ isZh ? '按 Enter 或 空格 确认，按 Esc 取消' : 'Press Enter or Space to confirm, Esc to cancel' }}
+                </span>
+              </div>
+              <div class="mm-emgr__confirm-actions">
+                <button
+                  ref="cancelConfirmBtnRef"
+                  type="button"
+                  class="mm-emgr__btn"
+                  data-emgr-confirm="cancel"
+                  @click="cancelDeleteSelectedIcon"
+                >
+                  {{ isZh ? '取消' : 'Cancel' }}
+                </button>
+                <button
+                  ref="confirmDeleteBtnRef"
+                  type="button"
+                  class="mm-emgr__btn mm-emgr__btn--danger-solid"
+                  data-emgr-confirm="ok"
+                  @click="confirmDeleteSelectedIcon"
+                >
+                  {{ confirmOkLabel }}
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </Teleport>
@@ -406,6 +824,8 @@ onBeforeUnmount(() => {
   right: 10px;
   z-index: 30;
   width: 300px;
+  /* #983 — Fixed panel height so switching categories never resizes the picker */
+  height: min(360px, calc(100% - 20px));
   max-height: calc(100% - 20px);
   display: flex;
   flex-direction: column;
@@ -463,24 +883,68 @@ onBeforeUnmount(() => {
 .mm-emoji__close:hover {
   color: var(--text);
 }
-.mm-emoji__tabs {
+.mm-emoji__tabs-bar {
+  flex: 0 0 auto;
   display: flex;
-  flex-wrap: wrap;
-  gap: 3px;
-  padding: 6px 8px;
-  max-height: 92px;
-  overflow-y: auto;
-  overflow-x: hidden;
+  align-items: center;
+  gap: 2px;
+  padding: 5px 4px;
   border-bottom: 1px solid var(--border);
+  background: var(--bg-elev, var(--bg));
+  /* Keep physical left/right scroll math consistent under RTL locales */
+  direction: ltr;
+}
+.mm-emoji__tabs-nav {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.12s ease, opacity 0.12s ease, color 0.12s ease;
+}
+.mm-emoji__tabs-nav:hover:not(:disabled) {
+  background: var(--fill-1, rgba(127, 127, 127, 0.14));
+  color: var(--accent, #2563eb);
+}
+.mm-emoji__tabs-nav:disabled {
+  color: var(--text-muted, var(--text-3, #6b7280));
+  opacity: 0.28;
+  cursor: default;
+}
+.mm-emoji__tabs {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 3px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.mm-emoji__tabs::-webkit-scrollbar {
+  display: none;
 }
 .mm-emoji__tab {
+  flex: 0 0 auto;
+  white-space: nowrap;
   appearance: none;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-muted, var(--text-3, #6b7280));
   border-radius: 5px;
-  padding: 2px 6px;
-  font-size: 11px;
+  padding: 3px 7px;
+  font-size: 11.5px;
   display: inline-flex;
   align-items: center;
   gap: 3px;
@@ -503,6 +967,8 @@ onBeforeUnmount(() => {
 /* #964 — Strictly prevent horizontal scrollbar even with Windows 17px vertical scrollbar */
 .mm-emoji__grid {
   flex: 1 1 auto;
+  min-height: 0;
+  align-content: start;
   overflow-y: auto;
   overflow-x: hidden;
   padding: 8px;
@@ -589,8 +1055,11 @@ onBeforeUnmount(() => {
   padding: 20px;
 }
 .mm-emgr {
+  position: relative;
+  /* #983 — Fixed modal dimensions so switching categories keeps action anchors stable */
   width: min(560px, 94vw);
-  max-height: min(640px, 88vh);
+  height: min(620px, 88vh);
+  max-height: 88vh;
   background: var(--bg-elev, var(--bg));
   color: var(--text);
   border: 1px solid color-mix(in srgb, var(--text) 16%, var(--border));
@@ -600,6 +1069,7 @@ onBeforeUnmount(() => {
   flex-direction: column;
   overflow: hidden;
   outline: none;
+  box-sizing: border-box;
 }
 .mm-emgr__head {
   display: flex;
@@ -721,59 +1191,137 @@ onBeforeUnmount(() => {
   border-color: #ef4444;
   color: #ef4444;
 }
-.mm-emgr__icons {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(108px, 1fr));
-  gap: 6px;
-  max-height: 270px;
-  overflow-y: auto;
-  overflow-x: hidden;
-  padding: 4px 2px;
+.mm-emgr__btn--danger-solid {
+  background: #ef4444;
+  border-color: #ef4444;
+  color: #fff;
+  font-weight: 600;
 }
-.mm-emgr__chip {
+.mm-emgr__btn--danger-solid:hover:not(:disabled) {
+  color: #fff;
+  opacity: 0.92;
+}
+.mm-emgr__ops-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 4px;
-  padding: 4px 6px;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
   border: 1px solid var(--border);
   border-radius: 7px;
-  background: var(--bg);
+  background: var(--bg-soft, var(--fill-1, rgba(127, 127, 127, 0.06)));
 }
-.mm-emgr__chip-ico {
-  font-size: 17px;
-  line-height: 1;
-}
-.mm-emgr__chip-ops {
+.mm-emgr__ops-status {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-}
-.mm-emgr__mini {
-  appearance: none;
-  border: 1px solid transparent;
-  background: transparent;
+  gap: 6px;
+  font-size: 12px;
   color: var(--text-muted, var(--text-3, #6b7280));
-  border-radius: 4px;
-  width: 20px;
-  height: 20px;
-  padding: 0;
-  font-size: 11px;
+}
+.mm-emgr__ops-ico {
+  font-size: 18px;
   line-height: 1;
-  cursor: pointer;
 }
-.mm-emgr__mini:hover:not(:disabled) {
-  border-color: var(--border);
+.mm-emgr__ops-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.mm-emgr__icons {
+  flex: 1 1 auto;
+  min-height: 120px;
+  align-content: start;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(46px, 1fr));
+  gap: 6px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 4px 2px;
+  box-sizing: border-box;
+}
+.mm-emgr__chip {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 42px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
   color: var(--text);
+  cursor: pointer;
+  box-sizing: border-box;
+  transition: border-color 0.1s ease, background 0.1s ease;
+}
+.mm-emgr__chip:hover {
   background: var(--fill-1, rgba(127, 127, 127, 0.12));
+  border-color: color-mix(in srgb, var(--accent, #2563eb) 45%, var(--border));
 }
-.mm-emgr__mini:disabled {
-  opacity: 0.25;
-  cursor: not-allowed;
+.mm-emgr__chip.is-selected {
+  border: 2px solid var(--accent, #2563eb);
+  background: color-mix(in srgb, var(--accent, #2563eb) 14%, var(--bg));
 }
-.mm-emgr__mini--del:hover:not(:disabled) {
-  color: #ef4444;
-  border-color: rgba(239, 68, 68, 0.4);
+.mm-emgr__chip-ico {
+  font-size: 20px;
+  line-height: 1;
+}
+.mm-emgr__confirm-mask {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  background: rgba(0, 0, 0, 0.42);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.mm-emgr__confirm {
+  width: min(320px, 92%);
+  background: var(--bg-elev, var(--bg));
+  color: var(--text);
+  border: 1px solid color-mix(in srgb, var(--text) 18%, var(--border));
+  border-radius: 10px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.35);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.mm-emgr__confirm-title {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.mm-emgr__confirm-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.mm-emgr__confirm-detail {
+  width: 100%;
+  font-size: 13px;
+  color: var(--text);
+  line-height: 1.45;
+}
+.mm-emgr__confirm-ico {
+  font-size: 28px;
+  line-height: 1;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+.mm-emgr__confirm-hint {
+  font-size: 12px;
+  color: var(--text-muted, var(--text-3, #6b7280));
+  line-height: 1.4;
+}
+.mm-emgr__confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }
 .mm-emgr__foot {
   display: flex;

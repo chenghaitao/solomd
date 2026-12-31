@@ -8,7 +8,7 @@ use std::ptr;
 use tokio::sync::oneshot;
 
 // Matches --header-h in tokens.css, in CSS pixels before WebKit page zoom.
-const HEADER_HEIGHT: f64 = 52.0;
+const HEADER_HEIGHT: f64 = 46.0;
 const TRAFFIC_LIGHT_LEFT: f64 = 20.0;
 const FULL_SCREEN_STYLE: usize = 1 << 14;
 
@@ -91,4 +91,60 @@ pub fn align(
 unsafe fn button_frame_in_window(button: *mut AnyObject) -> NSRect {
     let bounds: NSRect = msg_send![button, bounds];
     msg_send![button, convertRect: bounds, toView: ptr::null::<AnyObject>()]
+}
+
+/// #966 — Live AppKit fullscreen probe result, distinguishing main-thread
+/// timeout from a confirmed `NSWindowStyleMaskFullScreen` read or torn-down window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeFullscreenProbe {
+    Fullscreen,
+    Windowed,
+    Timeout,
+    WindowGone,
+}
+
+/// #966 — Query AppKit's live `NSWindowStyleMaskFullScreen` bit directly.
+/// `tao`'s `Window::is_fullscreen()` clears its cached flag synchronously when
+/// `set_fullscreen(false)` is called, before `toggleFullScreen:` even starts
+/// animating on macOS 13 Ventura.
+pub async fn is_native_fullscreen_async(
+    window: &tauri::WebviewWindow,
+    timeout: std::time::Duration,
+) -> NativeFullscreenProbe {
+    let (tx, rx) = oneshot::channel();
+    let res = window.with_webview(move |platform| unsafe {
+        let ns_window = platform.ns_window().cast::<AnyObject>();
+        if ns_window.is_null() {
+            let _ = tx.send(NativeFullscreenProbe::WindowGone);
+            return;
+        }
+        let style: usize = msg_send![ns_window, styleMask];
+        let _ = tx.send(if (style & FULL_SCREEN_STYLE) != 0 {
+            NativeFullscreenProbe::Fullscreen
+        } else {
+            NativeFullscreenProbe::Windowed
+        });
+    });
+    if res.is_err() {
+        return NativeFullscreenProbe::WindowGone;
+    }
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(state)) => state,
+        _ => NativeFullscreenProbe::Timeout,
+    }
+}
+
+/// #966 — Last-resort AppKit exit when `tao`'s cached fullscreen state has
+/// desynced (reads `false`) while `NSWindowStyleMaskFullScreen` is still set.
+pub fn exit_native_fullscreen_if_set(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    window.with_webview(move |platform| unsafe {
+        let ns_window = platform.ns_window().cast::<AnyObject>();
+        if ns_window.is_null() {
+            return;
+        }
+        let style: usize = msg_send![ns_window, styleMask];
+        if (style & FULL_SCREEN_STYLE) != 0 {
+            let _: () = msg_send![ns_window, toggleFullScreen: ptr::null::<AnyObject>()];
+        }
+    })
 }

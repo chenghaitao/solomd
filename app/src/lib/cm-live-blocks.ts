@@ -32,6 +32,7 @@ import {
   openChartContextMenu,
   openDiagramSourceDialog,
 } from './diagram-actions';
+import { applyTableCellMarkers, formatTableCellWithMarkers } from './plain-markers';
 import { frozenFieldDuringComposition, isImeSafeFlushTransaction } from './cm-ime-guard';
 import { applySearchMarksIn, clearSearchMarksIn, findPreviewHitsInText } from './preview-search-hits';
 import {
@@ -1183,6 +1184,7 @@ export interface DomTableEditorAdapter {
   source: string;
   from: number;
   to: number;
+  filePath?: string;
   isReadOnly: () => boolean;
   commitMarkdown: (markdown: string, nextFocus: { row: number; col: number } | null) => void;
   exitTable: (direction: 'before' | 'after' | 'stay') => void;
@@ -1233,24 +1235,104 @@ function getCellTextSelectionOffsets(cell: HTMLElement): { text: string; from: n
   return { text, from, to };
 }
 
-function setCellTextAndSelection(cell: HTMLElement, nextText: string, selFrom: number, selTo: number): void {
-  cell.textContent = nextText;
+/**
+ * #982 — Normalize browser-reserialized HTML (`&nbsp;` vs `\u00A0`, `&#39;` vs `'`)
+ * so `cell.innerHTML` comparison skips unnecessary DOM rebuilds on ordinary typing
+ * inside formatted spans, trailing spaces, or links containing apostrophes.
+ */
+export function normalizeTableCellHtmlForCompare(html: string): string {
+  return html.replace(/&nbsp;/g, '\u00A0').replace(/&#39;/g, "'");
+}
+
+function restoreCellTextSelection(cell: HTMLElement, selFrom: number, selTo: number): void {
   const sel = window.getSelection();
   if (!sel) return;
-  let textNode = cell.firstChild;
-  if (!textNode || textNode.nodeType !== Node.TEXT_NODE) {
-    textNode = document.createTextNode(nextText);
-    cell.textContent = '';
-    cell.appendChild(textNode);
-  }
-  const len = nextText.length;
-  const from = Math.max(0, Math.min(selFrom, len));
-  const to = Math.max(from, Math.min(selTo, len));
+  const fullLen = (cell.textContent ?? '').length;
+  const from = Math.max(0, Math.min(selFrom, fullLen));
+  const to = Math.max(from, Math.min(selTo, fullLen));
+
   const nextRange = document.createRange();
-  nextRange.setStart(textNode, from);
-  nextRange.setEnd(textNode, to);
+  if (typeof document.createTreeWalker === 'function' && typeof NodeFilter !== 'undefined') {
+    const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+    const textNodes: Text[] = [];
+    let cur = walker.nextNode() as Text | null;
+    while (cur) {
+      textNodes.push(cur);
+      cur = walker.nextNode() as Text | null;
+    }
+    let offset = 0;
+    let startNode: Node | null = null;
+    let startOff = 0;
+    let endNode: Node | null = null;
+    let endOff = 0;
+    const isInsideMarker = (t: Text): boolean =>
+      Boolean(t.parentElement?.closest?.('.plain-md-marker'));
+
+    for (let i = 0; i < textNodes.length; i++) {
+      const node = textNodes[i];
+      const len = node.data.length;
+      if (!startNode && from <= offset + len) {
+        if (
+          from === to &&
+          from === offset + len &&
+          isInsideMarker(node) &&
+          i + 1 < textNodes.length &&
+          !isInsideMarker(textNodes[i + 1])
+        ) {
+          startNode = textNodes[i + 1];
+          startOff = 0;
+          endNode = textNodes[i + 1];
+          endOff = 0;
+          break;
+        }
+        startNode = node;
+        startOff = from - offset;
+      }
+      if (!endNode && to <= offset + len) {
+        endNode = node;
+        endOff = to - offset;
+      }
+      offset += len;
+    }
+    if (!startNode) {
+      const lastText = textNodes[textNodes.length - 1] ?? null;
+      if (lastText) {
+        startNode = lastText;
+        startOff = lastText.data.length;
+      } else {
+        startNode = cell;
+        startOff = 0;
+      }
+    }
+    if (!endNode) {
+      endNode = startNode;
+      endOff = startOff;
+    }
+    nextRange.setStart(startNode, startOff);
+    nextRange.setEnd(endNode, endOff);
+  } else {
+    let textNode = cell.firstChild;
+    if (!textNode || textNode.nodeType !== Node.TEXT_NODE) {
+      textNode = document.createTextNode(cell.textContent ?? '');
+      cell.textContent = '';
+      cell.appendChild(textNode);
+    }
+    nextRange.setStart(textNode, from);
+    nextRange.setEnd(textNode, to);
+  }
   sel.removeAllRanges();
   sel.addRange(nextRange);
+}
+
+function setCellTextAndSelection(cell: HTMLElement, nextText: string, selFrom: number, selTo: number): void {
+  const keepStyled = cell.closest?.('[data-table-markers-applied="1"]') != null;
+  const styled = keepStyled ? formatTableCellWithMarkers(nextText) : null;
+  if (styled != null) {
+    cell.innerHTML = styled;
+  } else {
+    cell.textContent = nextText;
+  }
+  restoreCellTextSelection(cell, selFrom, selTo);
 }
 
 const INLINE_TABLE_FORMATS: ReadonlySet<FormatKind> = new Set([
@@ -1402,6 +1484,7 @@ export function bindDomTableCellEditor(
   }
 
   let active: { cell: HTMLTableCellElement; row: number; col: number; html: string } | null = null;
+  let cellComposing = false;
   let written = false;
   let suppressCommit = false;
   const listenerCleanups: Array<() => void> = [];
@@ -1545,6 +1628,7 @@ export function bindDomTableCellEditor(
     const a = active;
     if (!a) return null;
     active = null;
+    cellComposing = false;
     const text = a.cell.textContent ?? '';
     a.cell.classList.remove('cm-live-table__cell--editing');
     a.cell.removeAttribute('contenteditable');
@@ -1608,7 +1692,19 @@ export function bindDomTableCellEditor(
     clearSearchMarksIn(cell);
     lastAnchor = { row, col };
     active = { cell, row, col, html: cell.innerHTML };
-    cell.textContent = cellText(m, row, col);
+    const rawText = cellText(m, row, col);
+    // #982 — When `alwaysShowMarkers` is enabled on this table, keep the
+    // formatted inline HTML + muted markers inside the editing cell instead of
+    // flattening to plain text, eliminating visual jump/format loss on entry.
+    const styledHtml =
+      wrap.dataset.tableMarkersApplied === '1' ? formatTableCellWithMarkers(rawText) : null;
+    if (styledHtml != null) {
+      if (normalizeTableCellHtmlForCompare(cell.innerHTML) !== normalizeTableCellHtmlForCompare(styledHtml)) {
+        cell.innerHTML = styledHtml;
+      }
+    } else {
+      cell.textContent = rawText;
+    }
     cell.classList.add('cm-live-table__cell--editing');
     cell.setAttribute('contenteditable', 'true');
     cell.setAttribute('spellcheck', 'false');
@@ -2138,17 +2234,43 @@ export function bindDomTableCellEditor(
   // window handlers (without this, typing English characters in a table cell
   // bubbles `beforeinput`/`input` to `.cm-content` and replaces the cell on
   // every keystroke so only 1 character appears).
+  const syncActiveCellStyledHtml = () => {
+    if (!active || cellComposing || wrap.dataset.tableMarkersApplied !== '1') return;
+    const cell = active.cell;
+    const offsets = getCellTextSelectionOffsets(cell);
+    if (!offsets) return;
+    const styled = formatTableCellWithMarkers(offsets.text);
+    if (styled != null) {
+      if (normalizeTableCellHtmlForCompare(cell.innerHTML) !== normalizeTableCellHtmlForCompare(styled)) {
+        cell.innerHTML = styled;
+        restoreCellTextSelection(cell, offsets.from, offsets.to);
+      }
+    } else if (cell.querySelector?.('.plain-md-marker, strong, em, del, mark, code, a')) {
+      cell.textContent = offsets.text;
+      restoreCellTextSelection(cell, offsets.from, offsets.to);
+    }
+  };
+
   onWrap('keydown', (ev: KeyboardEvent) => {
     if (active) ev.stopPropagation();
   });
+  onWrap('click', (ev: MouseEvent) => {
+    if (!active) return;
+    const targetEl = unwrapEventElement(ev.target);
+    const anchor = targetEl?.closest?.('a') as HTMLAnchorElement | null;
+    if (anchor) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (ev.metaKey || ev.ctrlKey) {
+        openRenderedLink(anchor, ev, adapter.filePath);
+      }
+    }
+  });
   for (const evName of [
     'beforeinput',
-    'input',
     'keypress',
     'keyup',
-    'compositionstart',
     'compositionupdate',
-    'compositionend',
     'copy',
     'cut',
   ] as const) {
@@ -2156,6 +2278,23 @@ export function bindDomTableCellEditor(
       if (active) ev.stopPropagation();
     });
   }
+  onWrap('compositionstart', (ev: Event) => {
+    if (!active) return;
+    cellComposing = true;
+    ev.stopPropagation();
+  });
+  onWrap('compositionend', (ev: Event) => {
+    if (!active) return;
+    cellComposing = false;
+    ev.stopPropagation();
+    syncActiveCellStyledHtml();
+  });
+  onWrap('input', (ev: Event) => {
+    if (!active) return;
+    ev.stopPropagation();
+    if ((ev as InputEvent).isComposing || cellComposing) return;
+    syncActiveCellStyledHtml();
+  });
   // #913 — Stop paste bubbling out of an active table cell, and handle Linux
   // Wayland/WebKitGTK empty clipboardData offers via the OS clipboard fallback.
   onWrap('paste', (ev: ClipboardEvent) => {
@@ -2311,6 +2450,7 @@ class TableWidget extends WidgetType {
   private readonly from: number;
   private readonly to: number;
   private readonly hideSourceBtn: boolean;
+  private readonly showMarkers: boolean;
 
   constructor(
     source: string,
@@ -2320,6 +2460,7 @@ class TableWidget extends WidgetType {
     from: number = -1,
     to: number = -1,
     hideSourceBtn: boolean = false,
+    showMarkers: boolean = false,
   ) {
     super();
     this.source = source;
@@ -2329,6 +2470,7 @@ class TableWidget extends WidgetType {
     this.from = from;
     this.to = to;
     this.hideSourceBtn = hideSourceBtn;
+    this.showMarkers = showMarkers;
   }
 
   private get heightKey(): string {
@@ -2351,6 +2493,7 @@ class TableWidget extends WidgetType {
       other.from === this.from &&
       other.to === this.to &&
       other.hideSourceBtn === this.hideSourceBtn &&
+      other.showMarkers === this.showMarkers &&
       other.deps === this.deps
     );
   }
@@ -2384,6 +2527,10 @@ class TableWidget extends WidgetType {
     // <pre><code> block when sliced out of its parent list context.
     const rawHtml = renderMarkdown(dedentTableSource(this.source));
     wrap.innerHTML = rewriteImageUrls(rawHtml, this.imageRoot, this.filePath, { useRemoteCache: true });
+    if (this.showMarkers) {
+      applyTableCellMarkers(wrap, parseTable(extractListTablePrefix(this.source).cleanSource));
+      wrap.dataset.tableMarkersApplied = '1';
+    }
     installSvgImageFallbacks(wrap);
     trackImageHeights(wrap);
     const cellEditor = this.createCellEditor(wrap, view);
@@ -2431,7 +2578,7 @@ class TableWidget extends WidgetType {
     wrap.addEventListener('mousedown', (ev: MouseEvent) => {
       if (ev.button !== 0 || !view || this.startLine <= 0) return;
       const target = ev.target as Element | null;
-      if (target?.closest?.('a')) return;
+      if (target?.closest?.('a') && !target.closest('.cm-live-table__cell--editing')) return;
       const cell = target?.closest?.('th, td') as HTMLTableCellElement | null;
       const tr = target?.closest?.('tr') as HTMLTableRowElement | null;
       if (!cell && !tr) return;
@@ -2531,6 +2678,7 @@ class TableWidget extends WidgetType {
       source: this.source,
       from: this.from,
       to: this.to,
+      filePath: this.filePath,
       isReadOnly: () => view.state.readOnly,
       commitMarkdown: (markdown) => {
         view.dispatch({
@@ -2862,7 +3010,7 @@ const embedEditSourceAnnotation = Annotation.define<boolean>();
 let activeNoteEmbedPointerCount = 0;
 const noteEmbedCleanupFns = new WeakMap<HTMLElement, () => void>();
 
-function isDomSelectionInsideNoteEmbed(): boolean {
+export function isDomSelectionInsideNoteEmbed(): boolean {
   if (typeof document === 'undefined' || typeof document.getSelection !== 'function') {
     return false;
   }
@@ -2870,9 +3018,33 @@ function isDomSelectionInsideNoteEmbed(): boolean {
   if (!sel) return false;
   const checkNode = (n: Node | null): boolean => {
     const el = n instanceof Element ? n : n?.parentElement;
-    return Boolean(el?.closest('.cm-live-block--note-embed'));
+    return Boolean(el?.closest('.cm-live-block--note-embed, .md-note-embed-card'));
   };
   return checkNode(sel.anchorNode) || checkNode(sel.focusNode);
+}
+
+/** #990 — Return selected plain text when BOTH ends of the browser DOM
+ *  selection lie inside the same rendered `![[...]]` note embed card (and not
+ *  wholly inside its header action buttons). */
+export function getNoteEmbedSelectedText(): string {
+  if (typeof document === 'undefined' || typeof document.getSelection !== 'function') {
+    return '';
+  }
+  const sel = document.getSelection();
+  if (!sel || sel.isCollapsed) return '';
+  const findCard = (n: Node | null): Element | null => {
+    const el = n instanceof Element ? n : n?.parentElement;
+    return el?.closest('.cm-live-block--note-embed, .md-note-embed-card') ?? null;
+  };
+  const anchorCard = findCard(sel.anchorNode);
+  const focusCard = findCard(sel.focusNode);
+  if (!anchorCard || anchorCard !== focusCard) return '';
+  const inActions = (n: Node | null): boolean => {
+    const el = n instanceof Element ? n : n?.parentElement;
+    return Boolean(el?.closest('.md-note-embed-card__actions'));
+  };
+  if (inActions(sel.anchorNode) && inActions(sel.focusNode)) return '';
+  return sel.toString();
 }
 
 function noteEmbedLineHasWidget(state: EditorState, field: StateField<DecorationSet>, pos: number): boolean {
@@ -4400,6 +4572,12 @@ interface BlockOptions {
    */
   pureWysiwyg?: () => boolean;
   /**
+   * #978 — When `alwaysShowMarkers` is on (and not Pure WYSIWYG), show muted
+   * inline Markdown markers inside rendered table cells so formatting stays
+   * consistent with text outside tables and reduces jump on cell edit.
+   */
+  showMarkers?: () => boolean;
+  /**
    * #889 — Clicking a rendered chart opens the zoom overlay. Off by default;
    * the right-click menu always offers zoom / copy / edit.
    */
@@ -4413,6 +4591,7 @@ function buildBlockDecorations(state: EditorState, opts: BlockOptions): Decorati
         const cursorLineEnd = state.doc.lineAt(sel.to).number;
         const keepSource = opts.keepSource?.() === true;
         const pureWysiwyg = !keepSource && opts.pureWysiwyg?.() === true;
+        const showTableMarkers = !pureWysiwyg && opts.showMarkers?.() === true;
 
         // Single pass over the whole doc — for each line, decide:
         //   * is it a standalone image line we should replace? (1 line)
@@ -5157,6 +5336,7 @@ function buildBlockDecorations(state: EditorState, opts: BlockOptions): Decorati
                         blockFrom,
                         blockTo,
                         pureWysiwyg,
+                        showTableMarkers,
                       ),
                       block: true,
                     }),
@@ -5901,6 +6081,14 @@ export const liveBlocksTheme = EditorView.theme({
     background: 'transparent',
     padding: '0',
     color: 'inherit',
+  },
+  '.cm-live-block--table .plain-md-marker': {
+    color: 'var(--text-faint, #888)',
+    fontWeight: '500',
+    whiteSpace: 'pre',
+  },
+  '.cm-live-block--table .plain-md-url': {
+    color: 'var(--md-url, var(--accent-text))',
   },
   '.cm-live-block--table .cm-live-table__cell--editing': {
     outline: '2px solid var(--accent)',

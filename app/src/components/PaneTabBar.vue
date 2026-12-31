@@ -955,7 +955,7 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 .pane-tabbar--pane {
-  height: 40px;
+  height: 38px;
   background: var(--bg);
   border-bottom: var(--bd-hair);
 }
@@ -1019,29 +1019,28 @@ onBeforeUnmount(() => {
   color: var(--text-2);
 }
 .tab--active {
-  /* Solid fill one step off the strip (5.0's `--fill-1` was too close to it,
-     which left the current tab reading as just another idle one), the name at
-     full contrast, and an accent rule on the top edge — the active-tab
-     language VS Code uses in both light and dark. The weight only moves 450 →
-     500: anything heavier changes the label's width, and the whole strip
-     shuffles sideways every time the current tab changes. */
-  background: var(--tab-active-bg);
-  color: var(--tab-active-fg);
-  font-weight: 500;
+  position: relative;
+  background: var(--bg);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: var(--sh-tab);
 }
 /* The top-edge rule. Inset to the tab's own rounded corners so it reads as a
    border on the pill, not a bar floating over it. */
 .tab--active::before {
   content: '';
   position: absolute;
-  inset: 0 0 auto 0;
+  left: 10px;
+  right: 10px;
+  bottom: 1px;
   height: 2px;
-  border-radius: var(--r-md) var(--r-md) 0 0;
-  background: var(--tab-active-indicator);
+  border-radius: var(--r-full);
+  background: var(--accent);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--accent) 45%, transparent);
 }
 .tab--active:hover {
-  background: var(--tab-active-bg-hover);
-  color: var(--tab-active-fg);
+  background: var(--bg);
+  color: var(--text);
 }
 .tab--dragging {
   opacity: 0.5;
@@ -1101,7 +1100,8 @@ onBeforeUnmount(() => {
   width: 6px;
   height: 6px;
   border-radius: var(--r-full);
-  background: var(--text-3);
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 .tab__close {
   position: absolute;
@@ -1218,6 +1218,7 @@ onBeforeUnmount(() => {
 }
 .tabbar__btn:active {
   background: var(--fill-2);
+  transform: scale(0.95);
 }
 
 /* §6 menu style (teleported to <body>; scoped attributes still apply). */

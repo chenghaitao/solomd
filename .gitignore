@@ -83,3 +83,5 @@ __pycache__/
 
 # WorkBuddy / agent tooling data (local only — never commit)
 .workbuddy/
+# Archived raw screenshots used as input for scripts/generate-aso-screenshots.mjs
+app-store/v5/screenshots-raw/

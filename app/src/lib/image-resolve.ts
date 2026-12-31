@@ -151,20 +151,60 @@ export function svgTextToDataUrl(svg: string): string {
 const TRANSPARENT_PIXEL =
   'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 
-/** In-memory cache of resolved SAF image data URLs (`saf:...` → `data:image/...;base64,...`). */
+/** In-memory bounded LRU cache of resolved SAF image data URLs (`saf:...` → `data:image/...;base64,...`). */
 const safImageDataUrlCache = new Map<string, string>();
+let safImageCacheBytes = 0;
 /** #814 — Bounded LRU cache for desktop local image IPC fallback data URLs. */
 const localImageDataUrlCache = new Map<string, string>();
-const LOCAL_IMAGE_CACHE_MAX = 64;
+let localImageCacheBytes = 0;
+const LOCAL_IMAGE_CACHE_MAX = 48;
+/** Cap total cached base64 image data URLs (~24 MB) so image-heavy notes never bloat V8 heap. */
+const IMAGE_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+const IMAGE_CACHE_MAX_SINGLE_BYTES = 6 * 1024 * 1024;
+
+function putBoundedImageCache(
+  cache: Map<string, string>,
+  getBytes: () => number,
+  setBytes: (n: number) => void,
+  key: string,
+  dataUrl: string,
+): void {
+  const bytes = dataUrl.length;
+  if (bytes > IMAGE_CACHE_MAX_SINGLE_BYTES) return;
+  const existing = cache.get(key);
+  if (existing !== undefined) {
+    setBytes(Math.max(0, getBytes() - existing.length));
+    cache.delete(key);
+  }
+  while (cache.size >= LOCAL_IMAGE_CACHE_MAX || getBytes() + bytes > IMAGE_CACHE_MAX_BYTES) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    const oldVal = cache.get(oldest);
+    cache.delete(oldest);
+    if (oldVal) setBytes(Math.max(0, getBytes() - oldVal.length));
+  }
+  cache.set(key, dataUrl);
+  setBytes(getBytes() + bytes);
+}
 
 function rememberLocalImageDataUrl(key: string, dataUrl: string): void {
-  if (localImageDataUrlCache.has(key)) {
-    localImageDataUrlCache.delete(key);
-  } else if (localImageDataUrlCache.size >= LOCAL_IMAGE_CACHE_MAX) {
-    const oldest = localImageDataUrlCache.keys().next().value;
-    if (oldest !== undefined) localImageDataUrlCache.delete(oldest);
-  }
-  localImageDataUrlCache.set(key, dataUrl);
+  putBoundedImageCache(
+    localImageDataUrlCache,
+    () => localImageCacheBytes,
+    (n) => { localImageCacheBytes = n; },
+    key,
+    dataUrl,
+  );
+}
+
+function rememberSafImageDataUrl(key: string, dataUrl: string): void {
+  putBoundedImageCache(
+    safImageDataUrlCache,
+    () => safImageCacheBytes,
+    (n) => { safImageCacheBytes = n; },
+    key,
+    dataUrl,
+  );
 }
 
 function isAndroidSharedStoragePath(p: string): boolean {
@@ -254,6 +294,21 @@ export function stripOverlappingTrailingSegments(baseDir: string, relSrc: string
   return null;
 }
 
+function activeSafWorkspaceFolder(): string | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem('solomd.workspace.v1');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { currentFolder?: unknown };
+    if (typeof parsed.currentFolder === 'string' && parsed.currentFolder.startsWith('saf:')) {
+      return parsed.currentFolder;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * #768 — Compute ordered fallback local paths for an Obsidian-style vault-root-relative
  * or workspace-relative image path when the primary note-relative path 404s.
@@ -265,10 +320,62 @@ export function resolveImageFallbackPaths(
   workspaceFolderOverride?: string | null,
 ): string[] {
   if (!src || /^(https?|data|blob|asset|tauri):/i.test(src)) return [];
-  if (filePath && filePath.startsWith('saf:')) return [];
   const p = cleanLocalImageSrc(src);
   const isAbsolute = p.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(p) || p.startsWith('saf:');
   if (isAbsolute || !filePath) return [];
+
+  // #993 — Android SAF vault-root-relative Obsidian image link fallbacks.
+  if (filePath.startsWith('saf:')) {
+    const normP = p.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!normP || normP.startsWith('./') || normP.startsWith('../')) return [];
+
+    const primary = resolveImagePath(src, imageRoot, filePath);
+    const candidates: string[] = [];
+    const seen = new Set<string>([primary.toLowerCase()]);
+    const addSaf = (raw: string) => {
+      const norm = normalizePath(raw);
+      const key = norm.toLowerCase();
+      if (!norm || seen.has(key)) return;
+      seen.add(key);
+      candidates.push(norm);
+    };
+
+    const docId = filePath.slice(4).replace(/\\/g, '/');
+    const colonIdx = docId.indexOf(':');
+    const volPrefix = colonIdx >= 0 ? `saf:${docId.slice(0, colonIdx + 1)}` : 'saf:';
+    const docRel = colonIdx >= 0 ? docId.slice(colonIdx + 1) : docId;
+    const slashIdx = docRel.lastIndexOf('/');
+    const docDir = slashIdx >= 0 ? docRel.slice(0, slashIdx) : '';
+    const noteDirSaf = docDir ? `${volPrefix}${docDir}` : volPrefix;
+
+    const wsRoot =
+      workspaceFolderOverride !== undefined
+        ? workspaceFolderOverride
+        : activeSafWorkspaceFolder();
+    if (wsRoot && wsRoot.startsWith('saf:')) {
+      const normWs = wsRoot.replace(/\\/g, '/').replace(/\/+$/, '');
+      const normNote = noteDirSaf.replace(/\\/g, '/').replace(/\/+$/, '');
+      if (
+        normNote.toLowerCase() === normWs.toLowerCase() ||
+        normNote.toLowerCase().startsWith(normWs.toLowerCase() + '/')
+      ) {
+        addSaf(`${normWs}/${normP}`);
+      }
+    }
+
+    if (normP.includes('/')) {
+      let cur = docDir;
+      for (let depth = 0; depth < 3; depth++) {
+        const s = cur.lastIndexOf('/');
+        if (s < 0) break;
+        const parent = cur.slice(0, s);
+        if (!parent) break;
+        addSaf(`${volPrefix}${parent}/${normP}`);
+        cur = parent;
+      }
+    }
+    return candidates;
+  }
 
   const primary = resolveImagePath(src, imageRoot, filePath);
   const candidates: string[] = [];
@@ -651,10 +758,7 @@ export async function loadSafImageDataUrl(localPath: string): Promise<string | n
     const b64 = await invoke<string>('saf_read_base64', { treeUri, docId });
     if (!b64) return null;
     const dataUrl = `data:${mime};base64,${b64}`;
-    safImageDataUrlCache.set(safPath, dataUrl);
-    if (localPath !== safPath) {
-      safImageDataUrlCache.set(localPath, dataUrl);
-    }
+    rememberSafImageDataUrl(safPath, dataUrl);
     return dataUrl;
   } catch {
     return null;
@@ -829,13 +933,22 @@ export function installSvgImageFallbacks(root: ParentNode): void {
     const candidateLocalPaths = [primaryLocalPath, ...fallbackLocalPaths].filter(Boolean);
 
     if (primaryLocalPath.startsWith('saf:')) {
-      const cached = safImageDataUrlCache.get(primaryLocalPath);
-      if (cached) {
-        img.src = cached;
+      const safCandidates = candidateLocalPaths.filter((c) => c.startsWith('saf:'));
+      const cachedHit = safCandidates
+        .map((c) => safImageDataUrlCache.get(c))
+        .find((u): u is string => Boolean(u));
+      if (cachedHit) {
+        img.src = cachedHit;
       } else {
-        void loadSafImageDataUrl(primaryLocalPath).then((dataUrl) => {
-          if (dataUrl) img.src = dataUrl;
-        });
+        void (async () => {
+          for (const candidate of safCandidates) {
+            const dataUrl = await loadSafImageDataUrl(candidate);
+            if (dataUrl) {
+              img.src = dataUrl;
+              return;
+            }
+          }
+        })();
       }
       continue;
     }

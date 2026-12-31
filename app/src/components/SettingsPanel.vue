@@ -5,7 +5,7 @@ import { getVersion } from '@tauri-apps/api/app';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { shortcutLabel } from '../lib/keybindings';
 import { invoke } from '@tauri-apps/api/core';
-import { useSettingsStore } from '../stores/settings';
+import { useSettingsStore, type AppLanguage, type ScrollbarStyle } from '../stores/settings';
 import { useCloudSyncStore } from '../stores/cloudSync';
 import { useTabsStore } from '../stores/tabs';
 import { useToastsStore } from '../stores/toasts';
@@ -31,6 +31,10 @@ function openToolbarCustomize() {
   // mounted earlier in <body> via Toolbar.vue) is never hidden behind Settings.
   emit('close');
   window.dispatchEvent(new CustomEvent('solomd:open-toolbar-customize'));
+}
+function openPublishFromSettings() {
+  emit('close');
+  window.dispatchEvent(new CustomEvent('solomd:open-publish-modal'));
 }
 
 function openUnusedAssetsModal() {
@@ -233,8 +237,22 @@ function withChord(key: string, actionId: string): string {
 // split into 6 groups so the user navigates by category, not by scroll.
 type SettingsCategory = 'basics' | 'writing' | 'sync' | 'integrations' | 'plugins' | 'export' | 'keys' | 'advanced';
 type BasicsSubTab = 'appearance' | 'typography' | 'editor' | 'preview' | 'layout' | 'navigation';
+type PluginsSubTab = 'installed' | 'marketplace' | 'lightweight';
 const activeCategory = ref<SettingsCategory>('basics');
 const activeBasicsBranch = ref<BasicsSubTab>('appearance');
+const activePluginsBranch = ref<PluginsSubTab>(IS_APP_STORE_BUILD ? 'lightweight' : 'installed');
+const pluginsBranches = computed<Array<{ id: PluginsSubTab; label: string }>>(() => {
+  const zh = isZhLocale.value;
+  const items: Array<{ id: PluginsSubTab; label: string }> = [];
+  if (!IS_APP_STORE_BUILD) {
+    items.push(
+      { id: 'installed', label: zh ? '插件配置' : 'Plugins Config' },
+      { id: 'marketplace', label: zh ? '插件市场' : 'Marketplace' },
+    );
+  }
+  items.push({ id: 'lightweight', label: zh ? '轻量级插件' : 'Lightweight Plugins' });
+  return items;
+});
 const basicsBranches = computed<Array<{ id: BasicsSubTab; label: string }>>(() => {
   const zh = isZhLocale.value;
   return [
@@ -268,7 +286,7 @@ const syncBranches = computed<Array<{ id: SyncSubTab; label: string }>>(() => {
 // (pages are toggled via CSS display), so one page's scrollTop leaked into
 // every other page. Reset to top on each category switch.
 const bodyEl = ref<HTMLElement | null>(null);
-watch([activeCategory, activeBasicsBranch, activeSyncBranch], () => {
+watch([activeCategory, activeBasicsBranch, activeSyncBranch, activePluginsBranch], () => {
   bodyEl.value?.scrollTo({ top: 0 });
 });
 // ---------------------------------------------------------------------------
@@ -657,12 +675,13 @@ const searching = computed(() => normalize(searchQuery.value).length > 0);
 const searchHitCount = ref(0);
 const catsWithHits = ref<Set<string>>(new Set());
 const catOrder = new Map(categories.map((c, i) => [c.id as string, i]));
-let flatCache: { lang: string; en: Map<string, string>; cur: Map<string, string> } | null = null;
+let flatCache: { lang: string; rawCur: unknown; en: Map<string, string>; cur: Map<string, string> } | null = null;
 
 function dictsFor(lang: string) {
-  if (!flatCache || flatCache.lang !== lang) {
+  const rawCur = lang === 'en' ? getDict('en') : getDict(lang);
+  if (!flatCache || flatCache.lang !== lang || flatCache.rawCur !== rawCur) {
     const en = flatten(getDict('en'));
-    flatCache = { lang, en, cur: lang === 'en' ? en : flatten(getDict(lang)) };
+    flatCache = { lang, rawCur, en, cur: lang === 'en' ? en : flatten(rawCur) };
   }
   return flatCache;
 }
@@ -885,7 +904,7 @@ function navVisible(id: string) {
 // Blocks appear and disappear with settings (v-if), so re-filter on changes.
 let bodyObserver: MutationObserver | null = null;
 watch(
-  [searchQuery, () => props.open, () => settings.language],
+  [searchQuery, () => props.open, () => settings.language, () => getDict(settings.language)],
   async () => {
     await nextTick();
     clearCurrentHit(); // a new query (or language) starts stepping over
@@ -937,7 +956,7 @@ function markGroups() {
 }
 let groupObserver: MutationObserver | null = null;
 watch(
-  [() => props.open, activeCategory, activeBasicsBranch, activeSyncBranch, searchQuery, () => settings.language],
+  [() => props.open, activeCategory, activeBasicsBranch, activeSyncBranch, activePluginsBranch, searchQuery, () => settings.language],
   async () => {
     await nextTick();
     markGroups();
@@ -967,6 +986,12 @@ function pickBasicsBranch(branch: BasicsSubTab) {
   searchQuery.value = '';
   activeCategory.value = 'basics';
   activeBasicsBranch.value = branch;
+}
+
+function pickPluginsBranch(branch: PluginsSubTab) {
+  searchQuery.value = '';
+  activeCategory.value = 'plugins';
+  activePluginsBranch.value = branch;
 }
 
 /** Esc clears a query before it closes the dialog, and ⌘F / Ctrl+F jumps to
@@ -1143,6 +1168,12 @@ void refreshSpellDicts();
 const tabs = useTabsStore();
 const toasts = useToastsStore();
 const dailyNotes = useDailyNotes();
+const dailyNotesTemplatePlaceholder = '# {{date}} ({{day}})\n\n← {{previous}} | {{next}} →\n\n## Today\n- [ ] \n\n## Notes\n';
+const dailyNotesTemplateHint = computed(() =>
+  lang.value === 'zh'
+    ? '可用变量：{{date}}（日期）、{{day}}（星期）、{{week}}（周数）、{{previous}}（前一天链接）、{{next}}（后一天链接）。留空则使用默认模板。'
+    : 'Tokens: {{date}}, {{day}}, {{week}}, {{previous}}, {{next}}. Leave empty to use the built-in default template.',
+);
 const organizingDaily = ref(false);
 async function organizeDailyNotes() {
   if (organizingDaily.value) return;
@@ -1648,9 +1679,21 @@ function onSelectPdfFont(v: string) {
         class="settings__body"
         :data-active-cat="searching ? undefined : activeCategory"
         :data-active-basics="searching ? undefined : activeBasicsBranch"
+        :data-active-plugins="searching ? undefined : activePluginsBranch"
         :data-searching="searching ? '' : undefined"
       >
-        <h2 v-if="!searching" class="settings__page-title">{{ t(activeCategoryLabelKey) }}</h2>
+        <div v-if="!searching" class="settings__page-head">
+          <h2 class="settings__page-title">{{ t(activeCategoryLabelKey) }}</h2>
+          <button
+            v-if="activeCategory === 'plugins' && !IS_APP_STORE_BUILD"
+            type="button"
+            class="settings__publish-btn"
+            data-testid="settings-publish-btn"
+            @click="openPublishFromSettings"
+          >
+            {{ isZhLocale ? '发布...' : 'Publish...' }}
+          </button>
+        </div>
         <!-- #668 — Sub-tabs for the Basics category so 50+ settings stay organized -->
         <nav
           v-if="!searching && activeCategory === 'basics'"
@@ -1691,6 +1734,26 @@ function onSelectPdfFont(v: string) {
             {{ sub.label }}
           </button>
         </nav>
+        <!-- #968 — Separate Plugins sub-tabs (Config / Marketplace / Lightweight) -->
+        <nav
+          v-if="!searching && activeCategory === 'plugins' && pluginsBranches.length > 1"
+          class="settings__sync-subnav"
+          role="tablist"
+          aria-label="Plugins navigation"
+        >
+          <button
+            v-for="sub in pluginsBranches"
+            :key="sub.id"
+            type="button"
+            role="tab"
+            class="settings__sync-subnav-tab"
+            :class="{ 'settings__sync-subnav-tab--active': activePluginsBranch === sub.id }"
+            :aria-selected="activePluginsBranch === sub.id"
+            @click="pickPluginsBranch(sub.id)"
+          >
+            {{ sub.label }}
+          </button>
+        </nav>
         <template v-if="searching">
           <h2
             v-for="(c, i) in categories"
@@ -1707,10 +1770,11 @@ function onSelectPdfFont(v: string) {
           <label>{{ t('settings.language') }}</label>
           <select
             :value="settings.language"
-            @change="settings.setLanguage(($event.target as HTMLSelectElement).value as 'en' | 'zh' | 'ja' | 'ko' | 'de' | 'fr' | 'es' | 'pt' | 'it' | 'pl' | 'nl' | 'tr' | 'sv' | 'uk' | 'ru')"
+            @change="settings.setLanguage(($event.target as HTMLSelectElement).value as AppLanguage)"
           >
             <option value="en">English</option>
-            <option value="zh">中文</option>
+            <option value="zh">简体中文</option>
+            <option value="zh-TW">繁體中文</option>
             <option value="ja">日本語</option>
             <option value="ko">한국어</option>
             <option value="de">Deutsch</option>
@@ -1722,8 +1786,27 @@ function onSelectPdfFont(v: string) {
             <option value="nl">Nederlands</option>
             <option value="tr">Türkçe</option>
             <option value="sv">Svenska</option>
+            <option value="no">Norsk</option>
+            <option value="da">Dansk</option>
+            <option value="fi">Suomi</option>
+            <option value="cs">Čeština</option>
             <option value="uk">Українська</option>
             <option value="ru">Русский</option>
+            <option value="ar">العربية</option>
+            <option value="he">עברית</option>
+            <option value="fa">فارسی</option>
+            <option value="ur">اردو</option>
+            <option value="vi">Tiếng Việt</option>
+            <option value="id">Bahasa Indonesia</option>
+            <option value="ms">Bahasa Melayu</option>
+            <option value="th">ภาษาไทย</option>
+            <option value="hi">हिन्दी</option>
+            <option value="ca">Català</option>
+            <option value="ro">Română</option>
+            <option value="hu">Magyar</option>
+            <option value="el">Ελληνικά</option>
+            <option value="sk">Slovenčina</option>
+            <option value="hr">Hrvatski</option>
           </select>
         </section>
 
@@ -2108,19 +2191,29 @@ function onSelectPdfFont(v: string) {
         </section>
 
         <section data-cat="basics" data-basics="editor">
-          <label>
-            <input type="checkbox" :checked="settings.showEditorMinimap" @change="settings.toggleEditorMinimap()" />
-            {{ isZhLocale ? '编辑器缩略图（Minimap）' : 'Editor minimap' }}
-          </label>
-          <div class="hint">
-            {{ isZhLocale
-              ? '在编辑区右侧显示全文缩略图，点击或拖动即可快速跳转，滚轮可直接滚动文档。默认桌面端开启。'
-              : 'Show a full-document overview on the right edge of the editor. Click or drag to jump, or scroll over it with the wheel. On by default on desktop.' }}
-          </div>
+          <label>{{ t('settings.scrollbarStyle') }}</label>
+          <select
+            :value="settings.scrollbarStyle"
+            @change="settings.setScrollbarStyle(($event.target as HTMLSelectElement).value as ScrollbarStyle)"
+          >
+            <option value="slim">{{ t('settings.scrollbarStyleSlim') }}</option>
+            <option value="classic">{{ t('settings.scrollbarStyleClassic') }}</option>
+            <option value="auto-hide">{{ t('settings.scrollbarStyleAutoHide') }}</option>
+            <option value="hidden">{{ t('settings.scrollbarStyleHidden') }}</option>
+          </select>
+          <div class="hint">{{ t('settings.scrollbarStyleHint') }}</div>
         </section>
 
         <section data-cat="basics" data-basics="editor">
-          <label>{{ isZhLocale ? '缩略图宽度' : 'Minimap width' }}: {{ settings.minimapWidth }}px</label>
+          <label>
+            <input type="checkbox" :checked="settings.showEditorMinimap" @change="settings.toggleEditorMinimap()" />
+            {{ t('settings.showEditorMinimap') }}
+          </label>
+          <div class="hint">{{ t('settings.showEditorMinimapHint') }}</div>
+        </section>
+
+        <section data-cat="basics" data-basics="editor">
+          <label>{{ t('settings.minimapWidth') }}: {{ settings.minimapWidth }}px</label>
           <input
             type="range"
             min="48"
@@ -2373,13 +2466,9 @@ function onSelectPdfFont(v: string) {
         <section data-cat="basics" data-basics="preview">
           <label>
             <input type="checkbox" :checked="settings.showPreviewMinimap" @change="settings.togglePreviewMinimap()" />
-            {{ isZhLocale ? '预览/阅读缩略图（Minimap）' : 'Preview / reading minimap' }}
+            {{ t('settings.showPreviewMinimap') }}
           </label>
-          <div class="hint">
-            {{ isZhLocale
-              ? '在预览与阅读模式右侧显示文档块缩略图，点击或拖动即可跳转。默认关闭。'
-              : 'Show a block-level document overview on the right edge of Preview and Reading views. Click or drag to jump. Off by default.' }}
-          </div>
+          <div class="hint">{{ t('settings.showPreviewMinimapHint') }}</div>
         </section>
 
         <section data-cat="basics" data-basics="layout">
@@ -2733,13 +2822,29 @@ function onSelectPdfFont(v: string) {
         </section>
 
         <section v-if="!isMobile()" data-cat="basics" data-basics="layout">
-          <label>
+          <label v-if="winTitleBar">
+            <input type="checkbox" :checked="settings.mergeMenuAndTabBar" @change="settings.toggleMergeMenuAndTabBar()" />
+            {{ settings.language === 'zh' ? '菜单栏与标签栏合并（将打开的标签页合并到顶栏同一行，释放垂直编辑空间）' : 'Merge Menu Bar & Tab Bar (place open tabs in the top titlebar row to save vertical space)' }}
+          </label>
+          <label :style="winTitleBar ? 'margin-top: 6px;' : undefined">
             <input type="checkbox" :checked="settings.separateTabBarRow" @change="settings.toggleSeparateTabBarRow()" />
             {{ settings.language === 'zh' ? '独立标签栏行（将标签页置于顶栏下方独立一行）' : 'Separate Tab Bar Row (show tabs in a dedicated row below header)' }}
           </label>
           <label style="margin-top: 6px;">
             <input type="checkbox" :checked="settings.hideMenuBar" @change="settings.toggleHideMenuBar()" />
             {{ settings.language === 'zh' ? '隐藏顶部窗口菜单栏（Windows 标题栏中的 文件/编辑/段落 等菜单）' : 'Hide top in-window menu bar (File / Edit / Paragraph on Windows)' }}
+          </label>
+        </section>
+
+        <!-- #975 — Sidebar density & visibility toggles -->
+        <section data-cat="basics" data-basics="layout">
+          <label>
+            <input type="checkbox" :checked="settings.showSidebarRecent" @change="settings.toggleShowSidebarRecent()" />
+            {{ settings.language === 'zh' ? '侧边栏显示「最近」文档入口' : 'Show "Recent" entry in left sidebar' }}
+          </label>
+          <label v-if="!isMobile()" style="margin-top: 6px;">
+            <input type="checkbox" :checked="settings.showSidebarFooterSettings" @change="settings.toggleShowSidebarFooterSettings()" />
+            {{ settings.language === 'zh' ? '在侧边栏底部保留独立设置栏（关闭时设置入口收进侧边栏顶部，释放底部高度）' : 'Keep dedicated Settings button row at sidebar bottom (when off, Settings sits in sidebar header)' }}
           </label>
         </section>
 
@@ -2754,8 +2859,13 @@ function onSelectPdfFont(v: string) {
             <input type="checkbox" :checked="settings.toolbarShowLabels" @change="settings.toggleToolbarShowLabels()" />
             {{ settings.language === 'zh' ? '顶部工具栏按钮显示文字标签（搜索 / 导出 / 侧栏 / 更多）' : 'Show text labels on top toolbar buttons (Search / Export / Sidebar / More)' }}
           </label>
-          <label v-if="winTitleBar">
-            <input type="checkbox" :checked="settings.toolbarInTitlebar" @change="settings.toggleToolbarInTitlebar()" />
+          <label v-if="winTitleBar" :style="settings.mergeMenuAndTabBar ? 'opacity: 0.65;' : undefined">
+            <input
+              type="checkbox"
+              :checked="settings.toolbarInTitlebar || settings.mergeMenuAndTabBar"
+              :disabled="settings.mergeMenuAndTabBar"
+              @change="settings.toggleToolbarInTitlebar()"
+            />
             {{ t('toolbarCustom.dockInTitlebar') }}
           </label>
           <div style="margin-top: 6px;">
@@ -3010,9 +3120,13 @@ function onSelectPdfFont(v: string) {
           </p>
         </section>
 
-        <PluginsV2Section v-if="!IS_APP_STORE_BUILD" />
+        <PluginsV2Section
+          v-if="!IS_APP_STORE_BUILD"
+          :active-tab="searching ? 'all' : (activePluginsBranch === 'marketplace' ? 'marketplace' : 'installed')"
+          @open-marketplace="pickPluginsBranch('marketplace')"
+        />
 
-        <section data-cat="plugins">
+        <section data-cat="plugins" data-plugins="lightweight">
           <h3 class="settings__group-title">
             {{ isZhLocale ? '轻量扩展与自定义脚本 (.solomd/plugins)' : 'User Extensions & Custom Scripts (.solomd/plugins)' }}
           </h3>
@@ -3833,6 +3947,19 @@ function onSelectPdfFont(v: string) {
           <p class="setting-hint">{{ t('settings.dailyNotesOrganizeHint') }}</p>
         </section>
 
+        <section v-if="settings.dailyNotesEnabled" data-cat="advanced">
+          <label for="daily-notes-template">{{ t('settings.dailyNotesTemplate') }}</label>
+          <textarea
+            id="daily-notes-template"
+            class="settings__field settings__textarea"
+            rows="6"
+            :value="settings.dailyNotesTemplate"
+            :placeholder="dailyNotesTemplatePlaceholder"
+            @input="settings.setDailyNotesTemplate(($event.target as HTMLTextAreaElement).value)"
+          />
+          <p class="setting-hint">{{ dailyNotesTemplateHint }}</p>
+        </section>
+
         <div data-cat="export"><CitationPickerSettings /></div>
 
         <!-- App Store builds strip the AI / Agent / Recipes / CostMeter
@@ -4428,6 +4555,7 @@ function onSelectPdfFont(v: string) {
   overflow-y: auto;
 }
 .settings__nav-item {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 9px;
@@ -4443,6 +4571,7 @@ function onSelectPdfFont(v: string) {
   border-radius: 7px;
   cursor: default;
   text-align: left;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
 .settings__nav-item:hover {
   background: var(--fill-1);
@@ -4451,7 +4580,17 @@ function onSelectPdfFont(v: string) {
 .settings__nav-item--active:hover {
   background: var(--accent-soft);
   color: var(--accent-text);
-  font-weight: 500;
+  font-weight: 560;
+}
+.settings__nav-item--active::before {
+  content: '';
+  position: absolute;
+  left: 2px;
+  top: 6px;
+  bottom: 6px;
+  width: 3px;
+  border-radius: var(--r-full);
+  background: var(--accent);
 }
 .settings__nav-icon {
   flex: none;
@@ -4675,36 +4814,36 @@ function onSelectPdfFont(v: string) {
 .settings__sync-subnav {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
-  padding: 5px;
-  margin-bottom: 8px;
-  border-radius: 8px;
-  background: var(--bg-muted, rgba(128, 128, 128, 0.08));
-  border: 1px solid var(--border, rgba(128, 128, 128, 0.16));
+  gap: 4px;
+  padding: 4px;
+  margin-bottom: 10px;
+  border-radius: var(--r-md);
+  background: var(--fill-1);
+  border: var(--bd-hair);
 }
 .settings__sync-subnav-tab {
   flex: 1 1 auto;
   padding: 6px 10px;
-  border-radius: 6px;
+  border-radius: var(--r-sm);
   border: 1px solid transparent;
   background: transparent;
-  color: var(--text-muted, var(--text-2));
+  color: var(--text-2);
   font-size: 12px;
   font-weight: 500;
-  cursor: pointer;
-  transition: all 0.15s ease;
+  cursor: default;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
   text-align: center;
   white-space: nowrap;
 }
 .settings__sync-subnav-tab:hover {
   color: var(--text);
-  background: rgba(128, 128, 128, 0.08);
+  background: var(--fill-1);
 }
 .settings__sync-subnav-tab--active {
-  background: var(--bg-elevated, var(--bg, #fff));
-  color: var(--accent, #2563eb);
-  border-color: var(--border, rgba(37, 99, 235, 0.28));
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+  background: var(--bg);
+  color: var(--accent-text, var(--accent));
+  border-color: var(--hairline);
+  box-shadow: var(--sh-thumb);
   font-weight: 600;
 }
 
@@ -4746,41 +4885,36 @@ function onSelectPdfFont(v: string) {
 .settings__body[data-active-cat="basics"][data-active-basics="editor"] > [data-cat="basics"]:not([data-basics="editor"]),
 .settings__body[data-active-cat="basics"][data-active-basics="preview"] > [data-cat="basics"]:not([data-basics="preview"]),
 .settings__body[data-active-cat="basics"][data-active-basics="layout"] > [data-cat="basics"]:not([data-basics="layout"]),
-.settings__body[data-active-cat="basics"][data-active-basics="navigation"] > [data-cat="basics"]:not([data-basics="navigation"]) {
+.settings__body[data-active-cat="basics"][data-active-basics="navigation"] > [data-cat="basics"]:not([data-basics="navigation"]),
+.settings__body[data-active-cat="plugins"][data-active-plugins="installed"] > [data-cat="plugins"]:not([data-plugins="v2"]),
+.settings__body[data-active-cat="plugins"][data-active-plugins="marketplace"] > [data-cat="plugins"]:not([data-plugins="v2"]),
+.settings__body[data-active-cat="plugins"][data-active-plugins="lightweight"] > [data-cat="plugins"]:not([data-plugins="lightweight"]) {
   display: none !important;
 }
 
-/* ── search ──────────────────────────────────────────────────────────── */
+/* ── search (#975 symmetric top/bottom padding) ────────────────────────── */
 .settings__search {
   display: flex;
   align-items: center;
   gap: 10px;
-  /* The dialog body is a scroll container, so it clips at its padding edge —
-     the field's focus ring (`--ring`, 4px out) had nothing to sit in and had
-     its top sliced off. Six px above the field gives the ring its room, and
-     `sticky` keeps the row (and the ring) put while a page scrolls under it.
-     `--bg`, not `--bg-pop`: the panel is forced to `--bg` below, and --bg-pop
-     is a shade off it in the dark themes — the strip would show as a band. */
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  padding: 6px 24px 12px;
-  background: var(--bg);
+  padding: 10px 24px 10px;
   border-bottom: var(--bd-hair);
 }
 .settings__search-input {
   flex: 0 1 340px;
   min-width: 0;
-  height: 28px;
+  height: 30px;
   box-sizing: border-box;
   padding: 0 10px;
   font: inherit;
   font-size: 13px;
   color: var(--text);
   background: var(--fill-1);
+  box-shadow: var(--sh-well);
   border: 0;
   border-radius: var(--r-md);
   outline: none;
+  transition: background-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
 }
 .settings__search-input::placeholder {
   color: var(--text-3);
@@ -4909,30 +5043,64 @@ function onSelectPdfFont(v: string) {
   gap: 0;
   background: var(--bg);
 }
-.settings__page-title {
+.settings__page-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
   margin: 0 0 16px;
+}
+.settings__page-title {
+  margin: 0;
   font-size: 20px;
   font-weight: 620;
   letter-spacing: -0.01em;
   line-height: 1.25;
   color: var(--text);
 }
+/* #987 — Prominent green Publish button at top-right of Plugins & Publish page */
+.settings__publish-btn {
+  flex: 0 0 auto;
+  height: 30px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: #16a34a;
+  color: #ffffff;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 2px 6px rgba(22, 163, 74, 0.32);
+  cursor: pointer;
+  transition: filter var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
+}
+.settings__publish-btn:hover {
+  filter: brightness(1.07);
+}
+.settings__publish-btn:active {
+  filter: brightness(0.95);
+  transform: scale(0.97);
+}
 
 .settings__body > * {
   flex-shrink: 0;
 }
-/* Every visible block is a card row. */
+/* Every visible block is a tactile card row with hairline edges. */
 .settings__body > [data-cat] {
   box-sizing: border-box;
   background: var(--bg-elev);
-  padding: 10px 14px;
+  padding: 11px 15px;
   border-top: var(--bd-hair);
+  border-left: var(--bd-hair);
+  border-right: var(--bd-hair);
 }
 .settings__body > [data-cat][data-gs] {
-  border-top: 0;
+  border-top: var(--bd-hair);
   border-top-left-radius: var(--r-lg);
   border-top-right-radius: var(--r-lg);
   margin-top: 16px;
+  box-shadow: inset 0 1px 0 color-mix(in srgb, #ffffff 12%, transparent);
 }
 .settings__body > [data-cat][data-gfirst] {
   margin-top: 0;
@@ -4941,8 +5109,10 @@ function onSelectPdfFont(v: string) {
   margin-top: 8px;
 }
 .settings__body > [data-cat][data-ge] {
+  border-bottom: var(--bd-hair);
   border-bottom-left-radius: var(--r-lg);
   border-bottom-right-radius: var(--r-lg);
+  box-shadow: var(--sh-1);
 }
 /* Whole sub-panels (AI, GitHub sync, proxy, …) get room inside their card. */
 .settings__body > div[data-cat] {
@@ -5359,9 +5529,8 @@ input[type='range']:disabled {
   }
 }
 .ds-modal.settings-modal .ds-modal__head {
-  /* 12px total gap to the search row; 6px of it lives in .settings__search
-     so the focus ring is not clipped by the scrolling body. */
-  padding-bottom: 6px;
+  padding-bottom: 10px;
+  border-bottom: var(--bd-hair);
 }
 :root.narrow-viewport .ds-modal.settings-modal .ds-modal__head {
   padding-top: max(16px, calc(env(safe-area-inset-top, 0px) + 10px));

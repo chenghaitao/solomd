@@ -1,7 +1,7 @@
 import { createApp, defineAsyncComponent } from 'vue';
 import { createPinia } from 'pinia';
 import App from './App.vue';
-import { followHtmlLang, isLang, loadLocale } from './i18n';
+import { ensureLocaleLoaded, followHtmlLang } from './i18n';
 import { useSettingsStore } from './stores/settings';
 import { reanchorIosContainerPaths } from './lib/ios-container';
 import { isIOS, isMobile, isWindowsDesktop } from './lib/platform';
@@ -37,17 +37,10 @@ if (import.meta.env.DEV && /[?&]imetrace\b/.test(location.search)) {
 }
 
 const app = createApp(rootComponent);
-const pinia = createPinia();
-app.use(pinia);
+app.use(createPinia());
 followHtmlLang();
 // No browser Back / Reload / Print menu on app chrome (lib/native-menu-guard).
 installNativeMenuGuard({ mobile: isMobile(), dev: import.meta.env.DEV });
-
-// The locale dictionaries are code-split — only English is bundled, the other
-// 13 are chunks (they were ~1.1 MB inside the entry chunk before). Await the
-// one in use before the first paint so a translated UI never flashes English;
-// `t()` falls back to English for the few ms until the chunk lands.
-const settings = useSettingsStore(pinia);
 
 // Windows: the editor engine follows the WebView2 version (platform.ts
 // resolveWindowsEditorEngine), and Editor.vue decides it once at load, so the
@@ -68,19 +61,24 @@ function mountApp(): void {
   if (rootComponent === App) preloadRenderDeps();
 }
 
-// iOS: point stored paths at the current app container before any store reads
-// them (lib/ios-container). Windows: read WebView2 version before Editor.vue
-// picks an engine. Android/macOS/Linux need neither, so mount synchronously on
-// the very first tick (#550).
+// Preload the active UI locale chunk (when non-English) so the first painted
+// frame renders directly in the user's language without flashing English, while
+// keeping the other 34 locale packs out of the entry bundle and V8 heap.
+const initialLang = useSettingsStore().language;
+const startupTasks: Array<Promise<unknown>> = [];
+if (initialLang && initialLang !== 'en') {
+  startupTasks.push(ensureLocaleLoaded(initialLang).catch(() => {}));
+}
 if (isIOS() || isWindowsDesktop()) {
+  startupTasks.push(
+    reanchorIosContainerPaths().catch(() => {}),
+    readWebviewVersion().catch(() => {}),
+  );
+}
+
+if (startupTasks.length > 0) {
   void Promise.race([
-    Promise.all([
-      reanchorIosContainerPaths().catch(() => {}),
-      readWebviewVersion().catch(() => {}),
-      // fork: load the language chunk before the first mount (bounded by the
-      // same 1500ms race), so Windows/iOS never flash the default locale.
-      loadLocale(isLang(settings.language) ? settings.language : 'en').catch(() => {}),
-    ]),
+    Promise.all(startupTasks),
     new Promise((r) => setTimeout(r, 1500)),
   ]).then(mountApp);
 } else {

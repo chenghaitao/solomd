@@ -114,9 +114,12 @@ describe('v5.7.0 — #954 Hover preview, #947 toolbar/panel & Batch Publish wiri
   it('wires MindmapEmojiPanel and remove-icon in editable mindmaps and MindmapToolbar', () => {
     const toolbar = readFileSync(join(COMP, 'MindmapToolbar.vue'), 'utf8');
     assert.match(toolbar, /showEmojiPanel/);
-    assert.match(toolbar, /remove-icon/);
-    assert.match(toolbar, /图标面板/);
-    assert.match(toolbar, /删除图标/);
+    assert.match(toolbar, /显示\/隐藏图标面板/);
+    assert.doesNotMatch(toolbar, /删除图标/);
+
+    const emojiPanel = readFileSync(join(COMP, 'MindmapEmojiPanel.vue'), 'utf8');
+    assert.match(emojiPanel, /remove-icon/);
+    assert.match(emojiPanel, /删除图标/);
 
     for (const file of ['NoteMindmapView.vue', 'MindmapEditorOverlay.vue']) {
       const src = readFileSync(join(COMP, file), 'utf8');
@@ -211,5 +214,23 @@ describe('v5.7.1 — #962 org zoom, #963 list trait inheritance, #964 no h-scrol
     // Refuses to remove the final remaining category
     const single = [cats[0]];
     assert.equal(removeEmojiCategory(single, single[0].id).length, 1);
+  });
+
+  it('#966: Slideshow funnels exit through single Rust teardown coordinator with capture-phase Esc & IME guard', () => {
+    const slideshow = readFileSync(join(COMP, 'Slideshow.vue'), 'utf8');
+    assert.match(slideshow, /if \(exiting\) return;/);
+    assert.match(slideshow, /e\.isComposing \|\| e\.keyCode === 229 \|\| exiting/);
+    assert.match(slideshow, /addEventListener\('keydown',\s*onKey,\s*true\)/);
+    assert.match(slideshow, /@click="exitShow"/);
+    assert.doesNotMatch(slideshow, /setTimeout\(r,\s*350\)/);
+
+    const runner = readFileSync(join(HERE, '../../src-tauri/src/runner.rs'), 'utf8');
+    assert.match(runner, /is_slideshow_window\(label\)/);
+    assert.match(runner, /mark_slideshow_exiting\(label\)/);
+    assert.match(runner, /w\.destroy\(\)/);
+
+    // Editor-window capability must NOT expose raw window destroy to arbitrary editor views.
+    const caps = readFileSync(join(HERE, '../../src-tauri/capabilities/default.json'), 'utf8');
+    assert.doesNotMatch(caps, /"core:window:allow-destroy"/);
   });
 });

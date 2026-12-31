@@ -69,7 +69,7 @@ When the user asks to `release` a new version (e.g. `X.Y.Z`), **NEVER** consider
    ```
 
 5. **Publish (Undraft) the GitHub Release, Bump Package Managers & Verify Download Links**:
-   - Update the release notes and set `--draft=false --latest`:
+   - Update the release notes (always include a brief closing gratitude line thanking community contributors & anonymous WeChat/Alipay/App Store/Google Play supporters!) and set `--draft=false --latest`:
      ```bash
      gh release edit vX.Y.Z --draft=false --latest --title "SoloMD vX.Y.Z" --notes-file <notes.md>
      ```
@@ -93,16 +93,28 @@ When the user asks to `release` a new version (e.g. `X.Y.Z`), **NEVER** consider
      pnpm --dir web build && (cd web && npx wrangler pages deploy dist --project-name solomd --branch main)
      ```
 
-7. **Build, Upload & Submit to Apple App Store (macOS MAS & iOS)**:
-   - Prepare localized release notes in `app-store/release-notes/X.Y.Z/` (`zh-Hans.txt`, `zh-Hant.txt`, `en-US.txt`, `de-DE.txt`, `es-ES.txt`, `fr-FR.txt`, `it.txt`, `ja.txt`, `ko.txt`, `nl-NL.txt`, `pl.txt`, `pt-BR.txt`, `ru.txt`, `sv.txt`, `tr.txt`, `uk.txt`).
-   - Build and upload macOS MAS `.pkg` & iOS `.ipa`:
+7. **Build, Upload & Submit to Apple App Store & Google Play (iOS — Mac App Store PAUSED While Review Pending)**:
+   - Prepare localized release notes in `app-store/release-notes/X.Y.Z/` for **every locale configured in `app-store/v5/shared.json`** (all 39/39 official Apple App Store locales: `ar-SA`, `ca`, `cs`, `da`, `de-DE`, `el`, `en-AU`, `en-CA`, `en-GB`, `en-US`, `es-ES`, `es-MX`, `fi`, `fr-CA`, `fr-FR`, `he`, `hi`, `hr`, `hu`, `id`, `it`, `ja`, `ko`, `ms`, `nl-NL`, `no`, `pl`, `pt-BR`, `pt-PT`, `ro`, `ru`, `sk`, `sv`, `th`, `tr`, `uk`, `vi`, `zh-Hans`, `zh-Hant`).
+   - Whenever new languages or store metadata are added, run `asc-apply-metadata.py` BEFORE `submit-for-review.sh` so App Store Connect creates the new locale listings automatically, and regenerate Google Play listings via `python3 scripts/sync-google-play-listings.py`:
      ```bash
-     ./scripts/build-mas.sh && ./scripts/submit-mas.sh
+     ./scripts/asc-apply-metadata.py --platform ios --version X.Y.Z --dir app-store/v5
+     python3 scripts/sync-google-play-listings.py
+     ```
+   - **CRITICAL (Mac App Store Review Queue Guard)**: Do **NOT** run `build-mas.sh`, `submit-mas.sh`, or `submit-for-review.sh --platform macos` while a previous Mac App Store submission is still unapproved (`WAITING_FOR_REVIEW` / `IN_REVIEW`), because re-submitting resets Apple's macOS review queue! Standalone macOS DMG (`build-mac.sh`) and Homebrew continue releasing normally. Only submit macOS MAS again when the user explicitly confirms the previous MAS version has been approved.
+   - Build, upload, and submit iOS `.ipa`:
+     ```bash
      ./scripts/build-ios.sh && ./scripts/submit-ios.sh
+     ./scripts/submit-for-review.sh --platform ios --version X.Y.Z --notes-dir app-store/release-notes/X.Y.Z --yes
      ```
-   - Wait for processing and submit both platforms for review via the App Store Connect API:
+   - Only when explicitly requested by the user after prior MAS approval, also run macOS MAS:
      ```bash
+     ./scripts/asc-apply-metadata.py --platform macos --version X.Y.Z --dir app-store/v5
+     ./scripts/build-mas.sh && ./scripts/submit-mas.sh
      ./scripts/submit-for-review.sh --platform macos --version X.Y.Z --notes-dir app-store/release-notes/X.Y.Z --yes
-     ./scripts/submit-for-review.sh --platform ios   --version X.Y.Z --notes-dir app-store/release-notes/X.Y.Z --yes
      ```
+
+8. **Post-Release Live Website Download Verification (`solomd.app` — macOS / Windows / Linux)**:
+   - After deploying `web/` to Cloudflare Pages, fetch the live download page (`https://solomd.app/` & `https://solomd.app/zh/`) and extract every `vX.Y.Z` download URL across **macOS** (`.dmg`), **Windows** (`.msi`, `-portable.zip`), and **Linux** (`.AppImage`, `.deb`, `.rpm`, `.flatpak`) on both **GitHub Releases** and **China Mirrors (Gitee / AtomGit)**.
+   - Verify with `curl -fsIL` (following redirects) that **every single link returns HTTP 200** with a real non-zero `Content-Length` (> 1 MB for desktop installers), and spot-download + verify SHA256 against `SHA256SUMS.txt` on macOS, Windows, and Linux artifacts so users NEVER hit a 404 or truncated download on `solomd.app`.
+
 

@@ -66,23 +66,31 @@ function syncMermaidStyleFromStorage(): boolean {
   return false;
 }
 
-function readInitialTheme(): 'light' | 'dark' {
+function readInitialThemeAndLang(): { theme: 'light' | 'dark'; isZh: boolean } {
   let appTheme: 'light' | 'dark' = 'dark';
+  let isZh = false;
   try {
     const rawSettings = localStorage.getItem(SETTINGS_V1_KEY) || localStorage.getItem(SETTINGS_KEY);
     if (rawSettings) {
-      const parsed = JSON.parse(rawSettings) as { theme?: Theme; mermaidStyle?: unknown };
+      const parsed = JSON.parse(rawSettings) as {
+        theme?: Theme;
+        language?: string;
+        mermaidStyle?: unknown;
+      };
       if (isMermaidRenderStyle(parsed.mermaidStyle)) {
         setMermaidRenderStyle(parsed.mermaidStyle);
       }
       if (parsed.theme) appTheme = themeFamily(parsed.theme);
+      if (parsed.language === 'zh') isZh = true;
+    } else if (typeof navigator !== 'undefined' && /^zh/i.test(navigator.language || '')) {
+      isZh = true;
     }
     const savedSlideTheme = localStorage.getItem(THEME_KEY);
     if (savedSlideTheme === 'light' || savedSlideTheme === 'dark') {
-      return savedSlideTheme;
+      return { theme: savedSlideTheme, isZh };
     }
   } catch {}
-  return appTheme;
+  return { theme: appTheme, isZh };
 }
 
 function readInitialScale(): number {
@@ -95,7 +103,9 @@ function readInitialScale(): number {
   return 100;
 }
 
-const slideTheme = ref<'light' | 'dark'>(readInitialTheme());
+const init = readInitialThemeAndLang();
+const slideTheme = ref<'light' | 'dark'>(init.theme);
+const isZh = ref(init.isZh);
 const fontScale = ref<number>(readInitialScale());
 
 const slideStyle = computed(() => ({
@@ -396,23 +406,41 @@ async function toggleFullscreen() {
   }
 }
 
+let exiting = false;
+let unmounted = false;
+
 async function exitShow() {
+  if (exiting) return;
+  exiting = true;
   try {
-    const win = getCurrentWindow();
-    if (await win.isFullscreen()) {
-      await win.setFullscreen(false);
-      await new Promise((r) => setTimeout(r, 350));
+    if (document.fullscreenElement) {
+      await document.exitFullscreen().catch(() => {});
+      // Let WebKit finish leaving DOM fullscreen before tearing down the native window.
+      await new Promise((r) => setTimeout(r, 120));
     }
+    // #966 — Delegate fullscreen exit + destroy + main-window refocus to the
+    // single Rust coordinator in `runner.rs` (`CloseRequested` for slideshow
+    // windows) so Esc, HUD Exit, Cmd+W, and macOS red-button close never race
+    // or double-toggle AppKit fullscreen transitions.
+    const win = getCurrentWindow();
     await win.close();
   } catch (e) {
+    exiting = false;
     console.warn('slideshow exit failed', e);
   }
 }
 
 function onKey(e: KeyboardEvent) {
+  if (e.isComposing || e.keyCode === 229 || exiting) return;
   // Reveal handles arrow keys / space / page-up/down natively. We only
   // need our own escape-hatch shortcuts: F (fullscreen), T (theme),
-  // +/-/0 (font size), Esc (exit), ? (help overlay).
+  // +/-/0 (font size), Esc / Cmd+W (exit), ? (help overlay).
+  if ((e.metaKey || e.ctrlKey) && (e.key === 'w' || e.key === 'W') && !e.altKey) {
+    e.preventDefault();
+    e.stopPropagation();
+    void exitShow();
+    return;
+  }
   if ((e.key === 'f' || e.key === 'F') && !e.ctrlKey && !e.metaKey && !e.altKey) {
     e.preventDefault();
     toggleFullscreen();
@@ -432,12 +460,13 @@ function onKey(e: KeyboardEvent) {
     e.preventDefault();
     showHelp.value = !showHelp.value;
   } else if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopPropagation();
     if (showHelp.value) {
       showHelp.value = false;
       return;
     }
-    e.preventDefault();
-    exitShow();
+    void exitShow();
   }
 }
 
@@ -501,19 +530,22 @@ onMounted(async () => {
     total.value = deck.getTotalSlides();
   }
 
-  window.addEventListener('keydown', onKey);
+  window.addEventListener('keydown', onKey, true);
   window.addEventListener('storage', onStorage);
 
   // Try to enter fullscreen on launch via Tauri.
   try {
     const win = getCurrentWindow();
     await new Promise((r) => setTimeout(r, 100));
-    await win.setFullscreen(true);
+    if (!exiting && !unmounted) {
+      await win.setFullscreen(true);
+    }
   } catch {}
 });
 
 onBeforeUnmount(() => {
-  window.removeEventListener('keydown', onKey);
+  unmounted = true;
+  window.removeEventListener('keydown', onKey, true);
   window.removeEventListener('storage', onStorage);
   try {
     deck?.destroy();
@@ -562,6 +594,14 @@ onBeforeUnmount(() => {
             @click="zoomIn"
           >+</button>
         </div>
+        <button
+          type="button"
+          class="slide__btn"
+          :title="isZh ? '退出幻灯片 (Esc)' : 'Exit slideshow (Esc)'"
+          @click="exitShow"
+        >
+          {{ isZh ? '退出' : 'Exit' }}
+        </button>
       </div>
       <span class="slide__hint">{{ t('slideshowHelp.hint') }}</span>
     </div>

@@ -21,6 +21,20 @@ import {
 } from '../lib/ai-rewrite-shortcuts';
 
 export const SETTINGS_STORAGE_KEY = 'solomd.settings.v1';
+
+export type ScrollbarStyle = 'slim' | 'classic' | 'auto-hide' | 'hidden';
+export const SCROLLBAR_STYLES: readonly ScrollbarStyle[] = [
+  'slim', 'classic', 'auto-hide', 'hidden',
+];
+export function isScrollbarStyle(v: unknown): v is ScrollbarStyle {
+  return typeof v === 'string' && (SCROLLBAR_STYLES as readonly string[]).includes(v);
+}
+
+export type AppLanguage =
+  | 'en' | 'zh' | 'zh-TW' | 'ja' | 'ko' | 'de' | 'fr' | 'es' | 'pt' | 'it'
+  | 'pl' | 'nl' | 'tr' | 'sv' | 'uk' | 'ru' | 'ar' | 'vi' | 'id' | 'th'
+  | 'hi' | 'cs' | 'he' | 'no' | 'da' | 'fi'
+  | 'ca' | 'ro' | 'hu' | 'el' | 'sk' | 'ms' | 'hr' | 'fa' | 'ur';
 const LS_KEY = SETTINGS_STORAGE_KEY;
 const DEVICE_ID_KEY = 'solomd.deviceId.v1';
 
@@ -258,8 +272,11 @@ interface Settings {
   letterSpacing: number;
   wordWrap: boolean;
   showLineNumbers: boolean;
-  /** #892 — document minimap beside the editor (desktop default on). */
+  /** App-wide scrollbar presentation style ('slim' | 'classic' | 'auto-hide' | 'hidden'). */
+  scrollbarStyle: ScrollbarStyle;
+  /** #892 — document minimap beside the editor (default off). */
   showEditorMinimap: boolean;
+  v580EditorMinimapDefaultOffMigrated?: boolean;
   /** #892 — block minimap beside the preview pane (default off). */
   showPreviewMinimap: boolean;
   /** #892 — minimap width in CSS pixels (48–140). */
@@ -371,6 +388,15 @@ interface Settings {
   /** #622: on Windows custom-titlebar, place the toolbar right after the menubar
    *  so the tab bar row has 100% width for open tabs. */
   toolbarInTitlebar: boolean;
+  /** #975: on Windows custom-titlebar, merge the open tab strip directly into
+   *  the titlebar alongside the menubar & controls, reclaiming a full chrome row. */
+  mergeMenuAndTabBar: boolean;
+  /** #975: show the "最近 / Recent" entry in the left sidebar (default on). */
+  showSidebarRecent: boolean;
+  /** #975: keep a dedicated Settings gear button row at the bottom of the left
+   *  sidebar (default off — Settings is placed compactly in the sidebar top bar
+   *  so an otherwise empty 44px footer doesn't waste vertical space). */
+  showSidebarFooterSettings: boolean;
   /** #622 / #665: ordered list of visible toolbar action IDs (built-in or `cmd:<id>`). */
   toolbarItems: string[];
   /** #665: optional user-selected custom icon name per toolbar item ID. */
@@ -410,7 +436,7 @@ interface Settings {
    *  'native' without this flag is not a choice and becomes 'auto'. */
   windowsEditorEngineExplicit: boolean;
   uiFontSize: number;
-  language: 'en' | 'zh' | 'ja' | 'ko' | 'de' | 'fr' | 'es' | 'pt' | 'it' | 'pl' | 'nl' | 'tr' | 'sv' | 'uk' | 'ru';
+  language: AppLanguage;
   autoCheckUpdate: boolean;
   /** Which update source the update centre talks to. `fork` (default) is this
    *  repository's releases; `official` is upstream's, resolved through the
@@ -1081,7 +1107,9 @@ function defaults(): Settings {
     letterSpacing: 0.02,
     wordWrap: true,
     showLineNumbers: false,
-    showEditorMinimap: !isMobile() && (typeof window === 'undefined' || window.innerWidth > 900),
+    scrollbarStyle: 'slim',
+    showEditorMinimap: false,
+    v580EditorMinimapDefaultOffMigrated: true,
     showPreviewMinimap: false,
     minimapWidth: 72,
     sourceLineNumbers: true,
@@ -1128,6 +1156,9 @@ function defaults(): Settings {
     hideMenuBar: false,
     toolbarShowLabels: false,
     toolbarInTitlebar: true,
+    mergeMenuAndTabBar: false,
+    showSidebarRecent: true,
+    showSidebarFooterSettings: false,
     toolbarItems: ['viewMode', 'search', 'export', 'rightSidebar', 'more'],
     toolbarItemIcons: {} as Record<string, string>,
     showSnippetsPanel: false,
@@ -1152,27 +1183,27 @@ function defaults(): Settings {
     ignoredUpdateVersion: '',
     autoRelaunchAfterUpdate: true,
     language: (() => {
-      // Detect browser language on first run. Maps navigator BCP-47 tag
-      // to one of the 15 shipped UI locales; everything else → 'en'.
+      // Detect browser language on first run. Matches exact BCP-47 primary
+      // subtag so 3-letter codes like `fil-PH` never collide with `fi`.
       try {
         const nav = typeof navigator !== 'undefined' ? navigator.language || '' : '';
-        if (/^zh/i.test(nav)) return 'zh';
-        if (/^ja/i.test(nav)) return 'ja';
-        if (/^ko/i.test(nav)) return 'ko';
-        if (/^de/i.test(nav)) return 'de';
-        if (/^fr/i.test(nav)) return 'fr';
-        if (/^es/i.test(nav)) return 'es';
-        if (/^pt/i.test(nav)) return 'pt';
-        if (/^it/i.test(nav)) return 'it';
-        if (/^pl/i.test(nav)) return 'pl';
-        if (/^nl/i.test(nav)) return 'nl';
-        if (/^tr/i.test(nav)) return 'tr';
-        if (/^sv/i.test(nav)) return 'sv';
-        if (/^uk/i.test(nav)) return 'uk';
-        if (/^ru/i.test(nav)) return 'ru';
-        return 'en';
+        const parts = nav.trim().toLowerCase().split(/[-_]/).filter(Boolean);
+        const base = parts[0] ?? '';
+        const rest = parts.slice(1);
+        if (base === 'zh') {
+          return rest.some((p) => p === 'tw' || p === 'hk' || p === 'mo' || p === 'hant') ? 'zh-TW' : 'zh';
+        }
+        const direct: Record<string, AppLanguage> = {
+          ja: 'ja', ko: 'ko', de: 'de', fr: 'fr', es: 'es', pt: 'pt', it: 'it',
+          pl: 'pl', nl: 'nl', tr: 'tr', sv: 'sv', uk: 'uk', ru: 'ru', ar: 'ar',
+          vi: 'vi', id: 'id', th: 'th', hi: 'hi', cs: 'cs', he: 'he', iw: 'he',
+          no: 'no', nb: 'no', nn: 'no', da: 'da', fi: 'fi',
+          ca: 'ca', ro: 'ro', hu: 'hu', el: 'el', sk: 'sk', ms: 'ms', hr: 'hr',
+          fa: 'fa', ur: 'ur',
+        };
+        return direct[base] ?? 'en';
       } catch { return 'en'; }
-    })() as 'en' | 'zh' | 'ja' | 'ko' | 'de' | 'fr' | 'es' | 'pt' | 'it' | 'pl' | 'nl' | 'tr' | 'sv' | 'uk' | 'ru',
+    })() as AppLanguage,
     previewFitWidth: false,
     previewMaxWidth: 680,
     plantumlEnabled: false,
@@ -1456,6 +1487,9 @@ function load(): Settings {
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<Settings>;
       const merged: Settings = { ...defaults(), ...parsed };
+      if (merged.mergeMenuAndTabBar && merged.separateTabBarRow) {
+        merged.mergeMenuAndTabBar = false;
+      }
       // pdfDefaults is a nested object: do a clamping merge so a missing
       // sub-key (older settings blob) doesn't yield `undefined` and a
       // tampered numeric stays in range.
@@ -1538,6 +1572,11 @@ function load(): Settings {
       }
       merged.aiRewriteShortcuts = normalizeAiRewriteShortcuts(parsed.aiRewriteShortcuts);
       merged.splitRatio = clampSplitRatio(merged.splitRatio);
+      merged.scrollbarStyle = isScrollbarStyle(parsed.scrollbarStyle) ? parsed.scrollbarStyle : 'slim';
+      if (!parsed.v580EditorMinimapDefaultOffMigrated) {
+        merged.showEditorMinimap = false;
+        merged.v580EditorMinimapDefaultOffMigrated = true;
+      }
       merged.minimapWidth = Number.isFinite(merged.minimapWidth)
         ? Math.max(48, Math.min(140, Math.round(merged.minimapWidth)))
         : 72;
@@ -1942,6 +1981,10 @@ export const useSettingsStore = defineStore('settings', {
       this.showLineNumbers = !this.showLineNumbers;
       this.persist();
     },
+    setScrollbarStyle(style: ScrollbarStyle) {
+      this.scrollbarStyle = isScrollbarStyle(style) ? style : 'slim';
+      this.persist();
+    },
     toggleEditorMinimap() {
       this.showEditorMinimap = !this.showEditorMinimap;
       this.persist();
@@ -2207,6 +2250,21 @@ export const useSettingsStore = defineStore('settings', {
     },
     toggleToolbarInTitlebar() {
       this.toolbarInTitlebar = !this.toolbarInTitlebar;
+      this.persist();
+    },
+    toggleMergeMenuAndTabBar() {
+      this.mergeMenuAndTabBar = !this.mergeMenuAndTabBar;
+      if (this.mergeMenuAndTabBar) {
+        this.separateTabBarRow = false;
+      }
+      this.persist();
+    },
+    toggleShowSidebarRecent() {
+      this.showSidebarRecent = !this.showSidebarRecent;
+      this.persist();
+    },
+    toggleShowSidebarFooterSettings() {
+      this.showSidebarFooterSettings = !this.showSidebarFooterSettings;
       this.persist();
     },
     toggleToolbarItem(id: string) {
@@ -2630,6 +2688,9 @@ export const useSettingsStore = defineStore('settings', {
     },
     toggleSeparateTabBarRow() {
       this.separateTabBarRow = !this.separateTabBarRow;
+      if (this.separateTabBarRow) {
+        this.mergeMenuAndTabBar = false;
+      }
       this.persist();
     },
     setAiBaseUrl(u: string) {
@@ -2794,7 +2855,7 @@ export const useSettingsStore = defineStore('settings', {
       this.uiFontSize = Math.max(10, Math.min(20, n));
       this.persist();
     },
-    setLanguage(lang: 'en' | 'zh' | 'ja' | 'ko' | 'de' | 'fr' | 'es' | 'pt' | 'it' | 'pl' | 'nl' | 'tr' | 'sv' | 'uk' | 'ru') {
+    setLanguage(lang: AppLanguage) {
       this.language = lang;
       this.persist();
     },

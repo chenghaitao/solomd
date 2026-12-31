@@ -5,18 +5,19 @@ interface Props { lang: Lang }
 const { lang } = Astro.props;
 const tr = getT(lang);
 
-const VERSION = '5.7.0';
+const VERSION = '5.8.3';
 const REPO = 'zhitongblog/solomd';
 const baseUrl = `https://github.com/${REPO}/releases/download/v${VERSION}`;
 const GITHUB_URL = `https://github.com/${REPO}`;
 const langPrefix = lang === 'en' ? '' : `/${lang}`;
-const whatsNewHref = `${langPrefix}/whats-new/`;
-// /agents/ sub-page exists only in en + zh; ja/ko link to en.
-const agentsHref = lang === 'zh' ? '/zh/agents/' : '/agents/';
+const WHATS_NEW_LANGS = new Set(['en', 'zh', 'ja', 'ko', 'de', 'fr', 'es', 'pt', 'it', 'pl', 'nl', 'tr', 'sv', 'uk']);
+const whatsNewHref = lang === 'zh-tw' ? '/zh/whats-new/' : WHATS_NEW_LANGS.has(lang) ? `${langPrefix}/whats-new/` : '/whats-new/';
+// /agents/ sub-page exists only in en + zh; other locales link to en.
+const agentsHref = lang === 'zh' || lang === 'zh-tw' ? '/zh/agents/' : '/agents/';
 // The banner above the hero invites people into the promoter program
 // (/promote). It replaced the v4.11.3 new-logo announcement.
-const promoteHref = lang === 'zh' ? '/zh/promote' : '/promote';
-const PROMOTE_BANNER = {
+const promoteHref = lang === 'zh' || lang === 'zh-tw' ? '/zh/promote' : '/promote';
+const PROMOTE_BANNER_MAP: Partial<Record<Lang, { eyebrow: string; title: string; cta: string }>> = {
   en: { eyebrow: 'PROMOTER PROGRAM', title: 'Tell people about SoloMD — your name goes in it.', cta: 'How it works' },
   zh: { eyebrow: '推广者计划', title: '帮 SoloMD 说句话，你的名字就会写进它里面。', cta: '看看怎么参与' },
   ja: { eyebrow: 'プロモーター・プログラム', title: 'SoloMD を紹介すると、あなたの名前が刻まれます。', cta: '参加方法を見る' },
@@ -31,8 +32,30 @@ const PROMOTE_BANNER = {
   tr: { eyebrow: 'TANITIM PROGRAMI', title: "SoloMD'yi anlat, adın onda yer alsın.", cta: 'Nasıl çalışır' },
   sv: { eyebrow: 'PROMOTORPROGRAM', title: 'Berätta om SoloMD — ditt namn hamnar i den.', cta: 'Så funkar det' },
   uk: { eyebrow: 'ПРОГРАМА ПРОМОУТЕРІВ', title: 'Розкажіть про SoloMD — і ваше ім’я буде в ньому.', cta: 'Як це працює' },
-}[lang];
-const ONE_LINE_LABEL = {
+  ru: { eyebrow: 'ПРОГРАММА АМБАССАДОРОВ', title: 'Расскажите о SoloMD — ваше имя появится в приложении.', cta: 'Как участвовать' },
+  ar: { eyebrow: 'برنامج السفراء', title: 'شارك SoloMD مع الآخرين — وسنضيف اسمك داخل التطبيق.', cta: 'كيف يعمل' },
+  'zh-tw': { eyebrow: '推廣者計畫', title: '幫 SoloMD 說句話，你的名字就會寫進應用裡面。', cta: '看看怎麼參與' },
+  vi: { eyebrow: 'CHƯƠNG TRÌNH ĐẠI SỨ', title: 'Giới thiệu SoloMD — tên bạn sẽ được ghi danh trong ứng dụng.', cta: 'Cách tham gia' },
+  id: { eyebrow: 'PROGRAM PROMOTOR', title: 'Ceritakan tentang SoloMD — namamu akan tercatat di dalamnya.', cta: 'Cara kerja' },
+  th: { eyebrow: 'โปรแกรมผู้แนะนำ', title: 'บอกต่อเกี่ยวกับ SoloMD — ชื่อของคุณจะถูกจารึกไว้ในแอป', cta: 'วิธีการเข้าร่วม' },
+  hi: { eyebrow: 'प्रमोटर प्रोग्राम', title: 'SoloMD के बारे में बताएं — आपका नाम ऐप में शामिल होगा।', cta: 'यह कैसे काम करता है' },
+  cs: { eyebrow: 'PROGRAM AMBASADORŮ', title: 'Řekněte o SoloMD — vaše jméno bude přímo v aplikaci.', cta: 'Jak to funguje' },
+  he: { eyebrow: 'תוכנית שגרירים', title: 'ספרו על SoloMD — השם שלכם יופיע בתוך האפליקציה.', cta: 'איך זה עובד' },
+  no: { eyebrow: 'AMBASSADØRPROGRAM', title: 'Fortell om SoloMD — navnet ditt kommer inn i appen.', cta: 'Slik fungerer det' },
+  da: { eyebrow: 'AMBASSADØRPROGRAM', title: 'Fortæl om SoloMD — dit navn kommer med i appen.', cta: 'Sådan virker det' },
+  fi: { eyebrow: 'LÄHETTILÄSOHJELMA', title: 'Kerro SoloMD:stä — nimesi lisätään sovellukseen.', cta: 'Näin se toimii' },
+  ca: { eyebrow: 'PROGRAMA D’AMBAIXADORS', title: 'Parla de SoloMD — el teu nom hi apareixerà.', cta: 'Com funciona' },
+  ro: { eyebrow: 'PROGRAM DE AMBASADORI', title: 'Povestește despre SoloMD — numele tău va fi în aplicație.', cta: 'Cum funcționează' },
+  hu: { eyebrow: 'NAGYKÖVET PROGRAM', title: 'Mesélj a SoloMD-ről — a neved bekerül az alkalmazásba.', cta: 'Hogyan működik' },
+  el: { eyebrow: 'ΠΡΟΓΡΑΜΜΑ ΠΡΕΣΒΕΥΤΩΝ', title: 'Μίλησε για το SoloMD — το όνομά σου θα μπει στην εφαρμογή.', cta: 'Πώς λειτουργεί' },
+  sk: { eyebrow: 'PROGRAM AMBASÁDOROV', title: 'Povedzte o SoloMD — vaše meno bude priamo v aplikácii.', cta: 'Ako to funguje' },
+  ms: { eyebrow: 'PROGRAM DUTA', title: 'Hebahkan SoloMD — nama anda akan tersenarai di dalamnya.', cta: 'Cara ia berfungsi' },
+  hr: { eyebrow: 'PROGRAM AMBASADORA', title: 'Preporučite SoloMD — vaše će ime biti u aplikaciji.', cta: 'Kako funkcionira' },
+  fa: { eyebrow: 'برنامه سفیران', title: 'SoloMD را معرفی کنید — نام شما در برنامه ثبت می‌شود.', cta: 'نحوه مشارکت' },
+  ur: { eyebrow: 'پروموٹر پروگرام', title: 'SoloMD کے بارے میں بتائیں — آپ کا نام ایپ میں شامل ہوگا۔', cta: 'یہ کیسے کام کرتا ہے' },
+};
+const PROMOTE_BANNER = PROMOTE_BANNER_MAP[lang] ?? PROMOTE_BANNER_MAP.en!;
+const ONE_LINE_LABEL_MAP: Partial<Record<Lang, string>> = {
   en: 'Or one-line install',
   zh: '或一键安装命令',
   ja: 'またはワンラインインストール',
@@ -47,9 +70,31 @@ const ONE_LINE_LABEL = {
   tr: 'Veya tek satırlık kurulum',
   sv: 'Eller enradsinstallation',
   uk: 'Або встановлення одним рядком',
-}[lang];
+  ru: 'Или установка одной командой',
+  ar: 'أو التثبيت بسطر واحد',
+  'zh-tw': '或一鍵安裝指令',
+  vi: 'Hoặc cài đặt bằng một dòng lệnh',
+  id: 'Atau instal satu baris',
+  th: 'หรือติดตั้งด้วยคำสั่งเดียว',
+  hi: 'या एक-लाइन इंस्टॉल',
+  cs: 'Nebo instalace jedním příkazem',
+  he: 'או התקנה בשורה אחת',
+  no: 'Eller én-linjes installasjon',
+  da: 'Eller installation på én linje',
+  fi: 'Tai asennus yhdellä komennolla',
+  ca: 'O instal·lació en una sola línia',
+  ro: 'Sau instalare cu o singură comandă',
+  hu: 'Vagy egysoros telepítés',
+  el: 'Ή εγκατάσταση με μία εντολή',
+  sk: 'Alebo inštalácia jedným príkazom',
+  ms: 'Atau pemasangan satu baris',
+  hr: 'Ili instalacija jednom naredbom',
+  fa: 'یا نصب با یک دستور',
+  ur: 'یا ایک لائن میں انسٹال کریں',
+};
+const ONE_LINE_LABEL = ONE_LINE_LABEL_MAP[lang] ?? ONE_LINE_LABEL_MAP.en!;
 
-const MOBILE_CTA = {
+const MOBILE_CTA_MAP: Partial<Record<Lang, { android: string; ios: string }>> = {
   en: { android: 'Download for Android (.apk)', ios: 'Get on App Store (iOS)' },
   zh: { android: '下载 Android 版本 (.apk)', ios: '在 App Store 获取 (iOS)' },
   ja: { android: 'Android 版をダウンロード (.apk)', ios: 'App Store で入手 (iOS)' },
@@ -64,7 +109,29 @@ const MOBILE_CTA = {
   tr: { android: 'Android için İndir (.apk)', ios: 'App Store’dan İndir (iOS)' },
   sv: { android: 'Ladda ner för Android (.apk)', ios: 'Hämta i App Store (iOS)' },
   uk: { android: 'Завантажити для Android (.apk)', ios: 'Отримати в App Store (iOS)' },
-}[lang];
+  ru: { android: 'Скачать для Android (.apk)', ios: 'Скачать в App Store (iOS)' },
+  ar: { android: 'تنزيل لنظام Android (.apk)', ios: 'الحصول عليه من App Store (iOS)' },
+  'zh-tw': { android: '下載 Android 版本 (.apk)', ios: '在 App Store 取得 (iOS)' },
+  vi: { android: 'Tải cho Android (.apk)', ios: 'Tải trên App Store (iOS)' },
+  id: { android: 'Unduh untuk Android (.apk)', ios: 'Dapatkan di App Store (iOS)' },
+  th: { android: 'ดาวน์โหลดสำหรับ Android (.apk)', ios: 'ดาวน์โหลดใน App Store (iOS)' },
+  hi: { android: 'Android के लिए डाउनलोड करें (.apk)', ios: 'App Store से प्राप्त करें (iOS)' },
+  cs: { android: 'Stáhnout pro Android (.apk)', ios: 'Získat v App Store (iOS)' },
+  he: { android: 'הורדה ל-Android (.apk)', ios: 'הורדה מ-App Store (iOS)' },
+  no: { android: 'Last ned for Android (.apk)', ios: 'Hent i App Store (iOS)' },
+  da: { android: 'Download til Android (.apk)', ios: 'Hent i App Store (iOS)' },
+  fi: { android: 'Lataa Androidille (.apk)', ios: 'Hae App Storesta (iOS)' },
+  ca: { android: 'Descarrega per a Android (.apk)', ios: 'Obtén-lo a l’App Store (iOS)' },
+  ro: { android: 'Descarcă pentru Android (.apk)', ios: 'Obține din App Store (iOS)' },
+  hu: { android: 'Letöltés Androidra (.apk)', ios: 'Letöltés az App Store-ból (iOS)' },
+  el: { android: 'Λήψη για Android (.apk)', ios: 'Λήψη από το App Store (iOS)' },
+  sk: { android: 'Stiahnuť pre Android (.apk)', ios: 'Získať v App Store (iOS)' },
+  ms: { android: 'Muat turun untuk Android (.apk)', ios: 'Dapatkan di App Store (iOS)' },
+  hr: { android: 'Preuzmi za Android (.apk)', ios: 'Preuzmi u App Storeu (iOS)' },
+  fa: { android: 'دانلود نسخه Android (.apk)', ios: 'دریافت از App Store (iOS)' },
+  ur: { android: 'Android کے لیے ڈاؤن لوڈ کریں (.apk)', ios: 'App Store سے حاصل کریں (iOS)' },
+};
+const MOBILE_CTA = MOBILE_CTA_MAP[lang] ?? MOBILE_CTA_MAP.en!;
 
 // Default (SSR / no-JS / unknown OS) → mac dmg link
 const defaultDownload = `${baseUrl}/SoloMD_${VERSION}_universal.dmg`;
@@ -114,10 +181,14 @@ if (!initialDownloads || !initialStars) {
 const DL_WORD: Record<string, string> = {
   en: 'downloads', zh: '次下载', ja: 'ダウンロード', ko: '다운로드', de: 'Downloads', fr: 'téléchargements',
   es: 'descargas', pt: 'downloads', it: 'download', pl: 'pobrań', nl: 'downloads', tr: 'indirme',
-  sv: 'nedladdningar', ru: 'загрузок', uk: 'завантажень',
+  sv: 'nedladdningar', ru: 'загрузок', uk: 'завантажень', ar: 'تنزيل',
+  'zh-tw': '次下載', vi: 'lượt tải', id: 'unduhan', th: 'ดาวน์โหลด', hi: 'डाउनलोड',
+  cs: 'stažení', he: 'הורדות', no: 'nedlastinger', da: 'downloads', fi: 'latausta',
+  ca: 'baixades', ro: 'descărcări', hu: 'letöltés', el: 'λήψεις', sk: 'stiahnutí',
+  ms: 'muat turun', hr: 'preuzimanja', fa: 'دانلود', ur: 'ڈاؤن لوڈز',
 };
 const dlWord = DL_WORD[lang] ?? 'downloads';
-const dlWan = lang === 'zh' || lang === 'ja' ? '万' : lang === 'ko' ? '만' : '';
+const dlWan = lang === 'zh' || lang === 'zh-tw' || lang === 'ja' ? (lang === 'zh-tw' ? '萬' : '万') : lang === 'ko' ? '만' : '';
 
 function fmtStars(n: number): string {
   return n >= 1000 ? `⭐ ${(n / 1000).toFixed(1)}k` : `⭐ ${n}`;
@@ -211,10 +282,10 @@ const initialDownloadsText = initialDownloads > 0 ? fmtDownloads(initialDownload
          drop-shadow that follows them. -->
     <div class="hero__demo">
       <picture>
-        <source srcset={lang === 'zh' ? '/v5/mac-dark.webp' : '/v5/en/mac-dark.webp'} media="(prefers-color-scheme: dark)" type="image/webp" />
+        <source srcset={lang === 'zh' ? '/v5/mac-dark.webp?v=580' : '/v5/en/mac-dark.webp?v=580'} media="(prefers-color-scheme: dark)" type="image/webp" />
         <img
           class="hero__demo-media"
-          src={lang === 'zh' ? '/v5/mac-light.webp' : '/v5/en/mac-light.webp'}
+          src={lang === 'zh' ? '/v5/mac-light.webp?v=580' : '/v5/en/mac-light.webp?v=580'}
           alt={tr.hero.demoAlt}
           width="2400"
           height="1474"

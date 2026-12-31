@@ -243,6 +243,9 @@ onBeforeUnmount(() => {
   overflow-x: auto;
   scrollbar-width: none;
 }
+.reading-view__tabs::-webkit-scrollbar {
+  display: none;
+}
 .reading-view__tabs--mac {
   padding-left: 80px;
 }

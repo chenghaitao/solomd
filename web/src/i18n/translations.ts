@@ -1,20 +1,67 @@
-export type Lang = 'en' | 'zh' | 'ja' | 'ko' | 'de' | 'fr' | 'es' | 'pt' | 'it' | 'pl' | 'nl' | 'tr' | 'sv' | 'uk';
+import { ru } from './extra/ru';
+import { ar } from './extra/ar';
+import { zhTw } from './extra/zh-tw';
+import { vi } from './extra/vi';
+import { id } from './extra/id';
+import { th } from './extra/th';
+import { hi } from './extra/hi';
+import { cs } from './extra/cs';
+import { he } from './extra/he';
+import { no } from './extra/no';
+import { da } from './extra/da';
+import { fi } from './extra/fi';
+import { ca } from './extra/ca';
+import { ro } from './extra/ro';
+import { hu } from './extra/hu';
+import { el } from './extra/el';
+import { sk } from './extra/sk';
+import { ms } from './extra/ms';
+import { hr } from './extra/hr';
+import { fa } from './extra/fa';
+import { ur } from './extra/ur';
+
+export type Lang =
+  | 'en' | 'zh' | 'zh-tw' | 'ja' | 'ko' | 'de' | 'fr' | 'es' | 'pt' | 'it'
+  | 'pl' | 'nl' | 'tr' | 'sv' | 'uk' | 'ru' | 'ar' | 'vi' | 'id' | 'th'
+  | 'hi' | 'cs' | 'he' | 'no' | 'da' | 'fi'
+  | 'ca' | 'ro' | 'hu' | 'el' | 'sk' | 'ms' | 'hr' | 'fa' | 'ur';
 
 export const LANGS: { code: Lang; label: string; href: string }[] = [
   { code: 'en', label: 'English', href: '/' },
-  { code: 'zh', label: '中文', href: '/zh/' },
+  { code: 'zh', label: '简体中文', href: '/zh/' },
+  { code: 'zh-tw', label: '繁體中文', href: '/zh-tw/' },
   { code: 'ja', label: '日本語', href: '/ja/' },
   { code: 'ko', label: '한국어', href: '/ko/' },
   { code: 'de', label: 'Deutsch', href: '/de/' },
   { code: 'fr', label: 'Français', href: '/fr/' },
   { code: 'es', label: 'Español', href: '/es/' },
+  { code: 'ca', label: 'Català', href: '/ca/' },
   { code: 'pt', label: 'Português', href: '/pt/' },
   { code: 'it', label: 'Italiano', href: '/it/' },
   { code: 'pl', label: 'Polski', href: '/pl/' },
   { code: 'nl', label: 'Nederlands', href: '/nl/' },
   { code: 'tr', label: 'Türkçe', href: '/tr/' },
   { code: 'sv', label: 'Svenska', href: '/sv/' },
+  { code: 'no', label: 'Norsk', href: '/no/' },
+  { code: 'da', label: 'Dansk', href: '/da/' },
+  { code: 'fi', label: 'Suomi', href: '/fi/' },
+  { code: 'cs', label: 'Čeština', href: '/cs/' },
+  { code: 'sk', label: 'Slovenčina', href: '/sk/' },
+  { code: 'hu', label: 'Magyar', href: '/hu/' },
+  { code: 'ro', label: 'Română', href: '/ro/' },
+  { code: 'hr', label: 'Hrvatski', href: '/hr/' },
+  { code: 'el', label: 'Ελληνικά', href: '/el/' },
   { code: 'uk', label: 'Українська', href: '/uk/' },
+  { code: 'ru', label: 'Русский', href: '/ru/' },
+  { code: 'ar', label: 'العربية', href: '/ar/' },
+  { code: 'he', label: 'עברית', href: '/he/' },
+  { code: 'fa', label: 'فارسی', href: '/fa/' },
+  { code: 'ur', label: 'اردو', href: '/ur/' },
+  { code: 'vi', label: 'Tiếng Việt', href: '/vi/' },
+  { code: 'id', label: 'Bahasa Indonesia', href: '/id/' },
+  { code: 'ms', label: 'Bahasa Melayu', href: '/ms/' },
+  { code: 'th', label: 'ภาษาไทย', href: '/th/' },
+  { code: 'hi', label: 'हिन्दी', href: '/hi/' },
 ];
 
 export const t = {
@@ -26,7 +73,7 @@ export const t = {
       github: 'GitHub →',
     },
     hero: {
-      badge: 'v5.7.0 · just shipped · MIT · 5 platforms',
+      badge: 'v5.8.3 · just shipped · MIT · 5 platforms',
       title1: 'All the calm of Typora.',
       title2: 'Plus 5-platform sync & local AI. Free.',
       subtagline: 'Pure WYSIWYG & live preview, built-in 9-format export (no Pandoc setup needed), vault-scoped encrypted sync across macOS, Windows, Linux, iOS & Android, and zero-config local AI + 16-tool MCP server. MIT-licensed, ~14–30 MB — no account, no subscription, no plugin tax.',
@@ -200,7 +247,7 @@ export const t = {
         },
         {
           q: 'What languages does SoloMD support?',
-          a: 'The UI ships in 14 languages: English, Simplified Chinese (zh-CN), Japanese, Korean, German, French, Spanish, Portuguese, Italian, Polish, Dutch, Turkish, Swedish, and Ukrainian. Auto-detected from your OS locale on first launch, switchable in Settings. The document content itself is encoding-agnostic — SoloMD auto-detects UTF-8 / UTF-16 / GBK / GB18030 / Big5 / Shift_JIS files.',
+          a: 'The UI ships in 35 languages (covering all 39 official Apple App Store locales plus Persian & Urdu): English, Simplified & Traditional Chinese, Japanese, Korean, German, French, Spanish, Catalan, Portuguese, Italian, Polish, Dutch, Turkish, Swedish, Norwegian, Danish, Finnish, Czech, Slovak, Hungarian, Romanian, Croatian, Greek, Ukrainian, Russian, Arabic (RTL), Hebrew (RTL), Persian (RTL), Urdu (RTL), Vietnamese, Indonesian, Malay, Thai, and Hindi. Auto-detected from your OS locale on first launch, switchable in Settings.',
         },
         {
           q: 'How does SoloMD handle CJK / Chinese files?',
@@ -387,7 +434,7 @@ export const t = {
       github: 'GitHub →',
     },
     hero: {
-      badge: 'v5.7.0 · 正式发布 · MIT 协议 · 5 大平台',
+      badge: 'v5.8.3 · 正式发布 · MIT 协议 · 5 大平台',
       title1: '不止于 Typora 的安静手感。',
       title2: '五端免费同步 · 本地 AI 知识库。',
       subtagline: '纯正所见即所得与实时预览、内置 9 格式一键导出（无需安装 Pandoc）、按知识库隔离的五端加密同步（Mac / Win / Linux / iOS / Android），以及零配置本地 AI 与 16 工具 MCP 服务。MIT 开源，约 14–30 MB —— 无账号、无订阅、无插件税。',
@@ -561,7 +608,7 @@ export const t = {
         },
         {
           q: 'SoloMD 支持哪些语言？',
-          a: 'UI 支持 14 种语言:英文、简体中文(zh-CN)、日文、韩文、德文、法文、西班牙文、葡萄牙文、意大利文、波兰文、荷兰文、土耳其文、瑞典文、乌克兰文。首次启动按系统 locale 自动识别,Settings 里可手动切换。文档本身编码无关 —— SoloMD 自动识别 UTF-8 / UTF-16 / GBK / GB18030 / Big5 / Shift_JIS。',
+          a: 'UI 支持 35 种语言（达成 Apple App Store 39/39 全语种满配 + Google Play 41 语种）：简体中文、繁體中文、英文、日文、韩文、德文、法文、西班牙文、加泰罗尼亚文、葡萄牙文、意大利文、波兰文、荷兰文、土耳其文、瑞典文、挪威文、丹麦文、芬兰文、捷克文、斯洛伐克文、匈牙利文、罗马尼亚文、克罗地亚文、希腊文、乌克兰文、俄文、阿拉伯文（RTL）、希伯来文（RTL）、波斯文（RTL）、乌尔都文（RTL）、越南文、印尼文、马来文、泰文与印地文。首次启动自动识别，设置里可随时切换。',
         },
         {
           q: 'SoloMD 对中文/CJK 支持怎么样？',
@@ -748,7 +795,7 @@ export const t = {
       github: 'GitHub →',
     },
     hero: {
-      badge: 'v5.7.0 · リリース · MIT · 5 プラットフォーム',
+      badge: 'v5.8.3 · リリース · MIT · 5 プラットフォーム',
       title1: 'Typora の静けさをそのまま。',
       title2: '5 端末の無料同期とローカル AI をプラス。',
       subtagline: '純粋 WYSIWYG & ライブプレビュー、Pandoc 不要の 9 形式統合エクスポート、macOS・Windows・Linux・iOS・Android 間の暗号化同期、OPR ローカル AI 自動検出 + 16 ツール MCP サーバー。MIT ライセンス、約 14–30 MB —— アカウント不要・サブスク不要・プラグイン税ゼロ。',
@@ -1009,7 +1056,7 @@ export const t = {
       github: 'GitHub →',
     },
     hero: {
-      badge: 'v5.7.0 · 출시 · MIT · 5 플랫폼',
+      badge: 'v5.8.3 · 출시 · MIT · 5 플랫폼',
       title1: 'Typora의 차분함 그대로.',
       title2: '5대 플랫폼 무료 동기화와 로컬 AI까지.',
       subtagline: '순수 WYSIWYG 및 라이브 프리뷰, Pandoc 설치가 필요 없는 9가지 포맷 통합 내보내기, macOS·Windows·Linux·iOS·Android 간 종단간 암호화 동기화, 로컬 AI 자동 감지(OPR) + 16개 도구 MCP 서버. MIT 라이선스, 약 14–30 MB — 계정·구독·플러그인 세금 제로.',
@@ -1270,7 +1317,7 @@ export const t = {
       github: 'GitHub →',
     },
     hero: {
-      badge: 'v5.7.0 · gerade veröffentlicht · MIT · 5 Plattformen',
+      badge: 'v5.8.3 · gerade veröffentlicht · MIT · 5 Plattformen',
       title1: 'Die ganze Ruhe von Typora.',
       title2: 'Plus 5-Plattform-Sync & lokale KI. Kostenlos.',
       subtagline: 'Pure WYSIWYG & Live-Vorschau, integrierter 9-Format-Export (kein Pandoc nötig), verschlüsselte Synchronisation für macOS, Windows, Linux, iOS & Android sowie lokale KI ohne Konfiguration + 16-Tool-MCP-Server. MIT-Lizenz, ~14–30 MB — kein Konto, kein Abo.',
@@ -1531,7 +1578,7 @@ export const t = {
       github: 'GitHub →',
     },
     hero: {
-      badge: 'v5.7.0 · vient de sortir · MIT · 5 plateformes',
+      badge: 'v5.8.3 · vient de sortir · MIT · 5 plateformes',
       title1: 'Tout le calme de Typora.',
       title2: 'Plus la synchro 5 plateformes et l’IA locale. Gratuit.',
       subtagline: 'Pure WYSIWYG et aperçu en direct, export intégré en 9 formats (sans Pandoc), synchronisation chiffrée sur macOS, Windows, Linux, iOS et Android, IA locale sans configuration + serveur MCP à 16 outils. Licence MIT, ~14–30 Mo — sans compte, sans abonnement.',
@@ -1792,7 +1839,7 @@ export const t = {
       github: 'GitHub →',
     },
     hero: {
-      badge: 'v5.7.0 · recién lanzado · MIT · 5 plataformas',
+      badge: 'v5.8.3 · recién lanzado · MIT · 5 plataformas',
       title1: 'Toda la calma de Typora.',
       title2: 'Más sincronización en 5 plataformas e IA local. Gratis.',
       subtagline: 'Pure WYSIWYG y vista previa en vivo, exportación integrada en 9 formatos (sin instalar Pandoc), sincronización cifrada en macOS, Windows, Linux, iOS y Android, e IA local sin configuración + servidor MCP de 16 herramientas. Licencia MIT, ~14–30 MB — sin cuentas ni suscripciones.',
@@ -2053,7 +2100,7 @@ export const t = {
       github: 'GitHub →',
     },
     hero: {
-      badge: 'v5.7.0 · acabou de sair · MIT · 5 plataformas',
+      badge: 'v5.8.3 · acabou de sair · MIT · 5 plataformas',
       title1: 'Toda a calma do Typora.',
       title2: 'Mais sincronização em 5 plataformas e IA local. Grátis.',
       subtagline: 'Pure WYSIWYG e pré-visualização ao vivo, exportação integrada em 9 formatos (sem Pandoc), sincronização criptografada no macOS, Windows, Linux, iOS e Android, e IA local sem configuração + servidor MCP de 16 ferramentas. Licença MIT, ~14–30 MB — sem conta, sem assinatura.',
@@ -2314,7 +2361,7 @@ export const t = {
       github: 'GitHub →',
     },
     hero: {
-      badge: 'v5.7.0 · appena rilasciato · MIT · 5 piattaforme',
+      badge: 'v5.8.3 · appena rilasciato · MIT · 5 piattaforme',
       title1: 'Tutta la calma di Typora.',
       title2: 'Più sincronizzazione su 5 piattaforme e IA locale. Gratis.',
       subtagline: 'Pure WYSIWYG e anteprima dal vivo, esportazione integrata in 9 formati (senza Pandoc), sincronizzazione crittografata su macOS, Windows, Linux, iOS e Android, IA locale a configurazione zero + server MCP a 16 strumenti. Licenza MIT, ~14–30 MB — nessun account, nessun abbonamento.',
@@ -2575,7 +2622,7 @@ export const t = {
       github: 'GitHub →',
     },
     hero: {
-      badge: 'v5.7.0 · świeża premiera · MIT · 5 platform',
+      badge: 'v5.8.3 · świeża premiera · MIT · 5 platform',
       title1: 'Cały spokój Typory.',
       title2: 'Plus synchronizacja na 5 platformach i lokalna AI. Za darmo.',
       subtagline: 'Pure WYSIWYG i podgląd na żywo, wbudowany eksport do 9 formatów (bez instalacji Pandoca), szyfrowana synchronizacja na macOS, Windows, Linux, iOS i Androidzie oraz lokalna AI bez konfiguracji + 16-narzędziowy serwer MCP. Licencja MIT, ~14–30 MB — bez konta i subskrypcji.',
@@ -2836,7 +2883,7 @@ export const t = {
       github: 'GitHub →',
     },
     hero: {
-      badge: 'v5.7.0 · zojuist uitgebracht · MIT · 5 platforms',
+      badge: 'v5.8.3 · zojuist uitgebracht · MIT · 5 platforms',
       title1: 'Alle rust van Typora.',
       title2: 'Plus synchronisatie op 5 platformen & lokale AI. Gratis.',
       subtagline: 'Pure WYSIWYG & live voorbeeld, ingebouwde export naar 9 formaten (geen Pandoc nodig), versleutelde synchronisatie op macOS, Windows, Linux, iOS & Android en lokale AI zonder configuratie + 16-tool MCP-server. MIT-licentie, ~14–30 MB — geen account, geen abonnement.',
@@ -3097,7 +3144,7 @@ export const t = {
       github: 'GitHub →',
     },
     hero: {
-      badge: 'v5.7.0 · yeni yayımlandı · MIT · 5 platform',
+      badge: 'v5.8.3 · yeni yayımlandı · MIT · 5 platform',
       title1: 'Typora’nın tüm dinginliği.',
       title2: 'Artı 5 platformda senkronizasyon ve yerel AI. Ücretsiz.',
       subtagline: 'Pure WYSIWYG ve canlı önizleme, Pandoc gerektirmeyen 9 formatlı dışa aktarma merkezi, macOS, Windows, Linux, iOS ve Android arasında şifreli senkronizasyon, sıfır ayarlı yerel AI + 16 araçlı MCP sunucusu. MIT lisanslı, ~14–30 MB — hesap yok, abonelik yok.',
@@ -3358,7 +3405,7 @@ export const t = {
       github: 'GitHub →',
     },
     hero: {
-      badge: 'v5.7.0 · just släppt · MIT · 5 plattformar',
+      badge: 'v5.8.3 · just släppt · MIT · 5 plattformar',
       title1: 'Allt lugn från Typora.',
       title2: 'Plus synk på 5 plattformar och lokal AI. Gratis.',
       subtagline: 'Pure WYSIWYG och liveförhandsgranskning, inbyggd export i 9 format (ingen Pandoc krävs), krypterad synk över macOS, Windows, Linux, iOS och Android samt lokal AI utan konfiguration + MCP-server med 16 verktyg. MIT-licens, ~14–30 MB — inget konto, ingen prenumeration.',
@@ -3619,7 +3666,7 @@ export const t = {
       github: 'GitHub →',
     },
     hero: {
-      badge: 'v5.7.0 · щойно випущено · MIT · 5 платформ',
+      badge: 'v5.8.3 · щойно випущено · MIT · 5 платформ',
       title1: 'Увесь спокій Typora.',
       title2: 'Плюс синхронізація на 5 платформах і локальний ШІ. Безкоштовно.',
       subtagline: 'Pure WYSIWYG та живий перегляд, вбудований експорт у 9 форматів (без встановлення Pandoc), зашифрована синхронізація між macOS, Windows, Linux, iOS та Android, локальний ШІ без налаштувань + MCP-сервер на 16 інструментів. Ліцензія MIT, ~14–30 МБ — без акаунтів і підписок.',
@@ -3872,6 +3919,27 @@ export const t = {
     langSwitch: 'Українська',
     langSwitchHref: '/uk/',
   },
+  ru,
+  ar,
+  'zh-tw': zhTw,
+  vi,
+  id,
+  th,
+  hi,
+  cs,
+  he,
+  no,
+  da,
+  fi,
+  ca,
+  ro,
+  hu,
+  el,
+  sk,
+  ms,
+  hr,
+  fa,
+  ur,
 } as const;
 
 export function getT(lang: Lang) {

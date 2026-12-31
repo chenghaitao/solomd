@@ -14,8 +14,8 @@
  *   [2] Golden Markdown Corpus Smoke Test:
  *       - Renders all built-in welcome docs (and optional `../testfile/*.md`) via `renderMarkdown`
  *       - Asserts 0 `.katex-error`, 0 ZWSP (`\u200B`) leaks in `href`/`src` attributes, 0 throws
- *   [3] Full Frontend Unit Test Suite (`node --test` across `src/**\/*.test.ts`)
- *   [4] TypeScript Typecheck & Production Bundle (`npm run build` / `vue-tsc --noEmit`)
+ *   [3] Full Frontend Unit Test Suite (`node --test` across `src/**\/*.test.ts`, incl. perf guards & benchmarks)
+ *   [4] TypeScript Typecheck, Production Bundle & Bundle Size Budget Gate (entry JS <= 3.5 MB, CSS <= 450 KB, lazy i18n split)
  *   [5] Rust Desktop Binary Check & Unit Tests (`cargo check --bin SoloMD && cargo check --bin SoloMD --tests && cargo test --lib`)
  *
  * Usage:
@@ -237,6 +237,33 @@ function checkStaticInvariants() {
     }
   }
 
+  // Verify sanitize-html.ts ALLOWED_URI_REGEXP preserves markdown-it percent-encoded
+  // Windows drive paths (`D:%5C...`) while still rejecting dangerous schemes (#1000).
+  const sanitizePath = path.join(APP_DIR, 'src', 'lib', 'sanitize-html.ts');
+  if (fs.existsSync(sanitizePath)) {
+    const sanitizeSrc = fs.readFileSync(sanitizePath, 'utf8');
+    const reMatch = sanitizeSrc.match(/ALLOWED_URI_REGEXP\s*=\s*\n?\s*(\/(.+)\/([a-z]*))\s*;/);
+    if (!reMatch) {
+      errors.push('[sanitize-win-uri] Could not locate ALLOWED_URI_REGEXP in app/src/lib/sanitize-html.ts');
+    } else {
+      const uriRe = new RegExp(reMatch[2], reMatch[3]);
+      if (!uriRe.test('D:%5Cdata%5Cfoo.md') || !uriRe.test('d:%5cdata%5cfoo.md')) {
+        errors.push(
+          '[sanitize-win-uri] ALLOWED_URI_REGEXP must allow percent-encoded Windows backslash paths (D:%5C...)',
+        );
+      }
+      if (
+        uriRe.test('javascript:alert(1)') ||
+        uriRe.test('vbscript:msgbox(1)') ||
+        uriRe.test('data:text/html,<script>')
+      ) {
+        errors.push(
+          '[sanitize-win-uri] ALLOWED_URI_REGEXP must reject javascript:, vbscript:, and data:text/html',
+        );
+      }
+    }
+  }
+
   // Verify Windows WiX MSI template preserves non-advertised file associations,
   // dedicated file_icon.ico DefaultIcon entries, .md ShellNew, ICE69 component
   // isolation, and Handlebars \\{{ escaping.
@@ -275,6 +302,107 @@ function checkStaticInvariants() {
         errors.push(
           '[wix-ice69] Component RegistryEntries must not reference [!Path]/[#Path] across features; place those entries in Component Path',
         );
+      }
+    }
+  }
+
+  // Verify App Store & Google Play metadata invariants (limits, keyword hygiene,
+  // zero stale V5.7 tags, and zero Apple/localized-Files-app/double-WebDAV leaks).
+  const ascDir = path.join(REPO_DIR, 'app-store', 'v5');
+  const sharedJsonPath = path.join(ascDir, 'shared.json');
+  if (fs.existsSync(sharedJsonPath)) {
+    const shared = JSON.parse(fs.readFileSync(sharedJsonPath, 'utf8'));
+    const cjkLocales = new Set(['zh-Hans', 'zh-Hant', 'ja', 'ko']);
+    for (const [loc, entry] of Object.entries(shared)) {
+      const name = entry.name ?? '';
+      const subtitle = entry.subtitle ?? '';
+      const kw = entry.keywords ?? '';
+      const promo = entry.promotionalText ?? '';
+      if (name.length === 0 || name.length > 30) {
+        errors.push(`[store-metadata] ASC ${loc} name len=${name.length} (must be 1..30)`);
+      }
+      if (subtitle.length === 0 || subtitle.length > 30) {
+        errors.push(`[store-metadata] ASC ${loc} subtitle len=${subtitle.length} (must be 1..30)`);
+      }
+      if (kw.length === 0 || kw.length > 100) {
+        errors.push(`[store-metadata] ASC ${loc} keywords len=${kw.length} (must be 1..100)`);
+      }
+      if (/[\s，、]/.test(kw) || /^,|,$|,,/.test(kw)) {
+        errors.push(`[store-metadata] ASC ${loc} keywords must use comma-separated tokens without spaces/empty slots`);
+      }
+      const terms = kw.split(',').filter(Boolean);
+      const seen = new Set();
+      const nsLower = `${name} ${subtitle}`.toLowerCase();
+      // Include \p{M} combining marks so Hindi matras & Thai tone marks stay intact.
+      const nsTokens = new Set(nsLower.match(/[\p{L}\p{M}\p{N}]+/gu) ?? []);
+      for (const t of terms) {
+        const tl = t.toLowerCase();
+        if (seen.has(tl)) {
+          errors.push(`[store-metadata] ASC ${loc} duplicate keyword '${t}'`);
+        }
+        seen.add(tl);
+        const isCjkTerm = cjkLocales.has(loc) && /[^\x00-\x7f]/.test(tl);
+        if (isCjkTerm ? nsLower.includes(tl) : nsTokens.has(tl)) {
+          errors.push(`[store-metadata] ASC ${loc} keyword '${t}' duplicates name/subtitle`);
+        }
+      }
+      if (promo.length === 0 || promo.length > 170) {
+        errors.push(`[store-metadata] ASC ${loc} promotionalText len=${promo.length} (must be 1..170)`);
+      }
+      for (const prefix of ['ios', 'macos']) {
+        const mdPath = path.join(ascDir, `${prefix}.${loc}.md`);
+        if (!fs.existsSync(mdPath)) {
+          errors.push(`[store-metadata] Missing app-store/v5/${prefix}.${loc}.md`);
+          continue;
+        }
+        const desc = fs.readFileSync(mdPath, 'utf8').replace(/\r\n/g, '\n').trim();
+        if (desc.length === 0 || desc.length > 4000) {
+          errors.push(`[store-metadata] ASC ${prefix}.${loc}.md len=${desc.length} (must be 1..4000)`);
+        }
+        if (/\b(?:V5\.[0-7]|v5\.[0-7])\b/.test(desc)) {
+          errors.push(`[store-metadata] ASC ${prefix}.${loc}.md contains stale v5.0–5.7 version tag`);
+        }
+      }
+    }
+  }
+
+  const playListingsDir = path.join(REPO_DIR, 'app-store', 'google-play', 'listings');
+  if (fs.existsSync(playListingsDir)) {
+    const appleLeakRe = /(?<![A-Za-z])(?:iPhone|iPad|iCloud)/i;
+    const localizedFilesLeakRe =
+      /(?:der\s+Dateien-App|l['’]app\s+Fichiers|de\s+la\s+app\s+Archivos|la\s+app\s+Archivos|nell['’]app\s+File\b|「ファイル」\s*App|파일\s*앱|in\s+de\s+app\s+Bestanden|w\s+aplikacji\s+Pliki|no\s+app\s+Arquivos|в\s+приложении\s*«Файлы»|i\s+appen\s+Filer|Dosyalar\s+uygulamasındaki|у\s+застосунку\s*«Файли»|appen\s+Arkiver|Files\s*ऐप|aplikasi\s+File\b|aplica[cç][aã]o\s+Ficheiros|แอปไฟล์\s*\(Files\)|ứng\s+dụng\s+Tệp|「文件」\s*App|「檔案」\s*App|تطبيق\s*«الملفات»|באפליקציית\s*קבצים|aplikaci\s+Soubory|Tiedostot-sovelluksessa|Filer-appen|a\s+l['’]app\s+Arxius|în\s+aplicația\s+Fișiere|a\s+Fájlok\s+appban|στην\s+εφαρμογή\s+Αρχεία|aplikácii\s+Súbory|aplikasi\s+Fail|aplikaciji\s+Datoteke)/i;
+    const doubleWebdavRe = /\bWebDAV\s*[,،、・·و]\s*WebDAV\b/i;
+    const grammarBadRe =
+      /(?:\bthe\s+device\s+storage\b|\bde\s+le\s+stockage\s+local\b|\bde\s+el\s+almacenamiento\s+local\b|Android\s+위한|\bmuistiinpanoille\s+Android\.|\bmunkaterület\s+Android\.)/i;
+    const playLimits = [
+      ['title.txt', 30],
+      ['short_description.txt', 80],
+      ['full_description.txt', 4000],
+    ];
+    for (const entry of fs.readdirSync(playListingsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      for (const [fname, maxLen] of playLimits) {
+        const fp = path.join(playListingsDir, entry.name, fname);
+        if (!fs.existsSync(fp)) {
+          errors.push(`[store-metadata] Missing Google Play file ${entry.name}/${fname}`);
+          continue;
+        }
+        const text = fs.readFileSync(fp, 'utf8').replace(/\r\n/g, '\n').trim();
+        if (text.length === 0 || text.length > maxLen) {
+          errors.push(`[store-metadata] Google Play ${entry.name}/${fname} len=${text.length} limit=${maxLen}`);
+        }
+        if (appleLeakRe.test(text)) {
+          errors.push(`[store-metadata] Google Play ${entry.name}/${fname} leaks Apple platform term`);
+        }
+        if (localizedFilesLeakRe.test(text)) {
+          errors.push(`[store-metadata] Google Play ${entry.name}/${fname} leaks localized Apple Files app`);
+        }
+        if (doubleWebdavRe.test(text)) {
+          errors.push(`[store-metadata] Google Play ${entry.name}/${fname} has doubled WebDAV artifact`);
+        }
+        if (grammarBadRe.test(text)) {
+          errors.push(`[store-metadata] Google Play ${entry.name}/${fname} has broken adaptation grammar`);
+        }
       }
     }
   }
@@ -357,6 +485,118 @@ function runFrontendTests() {
   );
 }
 
+const ENTRY_JS_BUDGET_BYTES = 3.5 * 1024 * 1024;
+const ENTRY_CSS_BUDGET_BYTES = 450 * 1024;
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function extractTagAttr(tag, attrName) {
+  const re = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i');
+  const m = re.exec(tag);
+  return m ? (m[1] ?? m[2] ?? '') : '';
+}
+
+function checkBundleBudgets() {
+  const distDir = path.join(APP_DIR, 'dist');
+  const indexHtmlPath = path.join(distDir, 'index.html');
+  if (!fs.existsSync(indexHtmlPath)) {
+    errors.push('[bundle-budget] dist/index.html missing after build');
+    return;
+  }
+  const html = fs.readFileSync(indexHtmlPath, 'utf8');
+  const entryJsMatches = [];
+  for (const m of html.matchAll(/<script\b[^>]*>/gi)) {
+    const tag = m[0];
+    const type = extractTagAttr(tag, 'type').toLowerCase();
+    const src = extractTagAttr(tag, 'src');
+    if (type === 'module' && src.endsWith('.js')) entryJsMatches.push(src);
+  }
+  const entryCssMatches = [];
+  for (const m of html.matchAll(/<link\b[^>]*>/gi)) {
+    const tag = m[0];
+    const relVal = extractTagAttr(tag, 'rel').toLowerCase().split(/\s+/);
+    const href = extractTagAttr(tag, 'href');
+    if (relVal.includes('stylesheet') && href.endsWith('.css')) entryCssMatches.push(href);
+  }
+
+  if (entryJsMatches.length === 0) {
+    errors.push('[bundle-budget] Could not locate entry module script in dist/index.html');
+    return;
+  }
+  if (entryCssMatches.length === 0) {
+    errors.push('[bundle-budget] Could not locate entry stylesheet link in dist/index.html');
+    return;
+  }
+
+  let totalEntryJs = 0;
+  for (const href of entryJsMatches) {
+    const filePath = path.join(distDir, href.replace(/^\/+/, ''));
+    if (!fs.existsSync(filePath)) {
+      errors.push(`[bundle-budget] Entry JS missing on disk: ${href}`);
+      continue;
+    }
+    totalEntryJs += fs.statSync(filePath).size;
+  }
+
+  let totalEntryCss = 0;
+  for (const href of entryCssMatches) {
+    const filePath = path.join(distDir, href.replace(/^\/+/, ''));
+    if (!fs.existsSync(filePath)) {
+      errors.push(`[bundle-budget] Entry CSS missing on disk: ${href}`);
+      continue;
+    }
+    totalEntryCss += fs.statSync(filePath).size;
+  }
+
+  // Verify every non-English SoloMD locale pack was code-split into its own
+  // Vite chunk (exact `<loc>-<8-char-hash>.js` and >= 50 KB so Excalidraw's
+  // small regional locale chunks like `ar-SA-*.js` can never false-pass).
+  const assetsDir = path.join(distDir, 'assets');
+  const assetFiles = fs.existsSync(assetsDir) ? fs.readdirSync(assetsDir) : [];
+  const localeFiles = fs
+    .readdirSync(path.join(SRC_DIR, 'i18n'))
+    .filter((f) => f.endsWith('.ts') && f !== 'index.ts' && f !== 'en.ts')
+    .map((f) => f.slice(0, -3));
+  const MIN_SOLOMD_LOCALE_BYTES = 50 * 1024;
+  const missingLazyChunks = localeFiles.filter((loc) => {
+    const exactRe = new RegExp(`^${escapeRegExp(loc)}-[A-Za-z0-9_-]{8}\\.js$`);
+    return !assetFiles.some((af) => {
+      if (!exactRe.test(af)) return false;
+      try {
+        return fs.statSync(path.join(assetsDir, af)).size >= MIN_SOLOMD_LOCALE_BYTES;
+      } catch {
+        return false;
+      }
+    });
+  });
+
+  const jsMb = (totalEntryJs / (1024 * 1024)).toFixed(2);
+  const jsBudgetMb = (ENTRY_JS_BUDGET_BYTES / (1024 * 1024)).toFixed(2);
+  const cssKb = (totalEntryCss / 1024).toFixed(1);
+  const cssBudgetKb = (ENTRY_CSS_BUDGET_BYTES / 1024).toFixed(0);
+  console.log(
+    `    Bundle Budget: Entry JS ${jsMb} MB / ${jsBudgetMb} MB | Entry CSS ${cssKb} KB / ${cssBudgetKb} KB | Lazy i18n chunks ${localeFiles.length - missingLazyChunks.length}/${localeFiles.length}`,
+  );
+
+  if (totalEntryJs > ENTRY_JS_BUDGET_BYTES) {
+    errors.push(
+      `[bundle-budget] Entry JS bundle (${jsMb} MB) exceeded ${jsBudgetMb} MB ceiling — check for accidental eager imports of locales or heavy libraries`,
+    );
+  }
+  if (totalEntryCss > ENTRY_CSS_BUDGET_BYTES) {
+    errors.push(
+      `[bundle-budget] Entry CSS bundle (${cssKb} KB) exceeded ${cssBudgetKb} KB ceiling`,
+    );
+  }
+  if (missingLazyChunks.length > 0) {
+    errors.push(
+      `[bundle-budget] ${missingLazyChunks.length} locale pack(s) were not code-split into lazy chunks: ${missingLazyChunks.slice(0, 8).join(', ')}`,
+    );
+  }
+}
+
 function runTypecheckOrBuild() {
   if (MODE_FAST) {
     return runStep(
@@ -366,12 +606,16 @@ function runTypecheckOrBuild() {
       APP_DIR,
     );
   }
-  return runStep(
+  const ok = runStep(
     '[4/5] TypeScript Typecheck & Vite Production Build (npm run build)',
     'npm',
     ['run', 'build'],
     APP_DIR,
   );
+  if (ok) {
+    checkBundleBudgets();
+  }
+  return ok;
 }
 
 function runRustGate() {
