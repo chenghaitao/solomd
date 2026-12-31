@@ -28,7 +28,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/chenghaitao/solomd/releases/latest"><strong>⬇ v5.7.0 indir</strong></a>
+  <a href="https://github.com/chenghaitao/solomd/releases/latest"><strong>⬇ v5.8.3 indir</strong></a>
 </p>
 
 <p>
@@ -84,11 +84,11 @@
 
 ## Hızlı kurulum
 
-Son sürüm (**v5.7.0**): [**GitHub Releases**](https://github.com/chenghaitao/solomd/releases/latest)
+Son sürüm (**v5.8.3**): [**GitHub Releases**](https://github.com/chenghaitao/solomd/releases/latest)
 
 | Platform | Doğrudan indirme |
 |---|---|
-| **Windows** (x64 ve ARM64) | [`x64 .msi`](https://github.com/chenghaitao/solomd/releases/download/v5.7.0/SoloMD_5.7.0_x64_en-US.msi) · [`arm64 .msi`](https://github.com/chenghaitao/solomd/releases/download/v5.7.0/SoloMD_5.7.0_arm64_en-US.msi) · [`x64 taşınabilir .zip`](https://github.com/chenghaitao/solomd/releases/download/v5.7.0/SoloMD_5.7.0_x64-portable.zip) · [`arm64 taşınabilir .zip`](https://github.com/chenghaitao/solomd/releases/download/v5.7.0/SoloMD_5.7.0_arm64-portable.zip) |
+| **Windows** (x64 ve ARM64) | [`x64 .msi`](https://github.com/chenghaitao/solomd/releases/download/v5.8.3/SoloMD_5.8.3_x64_en-US.msi) · [`arm64 .msi`](https://github.com/chenghaitao/solomd/releases/download/v5.8.3/SoloMD_5.8.3_arm64_en-US.msi) · [`x64 taşınabilir .zip`](https://github.com/chenghaitao/solomd/releases/download/v5.8.3/SoloMD_5.8.3_x64-portable.zip) · [`arm64 taşınabilir .zip`](https://github.com/chenghaitao/solomd/releases/download/v5.8.3/SoloMD_5.8.3_arm64-portable.zip) |
 | **Linux** (x86_64 ve aarch64) | `.AppImage` (+ `.zsync`) · `.deb` · `.rpm` · `.flatpak` — [Releases](https://github.com/chenghaitao/solomd/releases/latest) sayfasında |
 
 Her sürüme ayrıca şunlar eklenir: `solomd-clipper-*.zip` (Chrome / Firefox web kırpıcı), `solomd-mcp-*.zip` (Windows / Linux için bağımsız MCP sunucusu) ve `SHA256SUMS.txt`.
